@@ -137,8 +137,12 @@ def execute_sql(host, port, sql):
     params = urllib.parse.urlencode({"query": sql})
     full_url = f"{url}?{params}"
 
+    # QUESTDB_TOKEN: bearer token when QuestDB runs with access control (multi-tenant mode)
+    import os
+
+    headers = {"Authorization": f"Bearer {os.environ['QUESTDB_TOKEN']}"} if os.environ.get("QUESTDB_TOKEN") else {}
     try:
-        with urllib.request.urlopen(full_url) as response:
+        with urllib.request.urlopen(urllib.request.Request(full_url, headers=headers)) as response:
             result_text = response.read().decode()
             if result_text.strip() == "":
                 # Empty response likely means successful DDL with no result

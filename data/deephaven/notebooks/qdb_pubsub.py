@@ -40,6 +40,7 @@ import time
 import pyarrow as pa
 import pyarrow.compute as pc
 import qdb_qwp
+import qdb_auth
 import questdb
 from deephaven.experimental.table_data_service import TableDataService, TableDataServiceBackend
 from deephaven.liveness_scope import LivenessScope
@@ -170,7 +171,7 @@ class PubSubBackend(TableDataServiceBackend):
         while not self._stop.is_set():
             try:
                 if self._db is None:
-                    self._db = questdb.connect(self.conf)
+                    self._db = questdb.connect(qdb_auth.conf(self.conf))
                 if first:
                     sql = f"SUBSCRIBE {self.table_name}" + (f" SNAPSHOT {self.history}" if self.history else "")
                     dedup = None

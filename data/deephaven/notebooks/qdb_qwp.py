@@ -25,6 +25,7 @@ import json
 import threading
 
 import pyarrow as pa
+import qdb_auth
 import questdb
 
 DEFAULT_CONF = "ws::addr=questdb:9000;"
@@ -122,7 +123,7 @@ class QwpReader:
 
     def _connect(self):
         if self._db is None:
-            self._db = questdb.connect(self._conf)
+            self._db = questdb.connect(qdb_auth.conf(self._conf))
         return self._db
 
     def close(self):

@@ -125,6 +125,10 @@ class QuestDBWriter:
         self.conf = f"{protocol}::addr={host}:{ilp_port};"
         if protocol in ("ws", "wss"):
             self.conf += f"auto_flush_interval={int(auto_flush_interval_ms)};"
+        # QuestDB with access control (multi-tenant mode): this service's bearer token
+        self._token = os.environ.get("QUESTDB_TOKEN") or None
+        if self._token and protocol in ("ws", "wss", "http", "https"):
+            self.conf += f"token={self._token};"
 
         # HTTP port for SQL queries (REST API)
         self.http_port = http_port
@@ -404,8 +408,9 @@ class QuestDBWriter:
         try:
             params = urllib.parse.urlencode({"query": sql})
             full_url = f"{self.base_url}?{params}"
+            headers = {"Authorization": f"Bearer {self._token}"} if self._token else {}
 
-            with urllib.request.urlopen(full_url) as response:
+            with urllib.request.urlopen(urllib.request.Request(full_url, headers=headers)) as response:
                 result_text = response.read().decode()
                 if result_text.strip() == "":
                     return {"ddl": "OK"}

@@ -13,6 +13,7 @@ import threading
 
 import pyarrow as pa
 import qdb_qwp
+import qdb_auth
 import questdb
 from deephaven import arrow as dharrow
 from deephaven.execution_context import get_exec_ctx
@@ -33,7 +34,7 @@ def push_table(table_name, snapshot="15m", capacity=200_000, conf=PUBSUB_CONF):
         sql = f"SUBSCRIBE {table_name}" + (f" SNAPSHOT {snapshot}" if snapshot else "")
         while True:
             try:
-                db = questdb.connect(conf)
+                db = questdb.connect(qdb_auth.conf(conf))
                 with db.query(sql) as result:
                     for rb in result.iter_arrow():  # one batch per push, never ends
                         t = qdb_qwp.normalize(pa.Table.from_batches([rb]), False)

@@ -26,6 +26,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import qdb_prefix
 import qdb_qwp
+import qdb_auth
 import questdb
 from deephaven.experimental.table_data_service import TableDataService, TableDataServiceBackend
 from deephaven.liveness_scope import LivenessScope
@@ -228,7 +229,7 @@ class HybridBackend(TableDataServiceBackend):
             """Exact history counts as of one WAL transaction, from the plugin (an MVCC-pinned
             TableReader); SQL fallback (bracketed, retried) e.g. for parquet partitions."""
             try:
-                db = questdb.connect(self.conf)
+                db = questdb.connect(qdb_auth.conf(self.conf))
                 try:
                     h = db.query(f"HISTOGRAM {t} FROM {start} TO {w0} BUCKET {tps}").to_arrow()
                 finally:
@@ -297,7 +298,7 @@ class HybridBackend(TableDataServiceBackend):
     def _subscribe(self, since):
         try:
             if self._db is None:
-                self._db = questdb.connect(self.conf)
+                self._db = questdb.connect(qdb_auth.conf(self.conf))
             with self._db.query(f"SUBSCRIBE {self.table_name} SINCE {int(since)}") as result:
                 for rb in result.iter_arrow():
                     table = qdb_qwp.normalize(pa.Table.from_batches([rb]), False)

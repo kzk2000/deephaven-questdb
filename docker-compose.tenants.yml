@@ -1,0 +1,87 @@
+# Multi-tenant mode: one Deephaven server per user, started by the portal on login.
+#   portal/setup.sh                                                       # once
+#   docker compose -f docker-compose.yml -f docker-compose.tenants.yml up -d
+#   open http://localhost:8080  ->  your server at http://<user>.dh.localhost:8000
+# QuestDB gets access control (qdb.acl: bearer tokens + portal/conf/acl.conf grants); the
+# shared anonymous Deephaven server is not started (profile "shared-dh"). Traefik gives every
+# server its own URL (<user>.<PORTAL_DOMAIN>); *.localhost needs no DNS on the same machine,
+# a real domain needs a wildcard DNS record pointing at this host.
+services:
+  questdb:
+    environment:
+      QDB_ACL_JWT_HS256_SECRET: ${QDB_JWT_SECRET:?run portal/setup.sh}
+      QDB_ACL_GRANTS_FILE: /etc/qdb-acl/acl.conf
+      QDB_HTTP_USER: admin
+      QDB_HTTP_PASSWORD: ${QDB_ADMIN_PASSWORD:?run portal/setup.sh}
+      QDB_PG_USER: admin
+      QDB_PG_PASSWORD: ${QDB_ADMIN_PASSWORD:?run portal/setup.sh}
+      QDB_PG_READONLY_USER_ENABLED: "false"
+    volumes:
+      - ./portal/conf:/etc/qdb-acl:ro
+
+  cryptofeed:
+    environment:
+      QUESTDB_TOKEN: ${CRYPTOFEED_TOKEN:?run portal/setup.sh}
+
+  deephaven:
+    profiles: ["shared-dh"]
+
+  portal:
+    container_name: portal
+    build: ./portal
+    image: qdb-portal:latest
+    environment:
+      PORTAL_SECRET: ${PORTAL_SECRET:?run portal/setup.sh}
+      QDB_JWT_SECRET: ${QDB_JWT_SECRET:?run portal/setup.sh}
+      PORTAL_USERS_FILE: /etc/portal/users.conf
+      PORTAL_DH_IMAGE: deephaven-qdb:42.6
+      PORTAL_NETWORK: quest_ntw
+      # every server at <scheme>://<user>.<PORTAL_DOMAIN>[:<PORTAL_PROXY_PORT>] via Traefik
+      PORTAL_ROUTING: subdomain
+      PORTAL_DOMAIN: ${PORTAL_DOMAIN:-dh.localhost}
+      PORTAL_SCHEME: ${PORTAL_SCHEME:-http}
+      PORTAL_PROXY_PORT: ${PORTAL_PROXY_PORT-8000}
+      # https: set PORTAL_SCHEME=https, PORTAL_PROXY_PORT= and PORTAL_TRAEFIK_ENTRYPOINT=websecure,
+      # PORTAL_TRAEFIK_CERTRESOLVER=le, and add a websecure entry point + certificate resolver below
+      PORTAL_TRAEFIK_ENTRYPOINT: ${PORTAL_TRAEFIK_ENTRYPOINT:-web}
+      PORTAL_TRAEFIK_CERTRESOLVER: ${PORTAL_TRAEFIK_CERTRESOLVER:-}
+      # repo notebooks, read-only in every server at notebooks/shared (host path)
+      PORTAL_SHARED_NOTEBOOKS: ${PWD}/data/deephaven/notebooks
+      PORTAL_SESSION_HOURS: ${PORTAL_SESSION_HOURS:-12}
+      PORTAL_DEFAULT_MEM: ${PORTAL_DEFAULT_MEM:-8g}
+      PORTAL_DEFAULT_CPUS: ${PORTAL_DEFAULT_CPUS:-2}
+    ports:
+      - "8080:8080"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./portal:/etc/portal:ro
+      - portal-state:/var/lib/portal
+    depends_on:
+      questdb:
+        condition: service_healthy
+    networks:
+      - quest_ntw
+
+  # Per-user URLs: routes come from the labels the portal puts on each server container.
+  # v3.6+: older Traefik releases cannot talk to Docker Engine 29 (API 1.40 minimum).
+  traefik:
+    container_name: traefik
+    image: traefik:v3.6
+    command:
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=quest_ntw
+      - --entrypoints.web.address=:8000
+    ports:
+      - "8000:8000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - quest_ntw
+
+volumes:
+  portal-state:
+
+networks:
+  quest_ntw:
+    name: quest_ntw

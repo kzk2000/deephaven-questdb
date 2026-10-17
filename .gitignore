@@ -23,3 +23,5 @@ data/questdb/
 data/questdb/*
 !data/questdb/.gitkeep
 
+portal/users.conf
+.env

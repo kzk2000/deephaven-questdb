@@ -27,6 +27,18 @@ basis, volume and flow.
 
 The QuestDB web console is at http://localhost:9000.
 
+### Multi-tenant: a Deephaven server per user
+
+Log in at a portal, get your own Deephaven server at its own URL, with QuestDB deciding what each
+user may read (tables, views, columns; live push included):
+
+```bash
+portal/setup.sh && docker compose -f docker-compose.yml -f docker-compose.tenants.yml up -d
+# http://localhost:8080  ->  http://<user>.dh.localhost:8000
+```
+
+See [portal/README.md](portal/README.md).
+
 ## What This Does
 
 - **Cryptofeed** streams live spot trades and order books from Coinbase, Bitstamp and Kraken

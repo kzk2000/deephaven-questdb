@@ -1,0 +1,728 @@
+#!/usr/bin/env python3
+"""Multi-tenant entry point: log in, get your own Deephaven server.
+
+    browser --login--> portal --Docker API--> dh-<user> container (Deephaven + qdb plugin)
+                          |                         |
+                          +-- QuestDB token ------->+--> QuestDB (pub/sub 9010, QWP/REST 9000)
+
+* Users and their QuestDB groups live in a users file (see users.conf.example); passwords are
+  PBKDF2-hashed (``portal.py hash-password``). Swap ``authenticate()`` for OIDC to use an IdP.
+* Each user gets one container, created on first login and reused afterwards: a pre-shared key
+  (PSK) protects the Deephaven UI, notebooks persist in a per-user volume, memory/CPU are capped.
+* The portal mints a short-lived QuestDB token (HS256 JWT: sub = user, groups = the user's
+  groups) and writes it into the container at /run/qdb/token, refreshing it before expiry while
+  the user is active. QuestDB's grants decide what the user can read; the token is the only
+  credential the container gets.
+* A reaper stops servers whose owner has not logged in for PORTAL_SESSION_HOURS, and stops a
+  removed user's server at once (their token is also no longer refreshed, so live streams end
+  when it expires).
+
+Standard library only. Configuration: environment variables, see ``Config``.
+"""
+
+import base64
+import hashlib
+import hmac
+import html
+import http.client
+import io
+import json
+import os
+import re
+import secrets
+import socket
+import sys
+import tarfile
+import threading
+import time
+import urllib.parse
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+LABEL = "io.qdb.portal"
+
+
+def _env(name, default=None):
+    v = os.environ.get(name)
+    if v is None or v == "":
+        f = os.environ.get(name + "_FILE")
+        if f:
+            with open(f) as fh:
+                return fh.read().strip()
+        return default
+    return v
+
+
+class Config:
+    def __init__(self):
+        self.port = int(_env("PORTAL_PORT", "8080"))
+        self.secret = (_env("PORTAL_SECRET") or "").encode()
+        self.jwt_secret = (_env("QDB_JWT_SECRET") or "").encode()
+        self.users_file = _env("PORTAL_USERS_FILE", "/etc/portal/users.conf")
+        self.state_file = _env("PORTAL_STATE_FILE", "/var/lib/portal/state.json")
+        self.image = _env("PORTAL_DH_IMAGE", "deephaven-qdb:42.6")
+        self.network = _env("PORTAL_NETWORK", "quest_ntw")
+        # How browsers reach a user's server:
+        #   subdomain: https://<user>.<PORTAL_DOMAIN>/  via Traefik (docker labels; one entry point, TLS-able)
+        #   port:      http://<PORTAL_PUBLIC_HOST>:<random host port>/  (no proxy; for a quick single-host test)
+        self.routing = _env("PORTAL_ROUTING", "subdomain")
+        self.domain = _env("PORTAL_DOMAIN", "dh.localhost")  # *.localhost resolves to 127.0.0.1 in browsers
+        self.scheme = _env("PORTAL_SCHEME", "http")
+        self.proxy_port = _env("PORTAL_PROXY_PORT", "8000")  # shown in URLs; "" for 80/443
+        self.traefik_entrypoint = _env("PORTAL_TRAEFIK_ENTRYPOINT", "web")
+        self.traefik_certresolver = _env("PORTAL_TRAEFIK_CERTRESOLVER")  # set for https
+        self.public_host = _env("PORTAL_PUBLIC_HOST")  # port routing: host name users reach the servers at
+        self.bind_ip = _env("PORTAL_BIND_IP", "0.0.0.0")
+        self.shared_notebooks = _env("PORTAL_SHARED_NOTEBOOKS")  # host path, mounted read-only
+        self.token_ttl = int(_env("PORTAL_TOKEN_TTL_SECONDS", "3600"))
+        self.session_hours = float(_env("PORTAL_SESSION_HOURS", "12"))
+        self.default_mem = _env("PORTAL_DEFAULT_MEM", "8g")
+        self.default_cpus = float(_env("PORTAL_DEFAULT_CPUS", "2"))
+        self.dh_opts = _env("PORTAL_DH_OPTS", "")
+        self.questdb_host = _env("PORTAL_QUESTDB_HOST", "questdb")
+        self.docker_socket = _env("DOCKER_SOCKET", "/var/run/docker.sock")
+        self.secure_cookies = _env("PORTAL_SECURE_COOKIES", "false").lower() == "true"
+        if len(self.secret) < 16 or len(self.jwt_secret) < 16:
+            sys.exit("PORTAL_SECRET and QDB_JWT_SECRET must be set (16+ characters); run portal/setup.sh")
+
+
+# ------------------------------------------------------------------------------- crypto
+
+
+def b64url(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def b64url_dec(s):
+    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
+
+
+def mint_jwt(secret, sub, groups, ttl):
+    now = int(time.time())
+    header = b64url(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    claims = {"sub": sub, "groups": list(groups), "iat": now, "exp": now + int(ttl), "iss": "qdb-portal"}
+    payload = b64url(json.dumps(claims, separators=(",", ":")).encode())
+    sig = b64url(hmac.new(secret, f"{header}.{payload}".encode(), hashlib.sha256).digest())
+    return f"{header}.{payload}.{sig}", claims["exp"]
+
+
+PBKDF2_ITER = 600_000
+
+
+def hash_password(pw):
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, PBKDF2_ITER)
+    return f"pbkdf2_sha256${PBKDF2_ITER}${b64url(salt)}${b64url(dk)}"
+
+
+def check_password(pw, stored):
+    try:
+        algo, it, salt, dk = stored.split("$")
+        if algo != "pbkdf2_sha256":
+            return False
+        got = hashlib.pbkdf2_hmac("sha256", pw.encode(), b64url_dec(salt), int(it))
+        return hmac.compare_digest(got, b64url_dec(dk))
+    except ValueError:
+        return False
+
+
+# -------------------------------------------------------------------------------- users
+
+
+class User:
+    def __init__(self, name, pw_hash, groups, mem, cpus):
+        self.name, self.pw_hash, self.groups, self.mem, self.cpus = name, pw_hash, groups, mem, cpus
+
+    @property
+    def is_admin(self):
+        return "admin" in self.groups
+
+
+NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,31}$")
+
+
+class Users:
+    """users.conf: ``<user> <pbkdf2 hash> <group,group|-> [mem=8g] [cpus=2]``; re-read on change."""
+
+    def __init__(self, path, cfg):
+        self.path, self.cfg = path, cfg
+        self._mtime, self._users = None, {}
+        self._lock = threading.Lock()
+
+    def all(self):
+        with self._lock:
+            try:
+                mt = os.stat(self.path).st_mtime
+            except OSError:
+                return self._users
+            if mt != self._mtime:
+                self._users = self._parse()
+                self._mtime = mt
+            return self._users
+
+    def get(self, name):
+        return self.all().get(name)
+
+    def _parse(self):
+        users = {}
+        with open(self.path) as f:
+            for n, line in enumerate(f, 1):
+                line = line.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                parts = line.split()
+                if len(parts) < 2 or not NAME_RE.match(parts[0]):
+                    print(f"users file line {n}: ignored (expected '<user> <hash> [groups] [mem=] [cpus=]')", flush=True)
+                    continue
+                groups = [] if len(parts) < 3 or parts[2] == "-" else [g for g in parts[2].split(",") if g]
+                opts = dict(p.split("=", 1) for p in parts[3:] if "=" in p)
+                users[parts[0]] = User(parts[0], parts[1], groups,
+                                       opts.get("mem", self.cfg.default_mem),
+                                       float(opts.get("cpus", self.cfg.default_cpus)))
+        return users
+
+
+# ------------------------------------------------------------------------------- docker
+
+
+class _UnixConn(http.client.HTTPConnection):
+    def __init__(self, path):
+        super().__init__("localhost", timeout=60)
+        self._path = path
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(60)
+        self.sock.connect(self._path)
+
+
+class DockerError(Exception):
+    def __init__(self, status, msg):
+        super().__init__(f"docker {status}: {msg}")
+        self.status = status
+
+
+class Docker:
+    """The few Docker Engine API calls the portal needs."""
+
+    def __init__(self, socket_path):
+        self.socket_path = socket_path
+
+    def call(self, method, path, body=None, raw=None, ctype="application/json", ok=(200, 201, 204, 304)):
+        conn = _UnixConn(self.socket_path)
+        try:
+            data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+            headers = {"Content-Type": ctype} if data is not None else {}
+            conn.request(method, path, body=data, headers=headers)
+            r = conn.getresponse()
+            payload = r.read()
+            if r.status not in ok:
+                try:
+                    msg = json.loads(payload).get("message", payload.decode())
+                except ValueError:
+                    msg = payload.decode(errors="replace")
+                raise DockerError(r.status, msg)
+            return json.loads(payload) if payload and r.getheader("Content-Type", "").startswith("application/json") else None
+        finally:
+            conn.close()
+
+    def inspect(self, name):
+        try:
+            return self.call("GET", f"/containers/{name}/json")
+        except DockerError as e:
+            if e.status == 404:
+                return None
+            raise
+
+    def managed(self):
+        flt = urllib.parse.quote(json.dumps({"label": [f"{LABEL}.user"]}))
+        return self.call("GET", f"/containers/json?all=true&filters={flt}")
+
+    def put_file(self, name, path, content, mode=0o444):
+        """Write one file into a container (works before and after start)."""
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            d = tarfile.TarInfo(os.path.dirname(path).lstrip("/"))
+            d.type, d.mode, d.mtime = tarfile.DIRTYPE, 0o755, int(time.time())
+            tar.addfile(d)
+            ti = tarfile.TarInfo(path.lstrip("/"))
+            data = content.encode()
+            ti.size, ti.mode, ti.mtime = len(data), mode, int(time.time())
+            tar.addfile(ti, io.BytesIO(data))
+        self.call("PUT", f"/containers/{name}/archive?path=/", raw=buf.getvalue(), ctype="application/x-tar")
+
+
+def mem_bytes(s):
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([kmgt]?)b?", s.strip().lower())
+    if not m:
+        raise ValueError(f"bad memory size {s!r}")
+    return int(float(m.group(1)) * 1024 ** "_kmgt".index(m.group(2) or "_"))
+
+
+# ------------------------------------------------------------------------------ servers
+
+
+class Servers:
+    """One Deephaven container per user."""
+
+    def __init__(self, cfg, users, docker):
+        self.cfg, self.users, self.docker = cfg, users, docker
+        self._locks, self._locks_lock = {}, threading.Lock()
+        self.state = self._load_state()
+
+    # state: last login and token expiry per user (survives portal restarts)
+    def _load_state(self):
+        try:
+            with open(self.cfg.state_file) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def _save_state(self):
+        try:
+            os.makedirs(os.path.dirname(self.cfg.state_file), exist_ok=True)
+            tmp = self.cfg.state_file + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.state, f)
+            os.replace(tmp, self.cfg.state_file)
+        except OSError as e:
+            print(f"cannot save state: {e}", flush=True)
+
+    def lock(self, user):
+        with self._locks_lock:
+            return self._locks.setdefault(user, threading.Lock())
+
+    @staticmethod
+    def name(user):
+        return f"dh-{user}"
+
+    def status(self, user):
+        """dict(state=absent|stopped|starting|ready|error, url=..., ...)"""
+        c = self.docker.inspect(self.name(user))
+        if c is None:
+            return {"state": "absent"}
+        st = c["State"]
+        if not st.get("Running"):
+            return {"state": "stopped", "exit": st.get("ExitCode"), "error": st.get("Error")}
+        ports = (c["NetworkSettings"].get("Ports") or {}).get("10000/tcp") or []
+        host_port = ports[0]["HostPort"] if ports else None
+        psk = c["Config"]["Labels"].get(f"{LABEL}.psk")
+        ready = self._probe(c)
+        return {
+            "state": "ready" if ready else "starting",
+            "port": host_port,
+            "psk": psk,
+            "started": st.get("StartedAt"),
+            "token_exp": self.state.get(user, {}).get("token_exp"),
+        }
+
+    def _probe(self, c):
+        nets = c["NetworkSettings"].get("Networks") or {}
+        ip = (nets.get(self.cfg.network) or {}).get("IPAddress")
+        if not ip:
+            return False
+        try:
+            conn = http.client.HTTPConnection(ip, 10000, timeout=1.5)
+            conn.request("GET", "/ide/")
+            ok = conn.getresponse().status < 500
+            conn.close()
+            return ok
+        except OSError:
+            return False
+
+    def ensure(self, user):
+        """Create/start the user's server and give it a fresh token. Idempotent."""
+        u = self.users.get(user)
+        if u is None:
+            raise PermissionError("unknown user")
+        with self.lock(user):
+            name = self.name(user)
+            c = self.docker.inspect(name)
+            image_id = self._image_id()
+            stale = c is not None and ((image_id is not None and c["Image"] != image_id)
+                                       or c["Config"]["Labels"].get(f"{LABEL}.route") != self._route_key(user))
+            if stale:
+                # image rebuilt or routing changed: replace the container (notebooks live in the volume)
+                self.docker.call("DELETE", f"/containers/{name}?force=true")
+                c = None
+            if c is None:
+                self._create(u)
+            self.push_token(u)
+            c = self.docker.inspect(name)
+            if not c["State"].get("Running"):
+                self.docker.call("POST", f"/containers/{name}/start")
+            self.state.setdefault(user, {})["last_login"] = time.time()
+            self._save_state()
+
+    def _create(self, u):
+        psk = secrets.token_urlsafe(24)
+        heap_mb = max(512, int(mem_bytes(u.mem) * 0.75) // (1 << 20))
+        start_opts = " ".join(filter(None, [
+            f"-Xmx{heap_mb}m",
+            "-DAuthHandlers=io.deephaven.authentication.psk.PskAuthenticationHandler",
+            f"-Dauthentication.psk={psk}",
+            "-DPeriodicUpdateGraph.targetCycleDurationMillis=250",
+            self.cfg.dh_opts,
+        ]))
+        binds = [f"dhdata-{u.name}:/data/storage"]
+        if self.cfg.shared_notebooks:
+            binds.append(f"{self.cfg.shared_notebooks}:/data/storage/notebooks/shared:ro")
+        body = {
+            "Image": self.cfg.image,
+            "Hostname": self.name(u.name),
+            "Env": [
+                f"START_OPTS={start_opts}",
+                "QDB_TOKEN_FILE=/run/qdb/token",
+                f"QDB_USER={u.name}",
+                f"QDB_HOST={self.cfg.questdb_host}",
+                "PYTHONPATH=/data/storage/notebooks:/data/storage/notebooks/shared",
+            ],
+            "Labels": {f"{LABEL}.user": u.name, f"{LABEL}.psk": psk, f"{LABEL}.route": self._route_key(u.name),
+                       **self._route_labels(u.name)},
+            "ExposedPorts": {"10000/tcp": {}},
+            "HostConfig": {
+                "PortBindings": {} if self.cfg.routing == "subdomain"
+                else {"10000/tcp": [{"HostIp": self.cfg.bind_ip, "HostPort": ""}]},
+                "Binds": binds,
+                "Memory": mem_bytes(u.mem),
+                "NanoCpus": int(u.cpus * 1e9),
+                "RestartPolicy": {"Name": "unless-stopped"},
+                "NetworkMode": self.cfg.network,
+                "Init": True,
+            },
+        }
+        try:
+            self.docker.call("POST", f"/containers/create?name={self.name(u.name)}", body)
+        except DockerError as e:
+            if e.status == 404 and "image" in str(e).lower():
+                raise DockerError(404, f"image {self.cfg.image} not found: build it (portal/setup.sh)") from e
+            raise
+        print(f"created server for {u.name} ({u.mem}, {u.cpus} cpu)", flush=True)
+
+    def _image_id(self):
+        try:
+            return self.docker.call("GET", f"/images/{self.cfg.image}/json")["Id"]
+        except DockerError:
+            return None  # missing image: _create reports it
+
+    def _route_key(self, user):
+        return f"{self.cfg.routing}:{self.host_of(user)}" if self.cfg.routing == "subdomain" else "port"
+
+    def _route_labels(self, user):
+        if self.cfg.routing != "subdomain":
+            return {}
+        r = f"dh-{user}".replace(".", "-")
+        labels = {
+            "traefik.enable": "true",
+            "traefik.docker.network": self.cfg.network,
+            f"traefik.http.routers.{r}.rule": f"Host(`{self.host_of(user)}`)",
+            f"traefik.http.routers.{r}.entrypoints": self.cfg.traefik_entrypoint,
+            f"traefik.http.services.{r}.loadbalancer.server.port": "10000",
+        }
+        if self.cfg.traefik_certresolver:
+            labels[f"traefik.http.routers.{r}.tls.certresolver"] = self.cfg.traefik_certresolver
+        return labels
+
+    def host_of(self, user):
+        return f"{user.replace('.', '-').replace('_', '-')}.{self.cfg.domain}"
+
+    def url(self, user, st, request_host=None):
+        """Browser URL of a running server, PSK included (the link logs straight in)."""
+        q = f"/ide/?psk={urllib.parse.quote(st['psk'])}"
+        if self.cfg.routing == "subdomain":
+            port = f":{self.cfg.proxy_port}" if self.cfg.proxy_port else ""
+            return f"{self.cfg.scheme}://{self.host_of(user)}{port}{q}"
+        host = self.cfg.public_host or (request_host or "localhost").split(":")[0]
+        return f"http://{host}:{st['port']}{q}"
+
+    def push_token(self, u):
+        token, exp = mint_jwt(self.cfg.jwt_secret, u.name, u.groups, self.cfg.token_ttl)
+        self.docker.put_file(self.name(u.name), "/run/qdb/token", token + "\n")
+        self.state.setdefault(u.name, {})["token_exp"] = exp
+
+    def stop(self, user):
+        with self.lock(user):
+            try:
+                self.docker.call("POST", f"/containers/{self.name(user)}/stop?t=10")
+            except DockerError as e:
+                if e.status not in (304, 404):
+                    raise
+
+    def sweep(self):
+        """Refresh tokens of active users; stop servers of idle or removed users."""
+        now = time.time()
+        for c in self.docker.managed():
+            user = c["Labels"].get(f"{LABEL}.user")
+            if c.get("State") != "running" or not user:
+                continue
+            u = self.users.get(user)
+            st = self.state.setdefault(user, {})
+            last = st.get("last_login") or c.get("Created", now)
+            try:
+                if u is None:
+                    print(f"stopping {user}: no longer a user", flush=True)
+                    self.stop(user)
+                elif now - last > self.cfg.session_hours * 3600:
+                    print(f"stopping {user}: idle for {(now - last) / 3600:.1f} h", flush=True)
+                    self.stop(user)
+                elif st.get("token_exp", 0) - now < self.cfg.token_ttl / 3:
+                    with self.lock(user):
+                        self.push_token(u)
+            except Exception as e:  # keep sweeping the others
+                print(f"sweep {user}: {e}", flush=True)
+        self._save_state()
+
+    def all_servers(self):
+        out = []
+        for c in self.docker.managed():
+            out.append({"user": c["Labels"].get(f"{LABEL}.user"), "state": c.get("State"), "status": c.get("Status")})
+        return sorted(out, key=lambda r: r["user"] or "")
+
+
+# --------------------------------------------------------------------------------- web
+
+
+PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Deephaven · QuestDB</title>
+{refresh}<style>
+:root{{--bg:#0f1115;--card:#171a21;--line:#262b36;--fg:#e8eaf0;--mut:#8b93a7;--acc:#4fb3ff;--ok:#3ccf91;--warn:#f5b041;--bad:#ff6b6b}}
+@media (prefers-color-scheme: light){{:root{{--bg:#f4f5f8;--card:#fff;--line:#e3e6ee;--fg:#141821;--mut:#5d6578;--acc:#0a6fd6;--ok:#13895b;--warn:#a86a00;--bad:#c62828}}}}
+*{{box-sizing:border-box}}body{{margin:0;font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg);
+min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px}}
+.card{{width:100%;max-width:440px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:28px}}
+h1{{font-size:20px;margin:0 0 4px}}.sub{{color:var(--mut);margin:0 0 22px;font-size:14px}}
+label{{display:block;font-size:13px;color:var(--mut);margin:14px 0 6px}}
+input{{width:100%;padding:10px 12px;border-radius:8px;border:1px solid var(--line);background:transparent;color:var(--fg);font-size:15px}}
+button,.btn{{display:inline-block;border:0;border-radius:8px;padding:10px 16px;font-size:15px;font-weight:600;cursor:pointer;text-decoration:none;
+background:var(--acc);color:#fff}}.wide{{width:100%;margin-top:20px;text-align:center}}
+.ghost{{background:transparent;color:var(--fg);border:1px solid var(--line);font-weight:500}}
+.row{{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}}.row form{{margin:0}}
+.status{{display:flex;align-items:center;gap:10px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;margin:6px 0 4px}}
+.dot{{width:10px;height:10px;border-radius:50%;background:var(--mut)}}.ready .dot{{background:var(--ok)}}.starting .dot{{background:var(--warn)}}
+.err{{color:var(--bad);font-size:14px;margin-top:12px}}.meta{{color:var(--mut);font-size:13px;margin-top:14px}}
+table{{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}}td{{padding:6px 4px;border-top:1px solid var(--line)}}
+code{{font-size:12px}}
+</style></head><body><main class="card">{body}</main></body></html>"""
+
+
+def page(body, refresh=None):
+    r = f'<meta http-equiv="refresh" content="{refresh}">' if refresh else ""
+    return PAGE.format(body=body, refresh=r).encode()
+
+
+def login_page(error=""):
+    err = f'<p class="err">{html.escape(error)}</p>' if error else ""
+    return page(f"""<h1>Deephaven on QuestDB</h1><p class="sub">Sign in to open your own Deephaven server.</p>
+<form method="post" action="/login"><label for="u">User</label><input id="u" name="user" autocomplete="username" autofocus required>
+<label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required>
+<button class="wide" type="submit">Sign in</button></form>{err}""")
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "qdb-portal"
+    app = None  # set by main
+
+    # -- helpers
+    def _send(self, code, body, ctype="text/html; charset=utf-8", headers=()):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        for k, v in headers:
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _redirect(self, to, headers=()):
+        self.send_response(303)
+        self.send_header("Location", to)
+        self.send_header("Content-Length", "0")
+        for k, v in headers:
+            self.send_header(k, v)
+        self.end_headers()
+
+    def _form(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        return {k: v[0] for k, v in urllib.parse.parse_qs(self.rfile.read(min(n, 65536)).decode()).items()}
+
+    def _session_user(self):
+        c = SimpleCookie(self.headers.get("Cookie") or "")
+        m = c.get("qdb_portal")
+        user = self.app.read_session(m.value) if m else None
+        return user if user and self.app.users.get(user) else None
+
+    def log_message(self, fmt, *args):
+        sys.stdout.write("%s %s\n" % (self.address_string(), fmt % args))
+
+    # -- routes
+    def do_GET(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/healthz":
+            return self._send(200, b"ok", "text/plain")
+        user = self._session_user()
+        if path in ("/", "/login"):
+            return self._home(user) if user else self._send(200, login_page())
+        if path == "/api/me" and user:
+            st = self.app.servers.status(user)
+            st.pop("psk", None)
+            return self._send(200, json.dumps({"user": user, "server": st}).encode(), "application/json")
+        if path == "/open" and user:
+            st = self.app.servers.status(user)
+            if st["state"] != "ready":
+                return self._redirect("/")
+            return self._redirect(self.app.servers.url(user, st, self.headers.get("Host")))
+        return self._redirect("/") if not user else self._send(404, page("<h1>Not found</h1>"))
+
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/login":
+            f = self._form()
+            user = (f.get("user") or "").strip().lower()
+            if not self.app.authenticate(user, f.get("password") or "", self.client_address[0]):
+                return self._send(401, login_page("Wrong user name or password."))
+            try:
+                self.app.servers.ensure(user)
+            except Exception as e:
+                return self._send(500, login_page(f"Could not start your server: {e}"))
+            return self._redirect("/", [("Set-Cookie", self.app.session_cookie(user))])
+        user = self._session_user()
+        if not user:
+            return self._redirect("/")
+        if path == "/logout":
+            return self._redirect("/", [("Set-Cookie", "qdb_portal=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict")])
+        try:
+            if path == "/server/start":
+                self.app.servers.ensure(user)
+            elif path == "/server/restart":
+                self.app.servers.stop(user)
+                self.app.servers.ensure(user)
+            elif path == "/server/stop":
+                self.app.servers.stop(user)
+            elif path == "/admin/stop" and self.app.users.get(user).is_admin:
+                target = self._form().get("user", "")
+                if NAME_RE.match(target):
+                    self.app.servers.stop(target)
+        except Exception as e:
+            return self._send(500, page(f'<h1>Error</h1><p class="err">{html.escape(str(e))}</p><a class="btn ghost" href="/">Back</a>'))
+        return self._redirect("/")
+
+    def _home(self, user):
+        u = self.app.users.get(user)
+        st = self.app.servers.status(user)
+        state = st["state"]
+        label = {"ready": "Running", "starting": "Starting… (about 20 s)", "stopped": "Stopped", "absent": "Not created yet"}[state]
+        if state == "ready":
+            link = self.app.servers.url(user, st, self.headers.get("Host"))
+            shown = link.split("?")[0]
+            main = ('<a class="btn wide" href="/open" target="_blank" rel="noopener">Open Deephaven</a>'
+                    f'<p class="meta">Your server: <code>{html.escape(shown)}</code><br>'
+                    f'<a href="#" onclick="navigator.clipboard.writeText({html.escape(json.dumps(link))});this.textContent=\'Link copied\';return false">'
+                    'Copy sign-in link</a> · anyone with this link works in your server, with your data access.</p>')
+        elif state == "starting":
+            main = ""
+        else:
+            main = '<form method="post" action="/server/start"><button class="wide">Start my server</button></form>'
+        ctl = []
+        if state in ("ready", "starting"):
+            ctl.append('<form method="post" action="/server/restart"><button class="ghost">Restart</button></form>')
+            ctl.append('<form method="post" action="/server/stop"><button class="ghost">Stop</button></form>')
+        ctl.append('<form method="post" action="/logout"><button class="ghost">Sign out</button></form>')
+        groups = ", ".join(u.groups) or "none"
+        exp = st.get("token_exp")
+        meta = f"QuestDB groups: <b>{html.escape(groups)}</b> · {html.escape(u.mem)} RAM · {u.cpus:g} CPU"
+        if exp:
+            meta += f"<br>Data access token renews automatically (current one valid until {time.strftime('%H:%M UTC', time.gmtime(exp))})."
+        admin = ""
+        if u.is_admin:
+            rows = "".join(
+                f"<tr><td>{html.escape(s['user'] or '?')}</td><td>{html.escape(s['status'] or '')}</td><td>"
+                + (f'<form method="post" action="/admin/stop"><input type="hidden" name="user" value="{html.escape(s["user"])}">'
+                   f'<button class="ghost" style="padding:4px 10px;font-size:13px">Stop</button></form>' if s["state"] == "running" else "")
+                + "</td></tr>"
+                for s in self.app.servers.all_servers())
+            admin = f'<p class="meta"><b>All servers</b></p><table>{rows}</table>'
+        body = f"""<h1>Hi {html.escape(user)}</h1><p class="sub">Your personal Deephaven server, fed live from QuestDB.</p>
+<div class="status {state}"><span class="dot"></span><span>{label}</span></div>{main}
+<div class="row">{''.join(ctl)}</div><p class="meta">{meta}</p>{admin}"""
+        return self._send(200, page(body, refresh=2 if state == "starting" else None))
+
+
+class App:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.users = Users(cfg.users_file, cfg)
+        self.docker = Docker(cfg.docker_socket)
+        self.servers = Servers(cfg, self.users, self.docker)
+        self._fails = {}
+
+    def authenticate(self, user, password, ip):
+        key = (user, ip)
+        n, until = self._fails.get(key, (0, 0))
+        if time.time() < until:
+            time.sleep(1)
+            return False
+        u = self.users.get(user)
+        ok = u is not None and check_password(password, u.pw_hash)
+        if not ok:
+            n += 1
+            self._fails[key] = (n, time.time() + 300 if n >= 5 else 0)
+            time.sleep(0.5)
+        else:
+            self._fails.pop(key, None)
+        return ok
+
+    def session_cookie(self, user):
+        exp = int(time.time() + self.cfg.session_hours * 3600)
+        msg = f"{user}|{exp}"
+        sig = b64url(hmac.new(self.cfg.secret, msg.encode(), hashlib.sha256).digest())
+        val = b64url(f"{msg}|{sig}".encode())
+        secure = "; Secure" if self.cfg.secure_cookies else ""
+        return f"qdb_portal={val}; Max-Age={int(self.cfg.session_hours * 3600)}; Path=/; HttpOnly; SameSite=Strict{secure}"
+
+    def read_session(self, val):
+        try:
+            user, exp, sig = b64url_dec(val).decode().rsplit("|", 2)
+            want = b64url(hmac.new(self.cfg.secret, f"{user}|{exp}".encode(), hashlib.sha256).digest())
+            if hmac.compare_digest(sig, want) and time.time() < int(exp):
+                return user
+        except (ValueError, UnicodeDecodeError):
+            pass
+        return None
+
+    def reaper(self):
+        while True:
+            try:
+                self.servers.sweep()
+            except Exception as e:
+                print(f"sweep failed: {e}", flush=True)
+            time.sleep(min(60, max(5, self.cfg.token_ttl // 10)))
+
+
+def main(argv):
+    if len(argv) > 1 and argv[1] == "hash-password":
+        import getpass
+        pw = argv[2] if len(argv) > 2 else getpass.getpass("password: ")
+        print(hash_password(pw))
+        return
+    if len(argv) > 1 and argv[1] == "mint":
+        # portal.py mint <principal> [group,group] [days]  -- service-account token (e.g. ingest)
+        secret = (_env("QDB_JWT_SECRET") or "").encode()
+        if len(secret) < 16:
+            sys.exit("QDB_JWT_SECRET not set")
+        groups = [g for g in (argv[3] if len(argv) > 3 else "").split(",") if g]
+        days = float(argv[4]) if len(argv) > 4 else 365
+        print(mint_jwt(secret, argv[2], groups, days * 86400)[0])
+        return
+    cfg = Config()
+    app = App(cfg)
+    Handler.app = app
+    threading.Thread(target=app.reaper, daemon=True, name="reaper").start()
+    srv = ThreadingHTTPServer(("0.0.0.0", cfg.port), Handler)
+    print(f"portal on :{cfg.port} (image {cfg.image}, network {cfg.network}, users {cfg.users_file})", flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main(sys.argv)

@@ -1,0 +1,9 @@
+# Portal users: <user> <password hash> <QuestDB groups, comma separated, or -> [mem=8g] [cpus=2]
+#   hash:    python3 portal/portal.py hash-password
+#   add one: portal/adduser.sh <user> <groups> [mem] [cpus]
+# Groups are what QuestDB's grants (portal/conf/acl.conf) refer to; "admin" can read and do
+# everything and sees all servers in the portal. Edits apply on the next login; a removed user's
+# server is stopped within a minute.
+#
+# alice  pbkdf2_sha256$600000$...  quant           mem=16g cpus=4
+# bob    pbkdf2_sha256$600000$...  research
