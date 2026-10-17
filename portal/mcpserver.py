@@ -16,11 +16,9 @@ SERVER_INFO = {"name": "deephaven-questdb", "title": "Deephaven on QuestDB", "ve
 PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL = -32700, -32600, -32601, -32602, -32603
 
 
-def tool_list(names=None):
+def tool_list(app):
     out = []
-    for t in tools.TOOLS.values():
-        if names is not None and t["name"] not in names:
-            continue
+    for t in tools.available(app):
         out.append({"name": t["name"], "title": t["title"], "description": t["description"],
                     "inputSchema": t["input_schema"], "annotations": {"title": t["title"], **t["annotations"]}})
     return out
@@ -62,10 +60,10 @@ class McpServer:
             if method == "ping":
                 return _ok(mid, {})
             if method == "tools/list":
-                return _ok(mid, {"tools": tool_list()})
+                return _ok(mid, {"tools": tool_list(self.app)})
             if method == "tools/call":
                 name = params.get("name")
-                if name not in tools.TOOLS:
+                if name not in {t["name"] for t in tools.available(self.app)}:
                     return _err(mid, INVALID_PARAMS, f"unknown tool {name}")
                 args = params.get("arguments") or {}
                 if not isinstance(args, dict):

@@ -41,7 +41,7 @@ TOOLS = {}
 
 
 def tool(name, description, properties=None, required=(), read_only=False, destructive=False,
-         idempotent=False, title=None):
+         idempotent=False, title=None, requires=None):
     def deco(fn):
         TOOLS[name] = {
             "name": name,
@@ -52,9 +52,15 @@ def tool(name, description, properties=None, required=(), read_only=False, destr
             "annotations": {"readOnlyHint": read_only, "destructiveHint": destructive,
                             "idempotentHint": idempotent, "openWorldHint": False},
             "handler": fn,
+            "requires": requires,  # an optional App service (e.g. "apps"): hidden when it is off
         }
         return fn
     return deco
+
+
+def available(app):
+    """The tools this portal offers (optional services that are off are left out)."""
+    return [t for t in TOOLS.values() if not t["requires"] or getattr(app, t["requires"], None) is not None]
 
 
 def register(name, description, handler, **kw):

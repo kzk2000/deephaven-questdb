@@ -47,6 +47,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LABEL = "io.qdb.portal"
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # companion modules (chat, tools, ...)
+import apps as apps_mod  # noqa: E402
+import apps_ui  # noqa: E402
 import chat as chat_mod  # noqa: E402
 import chat_ui  # noqa: E402
 import dhexec  # noqa: E402
@@ -130,6 +132,14 @@ class Config:
         # MCP clients act with the groups the user had at their last portal sign-in; older than this,
         # they must sign in again (the portal learns group changes and offboarding at sign-in)
         self.mcp_stale_days = float(_env("PORTAL_MCP_STALE_DAYS", "7"))
+        # published apps (always-on notebooks shared as live pages)
+        self.apps_enabled = _env("PORTAL_APPS", "true").lower() == "true"
+        self.apps_dir = _env("PORTAL_APPS_DIR", "/var/lib/portal/apps")
+        self.app_mem = _env("PORTAL_APP_MEM", "4g")
+        self.app_cpus = float(_env("PORTAL_APP_CPUS", "1"))
+        self.apps_per_user = int(_env("PORTAL_APPS_PER_USER", "5"))
+        self.apps_groups = [g for g in (_env("PORTAL_APPS_GROUPS", "") or "").split(",") if g]  # who may publish
+        self.apps_stale_days = float(_env("PORTAL_APPS_STALE_DAYS", "30"))
         # Traefik middlewares in front of every user's server (proxy mode: the forward-auth chain)
         self.server_middlewares = _env("PORTAL_TRAEFIK_MIDDLEWARES", "")
         if self.auth not in ("local", "proxy"):
@@ -158,6 +168,19 @@ def mint_jwt(secret, sub, groups, ttl):
     payload = b64url(json.dumps(claims, separators=(",", ":")).encode())
     sig = b64url(hmac.new(secret, f"{header}.{payload}".encode(), hashlib.sha256).digest())
     return f"{header}.{payload}.{sig}", claims["exp"]
+
+
+def verify_jwt(secret, token):
+    """Claims of a token minted by mint_jwt (signature and expiry checked), else None."""
+    try:
+        header, payload, sig = token.split(".")
+        want = b64url(hmac.new(secret, f"{header}.{payload}".encode(), hashlib.sha256).digest())
+        if not hmac.compare_digest(sig, want):
+            return None
+        claims = json.loads(b64url_dec(payload))
+    except (ValueError, AttributeError):
+        return None
+    return claims if claims.get("exp", 0) > time.time() and claims.get("iss") == "qdb-portal" else None
 
 
 PBKDF2_ITER = 600_000
@@ -751,11 +774,13 @@ class Handler(BaseHTTPRequestHandler):
             return None, "forbidden"  # not through Traefik's auth chain: headers cannot be trusted
         name = (self.headers.get("X-Auth-Request-Preferred-Username")
                 or self.headers.get("X-Auth-Request-User") or "").strip().lower()
-        if not NAME_RE.match(name) or name in RESERVED:
+        if not NAME_RE.match(name) or name in RESERVED or name.startswith("app-"):
             return None, f"The user name {name!r} cannot be used here (lower case letters, digits, _ . -)."
         groups = self.app.users.map_groups((self.headers.get("X-Auth-Request-Groups") or "").split(","))
         if self.app.users.observe(name, groups):
             self.app.groups_changed(name)
+        if groups and self.app.apps is not None:
+            self.app.apps.unblock(name)
         if not groups:
             return None, (f"You are signed in as {name}, but not in any {self.app.cfg.group_prefix}* group, "
                           "so you have no data access. Ask an administrator to add you to one.")
@@ -774,6 +799,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, b"forbidden", "text/plain")
         host = (self.headers.get("X-Forwarded-Host") or "").split(":")[0].lower()
         u = self.app.users.get(user)
+        apps = self.app.apps
+        app_name = apps.name_from_host(host) if apps is not None else None
+        if app_name is not None:  # app-<name>.<domain>: its viewers
+            if apps.can_view(user, app_name):
+                return self._send(200, b"", "text/plain")
+            return self._send(403, b"not shared with you", "text/plain")
         if host == self.app.servers.host_of(user) or (u is not None and u.is_admin):
             return self._send(200, b"", "text/plain")
         return self._send(403, b"not your server", "text/plain")
@@ -786,6 +817,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path == "/healthz":
             return self._send(200, b"ok", "text/plain")
+        if path == "/internal/apps/connect":
+            return self._app_connect()
         if self.app.cfg.auth == "proxy":
             if path == "/authz":
                 return self._authz()
@@ -832,7 +865,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.app.servers.ensure(user)
             except Exception as e:
                 return self._send(500, login_page(f"Could not start your server: {e}"))
-            to = nxt if nxt.startswith("/oauth/authorize?") or nxt in ("/chat", "/connect") else "/"
+            if self.app.apps is not None:
+                self.app.apps.unblock(user)
+            to = nxt if nxt.startswith("/oauth/authorize?") or nxt in ("/chat", "/connect", "/apps") else "/"
             return self._redirect(to, [("Set-Cookie", self.app.session_cookie(user))])
         user = self._session_user()
         if not user:
@@ -915,6 +950,8 @@ class Handler(BaseHTTPRequestHandler):
             self._sse(user, q.get("conv", ""), int(q.get("since") or 0))
         elif path == "/connect":
             self._connect_page(user)
+        elif self.app.apps is not None and (path == "/apps" or path.startswith("/apps/")):
+            self._apps_get(path, user)
         else:
             return False
         return True
@@ -943,6 +980,9 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(404, {"error": "not found"})
             except ValueError as e:
                 self._json(400, {"error": str(e)})
+            return True
+        if self.app.apps is not None and path.startswith("/apps/"):
+            self._apps_post(path, user)
             return True
         if path == "/connect/token":
             f = self._form()
@@ -1057,6 +1097,106 @@ You can revoke it at any time on the <a href="/connect">Connect Claude</a> page.
             return self._redirect(oauth.error_redirect(p, "access_denied", "the user denied access"))
         return self._redirect(oauth.issue_code(user, client, p))
 
+    # -- published apps ------------------------------------------------------------------------------
+    def _apps_catalog(self, user, msg=""):
+        apps = self.app.apps
+        sums = [apps.summary(user, n) for n in apps.visible(user)]
+        u = self.app.users.get(user)
+        can = u is not None and (not self.app.cfg.apps_groups or u.is_admin
+                                 or bool(set(u.groups) & set(self.app.cfg.apps_groups)))
+        return self._send(200, apps_ui.catalog_page(user, sums, can, msg, chat=self.app.chat.enabled))
+
+    def _apps_get(self, path, user):
+        apps = self.app.apps
+        if path == "/apps":
+            return self._apps_catalog(user, self._query().get("msg", ""))
+        parts = path.split("/")[2:]
+        name = parts[0]
+        if not apps.can_view(user, name):
+            return self._send(404, page('<h1>Not found</h1><p>No such app, or it is not shared with you.</p>'
+                                        '<a class="btn ghost" href="/apps">All apps</a>'))
+        if parts[1:] == ["logs"]:
+            if not apps.can_manage(user, name):
+                return self._send(403, b"owner or admin only", "text/plain")
+            return self._send(200, apps.logs(name, self._query().get("lines", 300)).encode(), "text/plain; charset=utf-8")
+        if parts[1:]:
+            return self._send(404, page("<h1>Not found</h1>"))
+        a, st = apps.get(name), apps.status(name)
+        origin = apps.origin(name)
+        if origin is None and st.get("psk"):  # port routing: the app's published port
+            c = self.app.docker.inspect(apps.container(name)) or {}
+            ports = ((c.get("NetworkSettings") or {}).get("Ports") or {}).get("10000/tcp") or []
+            host = self.app.cfg.public_host or (self.headers.get("Host") or "localhost").split(":")[0]
+            origin = f"http://{host}:{ports[0]['HostPort']}" if ports else ""
+        messages = {"starting": "Starting the app server (about 30 s)...", "stopped": "This app is stopped.",
+                    "absent": "This app is not deployed.", "error": "The app's notebook failed."}
+        msg = messages.get(st["state"], "")
+        if st.get("reason"):
+            msg += f" ({st['reason']})"
+        cfg = {"name": name, "title": a.get("title") or name, "owner": a["owner"], "version": st.get("version"),
+               "state": st["state"], "stateLabel": apps_ui._state_label(st), "fields": st.get("fields", []),
+               "origin": origin, "psk": st.get("psk") if st["state"] == "running" else None, "message": msg,
+               "error": st.get("error") if apps.can_manage(user, name) else None}
+        return self._send(200, apps_ui.viewer_page(cfg))
+
+    def _apps_post(self, path, user):
+        apps = self.app.apps
+        f = self._form()
+        parts = path.split("/")[2:]
+        try:
+            if parts == ["publish"]:
+                apps.publish(user, (f.get("name") or "").strip(), f.get("notebook") or "",
+                             title=f.get("title") or None, viewers=f.get("viewers") or None)
+                return self._redirect(f"/apps?msg={urllib.parse.quote('Published; it starts in about 30 s.')}")
+            if len(parts) != 2:
+                return self._send(404, page("<h1>Not found</h1>"))
+            name, action = parts
+            apps._need_manage(user, name)
+            if action in ("start", "restart"):
+                apps.deploy(name)
+            elif action == "stop":
+                apps.stop(name, "stopped by its owner")
+            elif action == "rollback":
+                a = apps.get(name)
+                n = int(f.get("version") or 0)
+                apps._version(a, n)
+                with apps.lock:
+                    a["current"] = n
+                    apps._save()
+                apps.deploy(name)
+            elif action == "settings":
+                apps.settings(name, viewers=f.get("viewers", ""))
+            elif action == "delete":
+                apps.delete(name)
+            else:
+                return self._send(404, page("<h1>Not found</h1>"))
+            return self._redirect("/apps")
+        except tools.ToolError as e:
+            return self._apps_catalog(user, str(e))
+        except (ValueError, DockerError) as e:
+            return self._apps_catalog(user, f"Failed: {e}")
+
+    def _app_connect(self):
+        """GET /internal/apps/connect?app=x from a user's server (qdb_apps.published): bearer = the
+        QuestDB token the portal gave that server. Returns how to reach the app if its owner shared it."""
+        apps = self.app.apps
+        auth = self.headers.get("Authorization") or ""
+        claims = verify_jwt(self.app.cfg.jwt_secret, auth[7:].strip()) if auth[:7].lower() == "bearer " else None
+        if claims is None:
+            return self._json(401, {"error": "a valid server token is required"})
+        if apps is None:
+            return self._json(404, {"error": "published apps are turned off"})
+        name = self._query().get("app", "")
+        user = claims.get("sub", "")
+        if not apps.can_view(user, name):
+            return self._json(404, {"error": f"no app {name!r} shared with {user}"})
+        st = apps.status(name)
+        if st["state"] not in ("running", "starting"):
+            return self._json(409, {"error": f"{name} is {st['state']}", "state": st["state"]})
+        return self._json(200, {"app": name, "host": apps.container(name), "port": 10000, "psk": st.get("psk"),
+                                "app_id": f"qdb.app.{name}", "state": st["state"],
+                                "fields": [x["name"] for x in st.get("fields", [])]})
+
     def _offboard(self):
         """POST /internal/offboard?user=x from inside the portal container (sso-user.sh disable):
         revoke Claude access, forget the user's groups, stop their server."""
@@ -1065,8 +1205,9 @@ You can revoke it at any time on the <a href="/connect">Connect Claude</a> page.
         user = self._query().get("user", "")
         if not NAME_RE.match(user):
             return self._send(400, b"bad user", "text/plain")
-        n = self.app.offboard(user)
-        return self._send(200, f"{user}: {n} Claude grant(s) revoked, server stopped\n".encode(), "text/plain")
+        n, napps = self.app.offboard(user)
+        return self._send(200, f"{user}: {n} Claude grant(s) revoked, {napps} app(s) stopped, server stopped\n".encode(),
+                          "text/plain")
 
     def _home(self, user):
         u = self.app.users.get(user)
@@ -1116,12 +1257,16 @@ You can revoke it at any time on the <a href="/connect">Connect Claude</a> page.
                 for s in self.app.servers.all_servers())
             admin = f'<p class="meta"><b>All servers</b></p><table>{rows}</table>'
         claude = ""
+        if self.app.apps is not None and not (self.app.chat.enabled or self.app.cfg.mcp_enabled):
+            claude = '<div class="row"><a class="btn ghost" href="/apps">Published apps</a></div>'
         if self.app.chat.enabled or self.app.cfg.mcp_enabled:
             links = []
             if self.app.chat.enabled:
                 links.append('<a class="btn" href="/chat">Chat with Claude</a>')
             if self.app.cfg.mcp_enabled:
                 links.append('<a class="btn ghost" href="/connect">Connect Claude Desktop / Code</a>')
+            if self.app.apps is not None:
+                links.append('<a class="btn ghost" href="/apps">Published apps</a>')
             claude = ('<p class="meta"><b>Claude</b>: describe what you want; Claude writes the notebooks, runs them in '
                       'your server and shows the live tables.</p><div class="row">' + "".join(links) + "</div>")
         body = f"""<h1>Hi {html.escape(user)}</h1><p class="sub">Your personal Deephaven server, fed live from QuestDB.</p>
@@ -1146,6 +1291,7 @@ class App:
         self.oauth = oauth_mod.OAuthServer(cfg.secret, cfg.oauth_file, issuer=cfg.mcp_url,
                                            resource=cfg.mcp_url + "/mcp",
                                            authorize_url=cfg.public_url + "/oauth/authorize")
+        self.apps = apps_mod.Apps(self, cfg, sys.modules[__name__]) if cfg.apps_enabled else None
         self.mcp = mcpserver.McpServer(self, lambda user: chat_mod.guide(self, user))
 
     def offboard(self, user):
@@ -1158,8 +1304,9 @@ class App:
             self.executor.reset(user)
         except Exception:
             pass
+        napps = self.apps.offboard(user) if self.apps is not None else 0
         self.servers.stop(user)
-        return n
+        return n, napps
 
     def mcp_user_ok(self, user):
         """MCP calls act with the groups seen at the user's last portal sign-in; refuse when that is old
@@ -1218,6 +1365,8 @@ class App:
         while True:
             try:
                 self.servers.sweep()
+                if self.apps is not None:
+                    self.apps.sweep()
             except Exception as e:
                 print(f"sweep failed: {e}", flush=True)
             time.sleep(min(60, max(5, self.cfg.token_ttl // 10)))

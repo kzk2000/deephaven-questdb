@@ -327,7 +327,7 @@ class ChatService:
         ctx = tools.Context(self.app, user, "chat")
         budget = self.budget(user)
         tool_defs = [{"name": t["name"], "description": t["description"], "input_schema": t["input_schema"]}
-                     for t in tools.TOOLS.values()]
+                     for t in tools.available(self.app)]
         msgs = conv["messages"]
         try:
             for _step in range(MAX_STEPS):

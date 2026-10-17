@@ -114,6 +114,34 @@ in the portal. One tool registry (`tools.py`) serves both entry points:
   is logged (`tool <chat|mcp> <user> <tool> ...`).
 - Tests: `python3 portal/test/test_claude.py` (OAuth, MCP protocol, tools, chat; no Docker).
 
+## Published apps (persistent queries for Community)
+
+A user (or Claude, `app_publish`) publishes a notebook as an always-on app; viewers open it as a live page.
+
+- Publish freezes the notebook (+ `include`d helper files) as version N under `PORTAL_APPS_DIR` and starts
+  `app-<name>` from the user-server image in Application Mode (`-Ddeephaven.application.dir=/qdb-app`) with
+  `-Ddeephaven.console.disable=true`: viewers can open, sort and filter its objects but cannot run code.
+  The notebook's top-level tables, figures and deephaven.ui components (or the listed `fields`) become
+  application fields and query-scope variables. Success or the traceback is written to
+  `/tmp/qdb-app/status.json` in the app and shown to the owner (and to Claude, which can fix and republish).
+- Viewers: owner, admins, and `group:<g>` / `user:<u>` / `all` (every signed-in user). Traefik routes
+  `app-<name>.<domain>` through the server middleware chain; `portal:/authz` checks the viewer list.
+  `/apps` is the catalog (open, restart/stop, logs, version picker = rollback, viewers, delete, publish form);
+  `/apps/<name>` the full-screen viewer (one tab per object, shareable `?view=`). User names starting
+  with `app-` are refused (host-name clash).
+- An app reads QuestDB as its owner (token with the owner's current groups, refreshed by the sweep). It is
+  stopped when the owner loses access: no `qdb-*` group, `sso-user.sh disable`, or no portal sign-in for
+  `PORTAL_APPS_STALE_DAYS` (30); it restarts at the owner's next sign-in. Choose viewers accordingly: they
+  see what the owner's grants allow the app to show.
+- From another user's notebook: `from qdb_apps import published; t = published("btc-desk", "positions")`
+  (Barrage subscription; the portal's `/internal/apps/connect` checks the caller's server token and the
+  viewer list). Tables only; figures and ui components are opened from the app page.
+- Limits: `PORTAL_APPS_PER_USER` (5), `PORTAL_APP_MEM` (4g) / `PORTAL_APP_CPUS` (1), capped at the owner's
+  group limits and the host; `PORTAL_APPS_GROUPS` restricts who may publish (default everyone);
+  `PORTAL_APPS=false` turns the feature off (the app tools disappear from the chat and MCP).
+- Claude tools: `app_list`, `app_publish`, `app_status`, `app_logs`, `app_control` (start/stop/restart/rollback),
+  `app_settings`, `app_delete`.
+
 ## Security notes
 
 - Traefik, the portal and `sso-user.sh` use the Docker socket: treat them as root on the host.

@@ -11,6 +11,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
+import apps  # noqa: E402
 import chat  # noqa: E402
 import dhexec  # noqa: E402
 import mcpserver  # noqa: E402
@@ -137,6 +138,55 @@ class ChatTest(unittest.TestCase):
                               {"type": "tool_end", "id": "t", "name": "run_code", "text": "ok", "is_error": False,
                                "data": {}, "seconds": 0.1, "seq": 4}])
         self.assertIn("ab", json.dumps(d))
+
+
+class AppsTest(unittest.TestCase):
+    def test_viewers(self):
+        self.assertEqual(apps.parse_viewers("group:Quant, user:bob  all"), ["group:quant", "user:bob", "all"])
+        for bad in ("quant", "team:x", "user:"):
+            with self.assertRaises(tools.ToolError):
+                apps.parse_viewers(bad)
+
+    def test_runner(self):
+        """The Application Mode runner, with stand-ins for Deephaven's modules."""
+        import types
+        d = tempfile.mkdtemp()
+        dh, appmode, table = (types.ModuleType(n) for n in ("deephaven", "deephaven.appmode", "deephaven.table"))
+        state = {}
+        appmode.get_app_state = lambda: state
+        Table = type("Table", (), {"__module__": "deephaven.table", "size": 3, "is_refreshing": True})
+        table.Table = Table
+        sys.modules.update({"deephaven": dh, "deephaven.appmode": appmode, "deephaven.table": table})
+        try:
+            nb, status = os.path.join(d, "nb.py"), os.path.join(d, "status.json")
+
+            def run(src, fields=None):
+                state.clear()
+                with open(nb, "w") as f:
+                    f.write(src)
+                code = apps.runner_script("notebooks/desk.py", fields).replace("/qdb-app/notebook.py", nb)
+                code = code.replace(json.dumps(apps.STATUS_FILE), json.dumps(status))
+                exec(compile(code, "/qdb-app/run.py", "exec"), {"__name__": "__main__"})
+                with open(status) as f:
+                    return json.load(f)
+
+            r = run("from deephaven.table import Table\npositions = Table()\n_hidden = Table()\nn = 1\n")
+            self.assertTrue(r["ok"], r.get("error"))
+            self.assertEqual([x["name"] for x in r["fields"]], ["positions"])
+            self.assertIn("positions", state)
+            r = run("from deephaven.table import Table\na = Table()\n", fields=["b"])
+            self.assertFalse(r["ok"])
+            self.assertIn("not created", r["error"])
+            r = run("x = 1/0\n")
+            self.assertIn("ZeroDivisionError", r["error"])
+            self.assertIn("notebooks/desk.py", r["error"])
+        finally:
+            for n in ("deephaven", "deephaven.appmode", "deephaven.table"):
+                sys.modules.pop(n, None)
+
+    def test_tools_hidden_when_off(self):
+        names = {t["name"] for t in tools.available(FakeApp())}
+        self.assertNotIn("app_publish", names)
 
 
 if __name__ == "__main__":

@@ -92,6 +92,13 @@ services:
       PORTAL_MCP: ${PORTAL_MCP:-true}
       PORTAL_MCP_URL: ${PORTAL_MCP_URL:-}
       PORTAL_MCP_STALE_DAYS: ${PORTAL_MCP_STALE_DAYS:-7}
+      # published apps: always-on notebooks shared as live pages (app-<name>.<domain>)
+      PORTAL_APPS: ${PORTAL_APPS:-true}
+      PORTAL_APPS_PER_USER: ${PORTAL_APPS_PER_USER:-5}
+      PORTAL_APP_MEM: ${PORTAL_APP_MEM:-4g}
+      PORTAL_APP_CPUS: ${PORTAL_APP_CPUS:-1}
+      PORTAL_APPS_GROUPS: ${PORTAL_APPS_GROUPS:-}
+      PORTAL_APPS_STALE_DAYS: ${PORTAL_APPS_STALE_DAYS:-30}
     labels:
       - traefik.enable=true
       - traefik.http.routers.qdb-portal.rule=Host(`${PORTAL_DOMAIN:-dh.localhost}`)
