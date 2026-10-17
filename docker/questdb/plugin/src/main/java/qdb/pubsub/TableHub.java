@@ -171,17 +171,21 @@ final class TableHub {
      * {@code seconds < 0}) into {@code sink}, and returns the seqTxn the snapshot reflects.
      * The subscriber then receives only rows of later transactions.
      */
-    long snapshot(long seconds, Subscriber sink, SnapshotBuffer buf) {
-        return snapshotWhere(seconds < 0 ? "" : " WHERE " + schema.tsColumn() + " >= dateadd('s', -" + seconds + ", now())", sink, buf);
+    long snapshot(long seconds, Subscriber sink, SnapshotBuffer buf, String and) {
+        return snapshotWhere(seconds < 0 ? "" : " WHERE " + schema.tsColumn() + " >= dateadd('s', -" + seconds + ", now())", sink, buf, and);
     }
 
     /** Snapshot of rows with {@code ts >= ticks} (designated timestamp units). */
-    long snapshotSince(long ticks, Subscriber sink, SnapshotBuffer buf) {
+    long snapshotSince(long ticks, Subscriber sink, SnapshotBuffer buf, String and) {
         return snapshotWhere(" WHERE " + schema.tsColumn() + " >= cast(" + ticks + " as "
-                + (schema.nanos ? "timestamp_ns" : "timestamp") + ")", sink, buf);
+                + (schema.nanos ? "timestamp_ns" : "timestamp") + ")", sink, buf, and);
     }
 
-    private long snapshotWhere(String where, Subscriber sink, SnapshotBuffer buf) {
+    /** {@code and}: an extra predicate (the subscriber's filter) or null */
+    private long snapshotWhere(String where, Subscriber sink, SnapshotBuffer buf, String and) {
+        if (and != null) {
+            where = where.isEmpty() ? " WHERE " + and : where + " AND " + and;
+        }
         String sql = "SELECT " + schema.selectList() + " FROM '" + token.getTableName().replace("'", "''") + "'" + where;
         for (int attempt = 0; ; attempt++) {
             long before = currentReaderSeqTxn();

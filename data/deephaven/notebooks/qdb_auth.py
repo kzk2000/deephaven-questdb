@@ -37,3 +37,15 @@ def headers():
     """HTTP headers for QuestDB's REST API (/exec)."""
     t = token()
     return {"Authorization": f"Bearer {t}"} if t else {}
+
+
+def symbol_filter(values, column="symbol"):
+    """`WHERE` clause for push subscriptions: only rows whose SYMBOL column is one of `values`
+    (QuestDB filters before sending). None/empty -> "" (all rows)."""
+    if not values:
+        return ""
+    if isinstance(values, str):
+        values = [values]
+    col = '"' + column.replace('"', '""') + '"'
+    vals = ",".join("'" + str(v).replace("'", "''") + "'" for v in values)
+    return f" WHERE {col} IN ({vals})"

@@ -1,0 +1,53 @@
+# Ingest at scale: many symbols, trades + quotes + books
+
+```
+feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: binance/quotes x100, binance/trades x100 ─┐
+                          ├─ worker 1           ── binance/quotes x100, binance/books x6, ...              ├─▶ QuestDB (QWP)
+                          ├─ worker N ...                                                                  │   trades, quotes,
+                          └─ legacy: perps (src/script/cryptofeed_3_perps.py)                             ─┘   orderbooks, ingest_stats
+```
+
+- **`feeds.yaml`** lists venues, symbols and channels. Edit it and `docker compose restart cryptofeed`.
+  Channels:
+  - `trades` → `trades` (fast path: no per-message dict; replays dropped).
+  - `quotes` → `quotes`: top of book. `L1_BOOK` where cryptofeed has it (Deribit, Hyperliquid, ...),
+    else `TICKER` with sizes read from the venue's payload (Binance, Coinbase, Kraken, OKX, Bybit).
+    Unchanged quotes are skipped; `conflate_ms` caps rows per symbol.
+  - `books` → `orderbooks`: top `depth` levels, at most one snapshot per symbol per `interval_ms`
+    (the latest state is always written).
+- **Sharding**: one websocket connection per venue/channel/`max_symbols_per_connection` symbols;
+  connections packed onto `workers` processes (default: CPUs − 1) by estimated message rate.
+  Each worker: its own event loop (uvloop) and QuestDB sender.
+- **Supervisor** (`src/ingest/supervisor.py`, the container's entry point): creates tables and views,
+  starts the workers and legacy feeds, restarts any that exit (backoff 1 s → 60 s).
+- **Durability**: the QuestDB client's store-and-forward spool (`QUESTDB_SF_DIR`, volume
+  `cryptofeed-spool`) keeps unacknowledged rows across QuestDB outages and container restarts.
+- **Health**: every 10 s each worker writes msgs/s, rows/s, exchange→receipt delay p50/p99,
+  event-loop lag p99/max, rejections and memory to `ingest_stats`. The view `ingest_health` has the
+  newest row per worker/channel, and `notebooks/ingest_dashboard.py` is the live Deephaven dashboard.
+- **Users subscribe to a few symbols**: `push_table("quotes", symbols=["BTC-USDT", "ETH-USDT"])`.
+  QuestDB filters before sending (`SUBSCRIBE quotes WHERE symbol IN (...)`).
+
+## Sizing
+
+Measured on one core (synthetic messages; our code only, with cryptofeed's parsing and the QuestDB
+client's encoding excluded): trades ~175k msg/s; quotes ~250k msg/s (75% unchanged, skipped);
+books ~70k updates/s conflated to one row per symbol per 250 ms. Trade path 2.2 µs vs 3.8 µs before
+(1.8×). In production cryptofeed's JSON parsing and book maintenance dominate, so size by the
+dashboard: **loop lag p99 above ~50 ms means a worker is saturated.** Add workers, lower
+`max_symbols_per_connection`, raise `conflate_ms`/`interval_ms`, or move heavy books to their own venue
+entry. Beyond tens of thousands of messages/s per venue, a compiled ingester (Rust/Java) writing the
+same tables is the next step.
+
+QuestDB side: `quotes` is HOUR-partitioned with a 3-day TTL (`QUESTDB_QUOTES_TTL`), DEDUP on
+(timestamp, exchange, symbol), plus `quotes_1s` (SAMPLE BY 1s: last bid/ask/sizes, mean spread in
+bps, updates). Symbol columns get capacity 16384 (`QUESTDB_SYMBOL_CAPACITY`); existing tables are
+raised at startup. Each worker flush is one WAL commit per table: keep `flush_ms` ≥ 50 with many workers.
+
+## Tested (2026-10-17, synthetic feeds into a real QuestDB)
+
+3 workers, 320 symbols, ~2.6k msg/s, 20 s: trades 32,320 sent = 32,320 stored (replays dropped, no
+duplicate ids), quote changes 8,320 = 8,320, books 618 = 618, stats and health rows present, the
+`quotes_1s` view complete. Workers survived a QuestDB restart. A Deephaven subscription filtered to
+3 of 320 symbols stayed equal to QuestDB (210 = 210) across that restart. Unit tests:
+`tests/unit/test_ingest.py`. Not run here: cryptofeed against live venues (no exchange access).

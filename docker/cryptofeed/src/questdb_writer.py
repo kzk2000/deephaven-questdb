@@ -76,6 +76,8 @@ class QuestDBWriter:
         trades_table="trades",
         orderbooks_table="orderbooks",
         auto_flush_interval_ms=None,
+        quotes_table="quotes",
+        sender_id=None,
     ):
         """
         Initialize QuestDB writer with official SDK
@@ -105,11 +107,13 @@ class QuestDBWriter:
         self.verbose = verbose
         self.trades_table = trades_table
         self.orderbooks_table = orderbooks_table
+        self.quotes_table = quotes_table
         # unique suffix for trades that arrive without an id (see write_trade)
         self._synthetic_ids = itertools.count(1)
         # (exchange, symbol, trade_id) of recent trades: a replay gets a fresh receipt
         # timestamp, so the table's DEDUP (which keys on timestamp) cannot catch it
         self._seen_trades = collections.OrderedDict()
+        self._seen_capacity = int(os.environ.get("QUESTDB_SEEN_TRADES", SEEN_TRADES_CAPACITY))
         self.replays_skipped = 0
         # rows/frames the server rejected (QWP reports these asynchronously)
         self._rejections = [0]
@@ -129,6 +133,13 @@ class QuestDBWriter:
         self._token = os.environ.get("QUESTDB_TOKEN") or None
         if self._token and protocol in ("ws", "wss", "http", "https"):
             self.conf += f"token={self._token};"
+        # Store-and-forward (QWP only): unacknowledged rows are spooled to disk and replayed after a
+        # QuestDB outage or a restart of this process. sender_id must be stable per process.
+        spool = os.environ.get("QUESTDB_SF_DIR")
+        if spool and protocol in ("ws", "wss"):
+            sid = sender_id or os.environ.get("QUESTDB_SENDER_ID") or "writer"
+            os.makedirs(spool, exist_ok=True)
+            self.conf += f"sf_dir={spool};sender_id={sid};"
 
         # HTTP port for SQL queries (REST API)
         self.http_port = http_port
@@ -183,6 +194,58 @@ class QuestDBWriter:
     # Row writers (for both trades and orderbooks)
     # =========================================================================
 
+    def write_trade_fields(self, exchange, symbol, side, price, size, trade_id, timestamp, receipt_timestamp):
+        """Hot path for plain spot/perp trades (no dict, no contract extras). price/size: floats;
+        timestamp/receipt_timestamp: epoch seconds (exchange time may be None). False = skipped."""
+        if trade_id is None or trade_id == "":
+            trade_id = f"rx-{time.time_ns()}-{next(self._synthetic_ids)}"
+        else:
+            trade_id = str(trade_id)
+            key = (exchange, symbol, trade_id)
+            seen = self._seen_trades
+            if key in seen:
+                self.replays_skipped += 1
+                return False
+            seen[key] = None
+            if len(seen) > self._seen_capacity:
+                seen.popitem(last=False)
+        columns = {
+            "price": price,
+            "size": size,
+            "trade_id": trade_id,
+            "size_native": size,
+            "contract_size": 1.0,
+            "notional_usd": price * size,
+        }
+        if timestamp:
+            columns["exchange_timestamp"] = TimestampNanos(int(timestamp * 1_000_000_000))
+        self._sender.row(
+            self.trades_table,
+            symbols={"exchange": exchange, "symbol": symbol, "side": side,
+                     "size_unit": "BASE", "contract_type": "spot"},
+            columns=columns,
+            at=TimestampNanos(int((receipt_timestamp or timestamp or time.time()) * 1_000_000_000)),
+        )
+        self._arm_flush()
+        return True
+
+    def write_quote(self, exchange, symbol, bid_price, bid_size, ask_price, ask_size, timestamp, receipt_timestamp):
+        """One top-of-book row (sizes may be None when the venue's ticker has none)."""
+        columns = {"bid_price": bid_price, "ask_price": ask_price}
+        if bid_size is not None:
+            columns["bid_size"] = bid_size
+        if ask_size is not None:
+            columns["ask_size"] = ask_size
+        if timestamp:
+            columns["exchange_timestamp"] = TimestampNanos(int(timestamp * 1_000_000_000))
+        self._sender.row(
+            self.quotes_table,
+            symbols={"exchange": exchange, "symbol": symbol},
+            columns=columns,
+            at=TimestampNanos(int((receipt_timestamp or timestamp or time.time()) * 1_000_000_000)),
+        )
+        self._arm_flush()
+
     def write_trade(self, data):
         """
         Write trade data to QuestDB via the SDK sender (QWP by default)
@@ -219,7 +282,7 @@ class QuestDBWriter:
                     self.replays_skipped += 1
                     return
                 self._seen_trades[key] = None
-                if len(self._seen_trades) > SEEN_TRADES_CAPACITY:
+                if len(self._seen_trades) > self._seen_capacity:
                     self._seen_trades.popitem(last=False)
 
             # The designated timestamp is when we received the trade: rows then commit in
@@ -372,19 +435,25 @@ class QuestDBWriter:
             traceback.print_exc()
             return False
 
-    def seed_seen_trades(self, hours=6, limit=SEEN_TRADES_CAPACITY):
+    def seed_seen_trades(self, hours=6, limit=None, exchanges=None):
         """Load the ids of recent trades from QuestDB so replays after a restart are dropped.
 
         Coinbase re-sends its last match on every subscribe, which can be hours old on a quiet
         symbol. Best effort: a failure only means a replay may be stored twice.
         """
         try:
+            limit = int(limit or self._seen_capacity)
+            only = ""
+            if exchanges:
+                only = " AND exchange IN (" + ",".join("'" + e.replace("'", "''") + "'" for e in exchanges) + ")"
+            # the newest ids (replays are of recent trades), only this process's venues
             result = self.execute_sql(
                 "SELECT exchange, symbol, trade_id FROM trades "
-                f"WHERE timestamp > dateadd('h', -{int(hours)}, now()) LIMIT {int(limit)}"
+                f"WHERE timestamp > dateadd('h', -{int(hours)}, now()){only} "
+                f"ORDER BY timestamp DESC LIMIT {limit}"
             )
             rows = (result or {}).get("dataset") or []
-            for exchange, symbol, trade_id in rows:
+            for exchange, symbol, trade_id in reversed(rows):  # oldest first: eviction drops the oldest
                 self._seen_trades[(exchange, symbol, str(trade_id))] = None
             return len(rows)
         except Exception as e:

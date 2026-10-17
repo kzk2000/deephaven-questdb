@@ -5,6 +5,7 @@ QuestDB push subscriptions as Deephaven tables, ingested in Java (qdb-deephaven 
     trades = push_table("trades")                           # last 200k rows, ticking
     log = push_table("trades", capacity=None)               # append-only, everything since start
     blink = push_table("trades", capacity=0)                # blink: only this cycle's rows
+    btc = push_table("quotes", symbols=["BTC-USD", "BTC-USDT"])   # only these symbols (filtered in QuestDB)
 
 No Python on the data path: the plugin's Java thread decodes QWP batches into Deephaven chunks
 and asks the update graph for an immediate cycle, so rows tick ~1 ms after QuestDB pushes them
@@ -21,17 +22,24 @@ DEFAULT_HOST = "questdb"
 DEFAULT_PORT = 9010
 
 
-def push_table(table_name, snapshot="15m", capacity=200_000, host=DEFAULT_HOST, port=DEFAULT_PORT):
+def push_table(table_name, snapshot="15m", capacity=200_000, host=DEFAULT_HOST, port=DEFAULT_PORT,
+               symbols=None, symbol_column="symbol"):
     """Ticking table of `table_name`.
 
     snapshot: initial rows ("30s", "15m", "2h", "1d", "ALL", "SINCE <ticks>", or None)
     capacity: rows kept (ring table); None = append-only (grows), 0 = blink table
+    symbols: only rows whose `symbol_column` (a SYMBOL column) is one of these; QuestDB filters
+        before sending, so a few symbols out of thousands cost a few symbols' worth of traffic
     """
+    where = None
+    if symbols:
+        vals = [symbols] if isinstance(symbols, str) else list(symbols)
+        where = _QuestDb.symbolFilter(symbol_column, jpy.array("java.lang.String", [str(v) for v in vals]))
     if capacity is None:
-        return Table(j_table=_QuestDb.appendOnly(host, port, table_name, snapshot))
+        return Table(j_table=_QuestDb.appendOnly(host, port, table_name, snapshot, where))
     if capacity == 0:
-        return Table(j_table=_QuestDb.blink(host, port, table_name, snapshot))
-    return Table(j_table=_QuestDb.ring(host, port, table_name, snapshot, int(capacity)))
+        return Table(j_table=_QuestDb.blink(host, port, table_name, snapshot, where))
+    return Table(j_table=_QuestDb.ring(host, port, table_name, snapshot, int(capacity), where))
 
 
 def stats():

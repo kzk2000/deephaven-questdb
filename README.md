@@ -27,6 +27,13 @@ basis, volume and flow.
 
 The QuestDB web console is at http://localhost:9000.
 
+### Many symbols: trades, quotes and books
+
+Subscriptions are configured in `docker/cryptofeed/feeds.yaml` (venues × symbols × channels); the
+container runs them as supervised, sharded worker processes and reports its health to
+`ingest_stats` (live dashboard: `notebooks/ingest_dashboard.py`). Users pull only the symbols they
+need: `push_table("quotes", symbols=["BTC-USDT"])`. See [docker/cryptofeed/INGEST.md](docker/cryptofeed/INGEST.md).
+
 ### Multi-tenant: single sign-on, a Deephaven server per user
 
 Sign in (Keycloak bundled, or Okta & co), get your own Deephaven server at its own URL, with

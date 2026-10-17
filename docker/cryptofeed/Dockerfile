@@ -21,5 +21,11 @@ COPY src/ /cryptofeed/src
 WORKDIR /cryptofeed
 RUN pip3 install .
 
-RUN chmod +x /cryptofeed/src/script/cryptofeed_0_startup.sh
-CMD ["/cryptofeed/src/script/cryptofeed_0_startup.sh"]
+# What to subscribe to (mounted over by docker-compose so edits need no rebuild)
+COPY feeds.yaml /cryptofeed/feeds.yaml
+ENV FEEDS_CONFIG=/cryptofeed/feeds.yaml
+# Store-and-forward spool of the QuestDB client: rows not yet acknowledged survive a QuestDB
+# outage and a restart of the container (volume in docker-compose). Unset to keep it in memory.
+ENV QUESTDB_SF_DIR=/var/spool/qdb
+# Tables, then one supervised process per worker shard (+ legacy feeds): src/ingest/supervisor.py
+CMD ["python", "-m", "src.ingest.supervisor"]

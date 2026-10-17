@@ -37,7 +37,7 @@ Run `make test` for live row counts of `trades`, `orderbooks` and `orderbooks_1s
 ### Services
 - ✅ **QuestDB:** Healthy (ports 8812 and 9000 in use; 9009 TCP ILP is exposed but unused)
 - ✅ **Deephaven:** Healthy (port 10000)
-- ✅ **Cryptofeed:** Running (trades, orderbooks and perps processes, supervised by `cryptofeed_0_startup.sh`)
+- ✅ **Cryptofeed:** Running (sharded workers from `feeds.yaml` plus the perps process, supervised by `src/ingest/supervisor.py`)
 
 ## Deephaven
 

@@ -65,11 +65,19 @@ services:
     environment:
       # ms a row may wait in the client buffer; each flush is one QuestDB WAL commit
       QUESTDB_AUTO_FLUSH_MS: 100
+    volumes:
+      # what to subscribe to; edit, then `docker compose restart cryptofeed`
+      - ./docker/cryptofeed/feeds.yaml:/cryptofeed/feeds.yaml:ro
+      # QuestDB client spool (rows not yet acknowledged by QuestDB)
+      - cryptofeed-spool:/var/spool/qdb
     depends_on:
       questdb:
         condition: service_healthy
     networks:
       - quest_ntw
+
+volumes:
+  cryptofeed-spool:
 
 networks:
   quest_ntw:

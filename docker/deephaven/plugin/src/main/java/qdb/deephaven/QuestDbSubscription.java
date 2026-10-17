@@ -52,6 +52,7 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
     private final int port;
     private final String table;
     private final String initialQuery;
+    private final String where; // "" or " WHERE <symbol column> IN (...)": kept on every resubscribe
     private final long overlapMicros;
     private final long minRefreshNanos;
     private final UpdateGraph updateGraph;
@@ -85,8 +86,9 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
     /** age of rows when they arrive from QuestDB (ns), before Deephaven: splits push vs engine latency */
     public final org.HdrHistogram.Histogram arrivalAge = new org.HdrHistogram.Histogram(60_000_000_000L, 3);
 
-    private QuestDbSubscription(String host, int port, String table, String initialQuery, long overlapMicros,
-            long minRefreshNanos, UpdateGraph updateGraph) {
+    private QuestDbSubscription(String host, int port, String table, String initialQuery, String where,
+            long overlapMicros, long minRefreshNanos, UpdateGraph updateGraph) {
+        this.where = where;
         this.host = host;
         this.port = port;
         this.table = table;
@@ -105,11 +107,22 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
      */
     public static QuestDbSubscription start(String host, int port, String table, String snapshot,
             long minRefreshMillis) throws InterruptedException {
+        return start(host, port, table, snapshot, minRefreshMillis, null);
+    }
+
+    /**
+     * @param where null, or a row filter on a SYMBOL column: {@code "symbol IN ('BTC-USD','ETH-USD')"}
+     *        (see {@link QuestDb#symbolFilter}); applied by QuestDB before rows are sent
+     */
+    public static QuestDbSubscription start(String host, int port, String table, String snapshot,
+            long minRefreshMillis, String where) throws InterruptedException {
+        String w = where == null || where.isBlank() ? "" : " WHERE " + where.trim();
         String q = "SUBSCRIBE " + table;
         if (snapshot != null && !snapshot.isEmpty()) {
             q += snapshot.regionMatches(true, 0, "SINCE", 0, 5) ? " " + snapshot : " SNAPSHOT " + snapshot;
         }
-        QuestDbSubscription s = new QuestDbSubscription(host, port, table, q, 5_000_000L,
+        q += w;
+        QuestDbSubscription s = new QuestDbSubscription(host, port, table, q, w, 5_000_000L,
                 TimeUnit.MILLISECONDS.toNanos(minRefreshMillis), ExecutionContext.getContext().getUpdateGraph());
         s.thread.start();
         if (!s.schemaReady.await(30, TimeUnit.SECONDS)) {
@@ -233,7 +246,7 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
                 if (maxTs != Long.MIN_VALUE) {
                     // resume: re-send from shortly before the newest row we have, drop what we have
                     long since = maxTs - overlapMicros * ticksPerMicro;
-                    query = "SUBSCRIBE " + table + " SINCE " + since;
+                    query = "SUBSCRIBE " + table + " SINCE " + since + where;
                     dedupActive = true;
                 } else {
                     query = initialQuery;

@@ -53,6 +53,12 @@ the total and that transaction.
 The snapshot and the live rows that follow it are seamless. The snapshot is taken at a
 known `seqTxn`, and live rows start right after it.
 
+
+**Symbol filter** (per subscriber): `SUBSCRIBE quotes SNAPSHOT 15m WHERE symbol IN ('BTC-USDT', 'ETH-USDT')`
+or `WHERE symbol = 'BTC-USDT'`. The column must be a SYMBOL column; values are single-quoted (`''`
+escapes a quote), up to 100,000. The snapshot query gets the same predicate; live rows are matched
+before encoding, so a client asking for a few symbols out of thousands receives only those.
+
 ## Build
 
 The QuestDB image compiles this from source (`docker/questdb/Dockerfile`: `javac --system`

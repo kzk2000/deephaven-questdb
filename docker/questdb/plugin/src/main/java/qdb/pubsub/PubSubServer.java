@@ -170,11 +170,21 @@ public final class PubSubServer implements AutoCloseable {
                 hub.poll(); // bring existing subscribers up to date first
             }
             c.beginStream(hub, initialCredit);
+            if (req.filterColumn != null) {
+                int col = hub.schema().indexOf(req.filterColumn);
+                if (col < 0 || io.questdb.cairo.ColumnType.tagOf(hub.schema().type(col)) != io.questdb.cairo.ColumnType.SYMBOL) {
+                    c.stopSubscription();
+                    c.hub = null;
+                    return "WHERE needs a SYMBOL column of " + req.table + ": " + req.filterColumn;
+                }
+                c.setFilter(col, req.filterValues);
+            }
+            final String and = req.filterSql();
             long start;
             if (req.sinceTicks != Long.MIN_VALUE) {
-                start = hub.snapshotSince(req.sinceTicks, c, c);
+                start = hub.snapshotSince(req.sinceTicks, c, c, and);
             } else if (req.snapshotSeconds >= 0) {
-                start = hub.snapshot(req.snapshotSeconds == Long.MAX_VALUE ? -1 : req.snapshotSeconds, c, c);
+                start = hub.snapshot(req.snapshotSeconds == Long.MAX_VALUE ? -1 : req.snapshotSeconds, c, c, and);
             } else {
                 start = Math.max(hub.published(), hub.appliedSeqTxn());
             }
@@ -182,7 +192,7 @@ public final class PubSubServer implements AutoCloseable {
             hub.add(c);
             c.detachFromHub = false;
             LOG.info().$("pubsub subscribed [remote=").$(c.remote()).$(", table=").$(req.table)
-                    .$(", snapshotSeconds=").$(req.snapshotSeconds).$(", since=").$(req.sinceTicks).$(", fromSeqTxn=").$(start).I$();
+                    .$(", filter=").$(req.filterColumn == null ? "none" : req.filterColumn + " in " + req.filterValues.size() + " values").$(", snapshotSeconds=").$(req.snapshotSeconds).$(", since=").$(req.sinceTicks).$(", fromSeqTxn=").$(start).I$();
             return null;
         } catch (Throwable t) {
             c.stopSubscription();

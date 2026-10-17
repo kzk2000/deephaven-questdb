@@ -138,6 +138,20 @@ final class TableSchema {
         return sb.toString();
     }
 
+    /** column index by name (case-insensitive), -1 if absent */
+    int indexOf(String name) {
+        for (int i = 0; i < names.length; i++) {
+            if (names[i].equalsIgnoreCase(name)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    int type(int i) {
+        return types[i];
+    }
+
     String tsColumn() {
         return '"' + names[tsIndex].replace("\"", "\"\"") + '"';
     }

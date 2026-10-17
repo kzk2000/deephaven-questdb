@@ -77,6 +77,9 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
     private String errMessage;
     private long errRequestId;
     boolean detachFromHub;
+    // per-subscriber row filter (SUBSCRIBE ... WHERE sym IN (...)): SYMBOL column index, values
+    private int filterCol = -1;
+    private final io.questdb.std.CharSequenceHashSet filterValues = new io.questdb.std.CharSequenceHashSet();
     /** what this connection's principal may read; set at the upgrade */
     io.questdb.cairo.SecurityContext securityContext;
     /** who authenticated at the upgrade (null when authentication is off) */
@@ -402,8 +405,17 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
     // ------------------------------------------------------- subscription API
 
     /** Called by the server once the hub is resolved, before any row arrives. */
+    void setFilter(int col, java.util.List<String> values) {
+        filterValues.clear();
+        for (String v : values) {
+            filterValues.add(v);
+        }
+        filterCol = col;
+    }
+
     void beginStream(TableHub hub, long initialCredit) {
         this.hub = hub;
+        this.filterCol = -1;
         this.defs = hub.schema().columnDefs();
         this.batchSeq = 0;
         this.streaming = true;
@@ -428,6 +440,12 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
     public void onRow(Record row) {
         if (!streaming) {
             return;
+        }
+        if (filterCol >= 0) {
+            CharSequence v = row.getSymA(filterCol);
+            if (v == null || !filterValues.contains(v)) {
+                return;
+            }
         }
         if (batch.getRowCount() == 0) {
             batch.beginBatch(defs, null, dict);

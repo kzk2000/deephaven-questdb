@@ -132,9 +132,11 @@ def _hashable(v):
 class PubSubBackend(TableDataServiceBackend):
     """One QuestDB table -> one Deephaven table, fed by pushed, de-duplicated rows."""
 
-    def __init__(self, table_name: str, history: str = "15m", conf: str = PUBSUB_CONF, verbose: bool = False):
+    def __init__(self, table_name: str, history: str = "15m", conf: str = PUBSUB_CONF, verbose: bool = False,
+                 symbols=None, symbol_column: str = "symbol"):
         super().__init__()
         self.table_name = table_name
+        self.where = qdb_auth.symbol_filter(symbols, symbol_column)
         self.history = history
         self.conf = conf
         self.verbose = verbose
@@ -173,11 +175,11 @@ class PubSubBackend(TableDataServiceBackend):
                 if self._db is None:
                     self._db = questdb.connect(qdb_auth.conf(self.conf))
                 if first:
-                    sql = f"SUBSCRIBE {self.table_name}" + (f" SNAPSHOT {self.history}" if self.history else "")
+                    sql = f"SUBSCRIBE {self.table_name}" + (f" SNAPSHOT {self.history}" if self.history else "") + self.where
                     dedup = None
                 else:
                     secs = int(time.time() - gap_from_wallclock) + RECONNECT_OVERLAP_SECONDS
-                    sql = f"SUBSCRIBE {self.table_name} SNAPSHOT {secs}s"
+                    sql = f"SUBSCRIBE {self.table_name} SNAPSHOT {secs}s{self.where}"
                     with self._lock:
                         dedup = self._recent_rows(secs)
                 with self._db.query(sql) as result:
@@ -310,18 +312,23 @@ def create_pubsub_table(
     page_size: int = DEFAULT_PAGE_SIZE,
     verbose: bool = False,
     use_liveness_scope: bool = True,
+    symbols=None,
+    symbol_column: str = "symbol",
 ):
     """Ticking Deephaven table of everything QuestDB applies to `table_name`, pushed.
 
     history: initial snapshot window ("30s", "15m", "2h", "1d", "ALL", or None for none).
     conf: QWP connection string of the pub/sub port.
-    The backend is shared per table; re-running a notebook reuses it.
+    symbols: only rows whose `symbol_column` (SYMBOL) is one of these, filtered by QuestDB.
+    The backend is shared per (table, symbols); re-running a notebook reuses it.
     """
+    bkey = (table_name, tuple(symbols) if symbols and not isinstance(symbols, str) else symbols, symbol_column)
     with _PUBSUB_LOCK:
-        backend = _PUBSUB_BACKENDS.get(table_name)
+        backend = _PUBSUB_BACKENDS.get(bkey)
         if backend is None:
-            backend = PubSubBackend(table_name, history=history, conf=conf, verbose=verbose)
-            _PUBSUB_BACKENDS[table_name] = backend
+            backend = PubSubBackend(table_name, history=history, conf=conf, verbose=verbose,
+                                    symbols=symbols, symbol_column=symbol_column)
+            _PUBSUB_BACKENDS[bkey] = backend
     tds = TableDataService(backend=backend, page_size=page_size)
     key = QuestDBTableKey(table_name)
     if use_liveness_scope:
@@ -333,7 +340,7 @@ def create_pubsub_table(
 
 def get_pubsub_backend(table_name: str):
     with _PUBSUB_LOCK:
-        return _PUBSUB_BACKENDS.get(table_name)
+        return next((b for k, b in _PUBSUB_BACKENDS.items() if (k[0] if isinstance(k, tuple) else k) == table_name), None)
 
 
 def stop_pubsub():

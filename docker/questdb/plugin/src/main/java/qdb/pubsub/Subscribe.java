@@ -13,12 +13,16 @@ import java.util.Locale;
  * that pages older history from QuestDB itself attaches the push stream at a fixed watermark.
  */
 final class Subscribe {
-    static final String USAGE = "this endpoint only accepts: SUBSCRIBE <table> [SNAPSHOT <n>s|m|h|d | SNAPSHOT ALL | SINCE <ticks>] or HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width>";
+    static final String USAGE = "this endpoint only accepts: SUBSCRIBE <table> [SNAPSHOT <n>s|m|h|d | SNAPSHOT ALL | SINCE <ticks>]"
+            + " [WHERE <symbol column> IN ('a', 'b', ...)] or HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width>";
     final String table;
     /** -1 = no snapshot; Long.MAX_VALUE = all rows; else trailing seconds */
     final long snapshotSeconds;
     /** Long.MIN_VALUE = not given; else absolute lower bound in table timestamp units */
     final long sinceTicks;
+    /** optional row filter: only rows whose SYMBOL column {@code filterColumn} is one of {@code filterValues} */
+    String filterColumn;
+    java.util.List<String> filterValues;
 
     private Subscribe(String table, long snapshotSeconds) {
         this(table, snapshotSeconds, Long.MIN_VALUE);
@@ -35,6 +39,139 @@ final class Subscribe {
         if (sql.endsWith(";")) {
             sql = sql.substring(0, sql.length() - 1).trim();
         }
+        int where = findWhere(sql);
+        if (where < 0) {
+            return parseHead(sql);
+        }
+        Subscribe s = parseHead(sql.substring(0, where).trim());
+        parseFilter(sql.substring(where + 5).trim(), s);
+        return s;
+    }
+
+    /** index of the WHERE keyword outside quotes, or -1 */
+    private static int findWhere(String sql) {
+        char quote = 0;
+        for (int i = 0; i < sql.length(); i++) {
+            char c = sql.charAt(i);
+            if (quote != 0) {
+                if (c == quote) {
+                    quote = 0;
+                }
+            } else if (c == '\'' || c == '"') {
+                quote = c;
+            } else if ((c == 'w' || c == 'W') && sql.regionMatches(true, i, "where", 0, 5)
+                    && i > 0 && Character.isWhitespace(sql.charAt(i - 1))
+                    && i + 5 < sql.length() && Character.isWhitespace(sql.charAt(i + 5))) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    /** {@code col IN ('a', 'b')} or {@code col = 'a'}; values are single-quoted, '' escapes a quote */
+    private static void parseFilter(String f, Subscribe s) {
+        int i = 0;
+        int n = f.length();
+        int st = i;
+        if (i < n && f.charAt(i) == '"') {
+            int e = f.indexOf('"', 1);
+            if (e < 0) {
+                throw new IllegalArgumentException(USAGE);
+            }
+            s.filterColumn = f.substring(1, e);
+            i = e + 1;
+        } else {
+            while (i < n && (Character.isLetterOrDigit(f.charAt(i)) || f.charAt(i) == '_')) {
+                i++;
+            }
+            s.filterColumn = f.substring(st, i);
+        }
+        if (s.filterColumn.isEmpty()) {
+            throw new IllegalArgumentException(USAGE);
+        }
+        String rest = f.substring(i).trim();
+        java.util.List<String> vals = new java.util.ArrayList<>();
+        if (rest.startsWith("=")) {
+            int[] pos = {0};
+            String body = rest.substring(1).trim();
+            vals.add(quoted(body, pos));
+            if (pos[0] != body.length()) {
+                throw new IllegalArgumentException(USAGE);
+            }
+        } else if (rest.regionMatches(true, 0, "IN", 0, 2)) {
+            String body = rest.substring(2).trim();
+            if (!body.startsWith("(") || !body.endsWith(")")) {
+                throw new IllegalArgumentException(USAGE);
+            }
+            body = body.substring(1, body.length() - 1).trim();
+            int[] pos = {0};
+            while (true) {
+                vals.add(quoted(body, pos));
+                while (pos[0] < body.length() && Character.isWhitespace(body.charAt(pos[0]))) {
+                    pos[0]++;
+                }
+                if (pos[0] == body.length()) {
+                    break;
+                }
+                if (body.charAt(pos[0]) != ',') {
+                    throw new IllegalArgumentException(USAGE);
+                }
+                pos[0]++;
+                while (pos[0] < body.length() && Character.isWhitespace(body.charAt(pos[0]))) {
+                    pos[0]++;
+                }
+            }
+        } else {
+            throw new IllegalArgumentException(USAGE);
+        }
+        if (vals.isEmpty() || vals.size() > 100_000) {
+            throw new IllegalArgumentException("WHERE needs 1 to 100000 values");
+        }
+        s.filterValues = vals;
+    }
+
+    private static String quoted(String b, int[] pos) {
+        int i = pos[0];
+        if (i >= b.length() || b.charAt(i) != '\'') {
+            throw new IllegalArgumentException(USAGE);
+        }
+        StringBuilder sb = new StringBuilder();
+        i++;
+        while (true) {
+            if (i >= b.length()) {
+                throw new IllegalArgumentException(USAGE);
+            }
+            char c = b.charAt(i++);
+            if (c == '\'') {
+                if (i < b.length() && b.charAt(i) == '\'') {
+                    sb.append('\'');
+                    i++;
+                    continue;
+                }
+                break;
+            }
+            sb.append(c);
+        }
+        pos[0] = i;
+        return sb.toString();
+    }
+
+    /** the same filter as a SQL predicate (for snapshots), or null */
+    String filterSql() {
+        if (filterColumn == null) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder().append('"').append(filterColumn.replace("\"", "\"\"")).append("\" IN (");
+        for (int i = 0; i < filterValues.size(); i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append('\'').append(filterValues.get(i).replace("'", "''")).append('\'');
+        }
+        return sb.append(')').toString();
+    }
+
+    private static Subscribe parseHead(String sql) {
         String[] t = sql.split("\\s+");
         if (t.length < 2 || !t[0].equalsIgnoreCase("SUBSCRIBE")) {
             throw new IllegalArgumentException(USAGE);

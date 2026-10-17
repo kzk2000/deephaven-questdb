@@ -1,3 +1,4 @@
+import os
 """
 Initialize QuestDB tables with proper TTL settings at startup.
 This script should be run before starting cryptofeed to ensure tables exist with correct configuration.
@@ -124,6 +125,118 @@ def init_perps_liquidity(host, http_port):
         else:
             error = "no response" if result is None else result.get("error", result)
             print(f"    ⚠️  {label}: {error}")
+
+
+# ---------------------------------------------------------------------------------------------
+# Scale-out ingest (src/ingest): top-of-book quotes, ingest health, symbol capacity
+# ---------------------------------------------------------------------------------------------
+
+# SYMBOL columns holding instrument names: a capacity below the number of distinct values makes
+# QuestDB fall back to slower lookups. Default 16384; raise for very large universes.
+SYMBOL_CAPACITY = int(os.environ.get("QUESTDB_SYMBOL_CAPACITY", "16384"))
+QUOTES_TTL = os.environ.get("QUESTDB_QUOTES_TTL", "3 DAYS")
+
+
+def _quotes_ddl():
+    return f"""
+        CREATE TABLE IF NOT EXISTS quotes (
+            timestamp TIMESTAMP_NS,
+            exchange SYMBOL CAPACITY 256 CACHE,
+            symbol SYMBOL CAPACITY {SYMBOL_CAPACITY} CACHE,
+            bid_price DOUBLE,
+            bid_size DOUBLE,
+            ask_price DOUBLE,
+            ask_size DOUBLE,
+            exchange_timestamp TIMESTAMP_NS
+        ) TIMESTAMP(timestamp) PARTITION BY HOUR TTL {QUOTES_TTL} WAL
+        DEDUP UPSERT KEYS(timestamp, exchange, symbol)
+    """
+
+
+QUOTES_1S_VIEW_SQL = f"""
+    CREATE MATERIALIZED VIEW IF NOT EXISTS quotes_1s AS (
+        SELECT timestamp, exchange, symbol,
+               last(bid_price) AS bid_price, last(bid_size) AS bid_size,
+               last(ask_price) AS ask_price, last(ask_size) AS ask_size,
+               avg((ask_price - bid_price) / ((ask_price + bid_price) / 2) * 10000) AS spread_bps_avg,
+               count() AS updates
+        FROM quotes SAMPLE BY 1s
+    ) PARTITION BY HOUR TTL {QUOTES_TTL}
+"""
+
+# one row per worker and channel every ~10 s (src/ingest/stats.py)
+INGEST_STATS_SQL = """
+    CREATE TABLE IF NOT EXISTS ingest_stats (
+        timestamp TIMESTAMP,
+        worker SYMBOL CAPACITY 1024 CACHE,
+        channel SYMBOL CAPACITY 16 CACHE,
+        venues VARCHAR,
+        symbols INT,
+        msgs LONG,
+        rows LONG,
+        skipped LONG,
+        msgs_per_s DOUBLE,
+        rows_per_s DOUBLE,
+        delay_p50_ms DOUBLE,
+        delay_p99_ms DOUBLE,
+        loop_lag_p99_ms DOUBLE,
+        loop_lag_max_ms DOUBLE,
+        rejections LONG,
+        rss_mb DOUBLE
+    ) TIMESTAMP(timestamp) PARTITION BY DAY TTL 30 DAYS WAL
+"""
+
+# the newest stats row per worker and channel: the ingest dashboard's main table
+INGEST_HEALTH_VIEW_SQL = """
+    CREATE VIEW IF NOT EXISTS ingest_health AS (
+        SELECT * FROM ingest_stats LATEST ON timestamp PARTITION BY worker, channel
+    )
+"""
+
+
+def _raise_symbol_capacity(host, http_port, table, column="symbol"):
+    """ALTER ... SYMBOL CAPACITY on tables created with a small one (applied asynchronously)."""
+    res = execute_sql(
+        host,
+        http_port,
+        f"SELECT symbolCapacity FROM table_columns('{table}') WHERE \"column\" = '{column}'",
+    )
+    rows = (res or {}).get("dataset") or []
+    if rows and rows[0][0] is not None and rows[0][0] < SYMBOL_CAPACITY:
+        sql = f"ALTER TABLE {table} ALTER COLUMN {column} SYMBOL CAPACITY {SYMBOL_CAPACITY}"
+        r = execute_sql(host, http_port, sql)
+        ok = r and r.get("ddl") == "OK"
+        print(f"    {'✅' if ok else '⚠️ '} {table}.{column} symbol capacity {rows[0][0]} -> {SYMBOL_CAPACITY}{'' if ok else f': {r}'}")
+
+
+def init_scale_tables(host, http_port):
+    """quotes (+ quotes_1s), ingest_stats (+ ingest_health), symbol capacity of trades/orderbooks."""
+    print("  Creating table: quotes, view quotes_1s, table ingest_stats, view ingest_health")
+    for name, sql in (
+        ("quotes", _quotes_ddl()),
+        ("quotes_1s", QUOTES_1S_VIEW_SQL),
+        ("ingest_stats", INGEST_STATS_SQL),
+        ("ingest_health", INGEST_HEALTH_VIEW_SQL),
+    ):
+        result = execute_sql(host, http_port, sql)
+        if result and result.get("ddl") == "OK":
+            print(f"    ✅ {name}")
+        else:
+            print(f"    ⚠️  {name}: {result}")
+    for table in ("trades", "orderbooks", "quotes"):
+        _raise_symbol_capacity(host, http_port, table)
+    refresh_invalid_views(host, http_port)
+
+
+def refresh_invalid_views(host, http_port):
+    """A materialized view goes 'invalid' after e.g. TRUNCATE of its base table and then stops
+    refreshing; rebuild such views from their base tables."""
+    res = execute_sql(host, http_port, "SELECT view_name, invalidation_reason FROM materialized_views() "
+                                       "WHERE view_status = 'invalid'")
+    for name, reason in (res or {}).get("dataset") or []:
+        r = execute_sql(host, http_port, f"REFRESH MATERIALIZED VIEW {name} FULL")
+        ok = r and r.get("ddl") == "OK"
+        print(f"    {'✅' if ok else '⚠️ '} refreshed invalid view {name} ({reason}){'' if ok else f': {r}'}")
 
 
 def execute_sql(host, port, sql):
@@ -365,6 +478,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
         print("    ✅ materialized view orderbooks_1s verified")
 
     init_perps_liquidity(host, http_port)
+    init_scale_tables(host, http_port)
 
     print("\n✅ QuestDB initialization complete!\n")
 
@@ -375,6 +489,9 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
     print(f"  {'trades':<25} {'DEDUP on trade_id':<25} {'HOUR':<10} {'None':<15}")
     print(f"  {'orderbooks':<25} {'DOUBLE[][] Arrays':<25} {'HOUR':<10} {'1 HOURS':<15}")
     print(f"  {'orderbooks_1s':<25} {'Materialized View':<25} {'HOUR':<10} {'None':<15}")
+    print(f"  {'quotes':<25} {'top of book, DEDUP':<25} {'HOUR':<10} {QUOTES_TTL:<15}")
+    print(f"  {'quotes_1s':<25} {'Materialized View':<25} {'HOUR':<10} {QUOTES_TTL:<15}")
+    print(f"  {'ingest_stats':<25} {'worker health':<25} {'DAY':<10} {'30 DAYS':<15}")
     print()
     print("📊 Ready for crypto data ingestion!")
     print("   - Trades table will store individual trade events")

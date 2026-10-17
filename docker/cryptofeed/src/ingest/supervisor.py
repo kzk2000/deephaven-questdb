@@ -1,0 +1,96 @@
+"""Container entry point: create the tables, plan the shards, run and supervise the processes.
+
+    FEEDS_CONFIG=/cryptofeed/feeds.yaml python -m src.ingest.supervisor
+
+Each worker (src/ingest/worker.py) and each legacy feed (feeds.yaml `legacy:`) is a child
+process; a child that exits is restarted after a backoff (1 s doubling to 60 s, reset after a
+minute of uptime). SIGTERM stops everything (children get 10 s to flush).
+"""
+
+import os
+import signal
+import subprocess
+import sys
+import time
+
+from src.ingest.config import LEGACY_SCRIPTS, build_plan, load
+
+PLAN_PATH = os.environ.get("INGEST_PLAN", "/tmp/ingest-plan.json")
+
+
+class Child:
+    def __init__(self, name, argv):
+        self.name, self.argv = name, argv
+        self.proc = None
+        self.started = 0.0
+        self.failures = 0
+        self.next_start = 0.0
+
+    def start(self):
+        self.proc = subprocess.Popen(self.argv)
+        self.started = time.time()
+        print(f"[supervisor] started {self.name} (pid {self.proc.pid})", flush=True)
+
+    def poll(self, now):
+        if self.proc is None:
+            if now >= self.next_start:
+                self.start()
+            return
+        code = self.proc.poll()
+        if code is None:
+            if now - self.started > 60:
+                self.failures = 0
+            return
+        self.failures += 1
+        delay = min(60, 2 ** (self.failures - 1))
+        print(f"[supervisor] {self.name} exited with {code}; restart in {delay}s", flush=True)
+        self.proc = None
+        self.next_start = now + delay
+
+
+def init_tables():
+    host = os.environ.get("QUESTDB_HOST") or ("questdb" if os.environ.get("IS_DOCKER") else "127.0.0.1")
+    subprocess.run([sys.executable, "src/init_questdb_tables.py", host], check=False)
+
+
+def main():
+    cfg_path = os.environ.get("FEEDS_CONFIG", "/cryptofeed/feeds.yaml")
+    plan = build_plan(load(cfg_path))
+    with open(PLAN_PATH, "w") as f:
+        f.write(plan.to_json())
+    print(f"[supervisor] {cfg_path}: {len(plan.workers)} workers\n{plan.summary()}", flush=True)
+    if os.environ.get("INGEST_SKIP_INIT") != "1":
+        init_tables()
+    children = [
+        Child(f"worker {i}", [sys.executable, "-m", "src.ingest.worker", "--plan", PLAN_PATH, "--worker", str(i)])
+        for i in range(len(plan.workers))
+    ] + [Child(f"legacy {x}", [sys.executable, LEGACY_SCRIPTS[x]]) for x in plan.legacy]
+
+    stopping = []
+
+    def stop(signum, _frame):
+        stopping.append(signum)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    while not stopping:
+        now = time.time()
+        for c in children:
+            c.poll(now)
+        time.sleep(0.5)
+    print("[supervisor] stopping", flush=True)
+    for c in children:
+        if c.proc and c.proc.poll() is None:
+            c.proc.send_signal(signal.SIGTERM)
+    deadline = time.time() + 10
+    for c in children:
+        if c.proc:
+            try:
+                c.proc.wait(max(0.1, deadline - time.time()))
+            except subprocess.TimeoutExpired:
+                c.proc.kill()
+    print("[supervisor] stopped", flush=True)
+
+
+if __name__ == "__main__":
+    main()
