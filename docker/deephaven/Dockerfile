@@ -19,3 +19,9 @@ RUN pip install --no-cache-dir -c /tmp/constraints.txt \
     deephaven-plugin-tradingview-lightweight
 
 COPY ./config/deephaven.prop /opt/deephaven/config/deephaven.prop
+
+# QuestDB push subscriptions ingested in Java (qdb_java.py): the qdb-deephaven plugin plus
+# QuestDB's Java QWP client (official build: bundles native libs for every platform).
+COPY lib/qdb-deephaven.jar /opt/qdb/qdb-deephaven.jar
+ADD https://repo1.maven.org/maven2/org/questdb/questdb-client/1.3.9/questdb-client-1.3.9.jar /opt/qdb/questdb-client.jar
+ENV EXTRA_CLASSPATH=/opt/qdb/qdb-deephaven.jar:/opt/qdb/questdb-client.jar

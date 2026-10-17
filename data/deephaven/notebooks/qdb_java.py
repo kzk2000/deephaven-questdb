@@ -1,0 +1,43 @@
+"""
+QuestDB push subscriptions as Deephaven tables, ingested in Java (qdb-deephaven plugin).
+
+    from qdb_java import push_table
+    trades = push_table("trades")                           # last 200k rows, ticking
+    log = push_table("trades", capacity=None)               # append-only, everything since start
+    blink = push_table("trades", capacity=0)                # blink: only this cycle's rows
+
+No Python on the data path: the plugin's Java thread decodes QWP batches into Deephaven chunks
+and asks the update graph for an immediate cycle, so rows tick ~1 ms after QuestDB pushes them
+(independent of PeriodicUpdateGraph.targetCycleDurationMillis). QuestDB's DEDUP has already
+dropped exact re-sends; updates arrive as new rows (qdb_op = 1): use last_by(keys).
+"""
+
+import jpy
+from deephaven.table import Table
+
+_QuestDb = jpy.get_type("qdb.deephaven.QuestDb")
+
+DEFAULT_HOST = "questdb"
+DEFAULT_PORT = 9010
+
+
+def push_table(table_name, snapshot="15m", capacity=200_000, host=DEFAULT_HOST, port=DEFAULT_PORT):
+    """Ticking table of `table_name`.
+
+    snapshot: initial rows ("30s", "15m", "2h", "1d", "ALL", "SINCE <ticks>", or None)
+    capacity: rows kept (ring table); None = append-only (grows), 0 = blink table
+    """
+    if capacity is None:
+        return Table(j_table=_QuestDb.appendOnly(host, port, table_name, snapshot))
+    if capacity == 0:
+        return Table(j_table=_QuestDb.blink(host, port, table_name, snapshot))
+    return Table(j_table=_QuestDb.ring(host, port, table_name, snapshot, int(capacity)))
+
+
+def stats():
+    """rows, batches, resubscribes and resume de-duplication per subscription"""
+    return _QuestDb.stats()
+
+
+def close_all():
+    _QuestDb.closeAll()
