@@ -49,7 +49,9 @@ case "${1:-}" in
     U=${2:?usage: sso-user.sh disable <user>}; ID=$(uid "$U"); [ -n "$ID" ] || { echo "no such user"; exit 1; }
     kc update "users/$ID" -r qdb -s enabled=false
     kc create "users/$ID/logout" -r qdb -s realm=qdb >/dev/null 2>&1 || true   # end their sessions
-    docker stop "dh-$U" >/dev/null 2>&1 || true                                # and their server
+    # revoke Claude connectors/tokens and stop their server (falls back to docker stop)
+    docker exec portal python3 -c "import urllib.request;print(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8080/internal/offboard?user=$U',method='POST')).read().decode(),end='')" 2>/dev/null \
+      || docker stop "dh-$U" >/dev/null 2>&1 || true
     echo "$U disabled, server stopped"
     ;;
   list)

@@ -1,7 +1,10 @@
-# Multi-tenant entry point (portal.py): standard library only, no pip install.
+# Multi-tenant entry point (portal.py + the Claude modules). pydeephaven runs Claude's code in a
+# user's Deephaven session; it must match the server version (deephaven-qdb:42.6).
 FROM python:3.13-slim
-COPY portal.py /app/portal.py
-EXPOSE 8080
+ARG PYDEEPHAVEN_VERSION=42.6.0
+RUN pip install --no-cache-dir "pydeephaven==${PYDEEPHAVEN_VERSION}"
+COPY *.py /app/
+EXPOSE 8080 8081
 HEALTHCHECK --interval=15s --timeout=3s CMD python3 -c "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz')"
 # Needs the Docker socket (it creates the per-user Deephaven containers), so it runs as root.
 CMD ["python3", "-u", "/app/portal.py"]

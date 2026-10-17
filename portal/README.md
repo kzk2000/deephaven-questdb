@@ -80,6 +80,40 @@ make tenants-up / make tenants-down  # later starts and stops
 4. Keycloak imports the realm once: on an existing install, update the client's redirect URIs
    and the realms' "Require SSL" in the admin console.
 
+## Claude: chat in the portal, and Claude Desktop / claude.ai / Claude Code over MCP
+
+Users rarely write Deephaven code by hand; Claude does it for them, acting as that user (their server,
+their notebooks, their QuestDB grants). The Deephaven Code Studio has no assistant of its own, so it lives
+in the portal. One tool registry (`tools.py`) serves both entry points:
+
+| Tool | What it does |
+|---|---|
+| `server_status`, `server_control` | state of the user's server; start / restart / stop |
+| `notebook_list/read/write/edit/history/restore/delete` | files under `notebooks/` (Docker archive API: works with the server stopped); every write keeps the previous version (`.qdb-history`, 30 per file); `shared/` is read-only |
+| `run_code`, `run_notebook`, `run_result` | run Python in the user's live Deephaven session (pydeephaven, PSK): value of the last expression, created/changed variables, clean tracebacks; long runs return a run id |
+| `list_variables`, `peek_table` | what the session holds; first rows / schema of a table |
+| `questdb_tables`, `questdb_query` | read-only SQL with the user's own short-lived QuestDB token (grants apply) |
+
+- **Portal chat** (`/chat`, needs `PORTAL_ANTHROPIC_API_KEY`): conversations per user, streamed replies,
+  tool cards, and the tables / figures / `deephaven.ui` components Claude creates embedded live next to
+  the conversation (Deephaven's iframe embed, authenticated with the user's PSK). Models:
+  `PORTAL_CLAUDE_MODELS` (first = default); `PORTAL_CHAT_DAILY_TOKENS` per user per day (cache reads count 1/10).
+- **MCP** (`https://mcp.<domain>/mcp`, port 8081, `PORTAL_MCP=true`): Streamable HTTP, OAuth 2.1 with the
+  portal as authorization server (dynamic client registration and client metadata documents, PKCE S256,
+  refresh-token rotation with reuse detection). Users sign in at `/oauth/authorize` behind the normal
+  single sign-on and approve the client. `/connect` shows the URL, the Claude Code command
+  (`claude mcp add --transport http deephaven https://mcp.<domain>/mcp`), personal access tokens for
+  header-only clients, and every connected app with a Revoke button. claude.ai / Claude Desktop connectors
+  are called from Anthropic's cloud, so `mcp.<domain>` must be reachable from the internet over HTTPS;
+  Claude Code works on the local network.
+- MCP calls use the groups seen at the user's last portal sign-in; after `PORTAL_MCP_STALE_DAYS` (7)
+  without one they are refused until the user signs in again. `sso-user.sh disable` revokes every grant
+  at once (`POST /internal/offboard`, accepted only from inside the portal container) and stops the server.
+- Not exposed: other users' servers or files, admin actions, QuestDB writes. Code Claude runs has the same
+  power as code the user types in the Code Studio (the user's own container and grants), and every tool call
+  is logged (`tool <chat|mcp> <user> <tool> ...`).
+- Tests: `python3 portal/test/test_claude.py` (OAuth, MCP protocol, tools, chat; no Docker).
+
 ## Security notes
 
 - Traefik, the portal and `sso-user.sh` use the Docker socket: treat them as root on the host.

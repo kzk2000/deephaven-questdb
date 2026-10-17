@@ -46,6 +46,13 @@ from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 LABEL = "io.qdb.portal"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # companion modules (chat, tools, ...)
+import chat as chat_mod  # noqa: E402
+import chat_ui  # noqa: E402
+import dhexec  # noqa: E402
+import mcpserver  # noqa: E402
+import oauth as oauth_mod  # noqa: E402
+import tools  # noqa: E402
 
 
 def _env(name, default=None):
@@ -107,6 +114,22 @@ class Config:
                 {"client_id": _env("PORTAL_IDP_CLIENT_ID", ""), "post_logout_redirect_uri": public + "/"})
         self.logout_url = _env("PORTAL_LOGOUT_URL") or (
             f"{auth_url}/oauth2/sign_out?rd={urllib.parse.quote(back, safe='')}")
+        port_part = f":{self.proxy_port}" if self.proxy_port else ""
+        self.public_url = (public or f"{self.scheme}://{self.domain}{port_part}").rstrip("/")
+        # Claude: chat in the portal (needs an API key) and the MCP endpoint (OAuth for Claude apps)
+        self.anthropic_key = _env("PORTAL_ANTHROPIC_API_KEY", "")
+        self.anthropic_url = _env("PORTAL_ANTHROPIC_BASE_URL", "https://api.anthropic.com")
+        self.claude_models = [m.strip() for m in (_env("PORTAL_CLAUDE_MODELS", "claude-sonnet-5-5,claude-opus-5-5,"
+                                                       "claude-haiku-5-5") or "").split(",") if m.strip()]
+        self.chat_daily_tokens = int(_env("PORTAL_CHAT_DAILY_TOKENS", "3000000"))
+        self.chat_dir = _env("PORTAL_CHAT_DIR", "/var/lib/portal/chats")
+        self.mcp_enabled = _env("PORTAL_MCP", "true").lower() == "true"
+        self.mcp_port = int(_env("PORTAL_MCP_PORT", "8081"))
+        self.mcp_url = (_env("PORTAL_MCP_URL") or f"{self.scheme}://mcp.{self.domain}{port_part}").rstrip("/")
+        self.oauth_file = _env("PORTAL_OAUTH_FILE", "/var/lib/portal/oauth.json")
+        # MCP clients act with the groups the user had at their last portal sign-in; older than this,
+        # they must sign in again (the portal learns group changes and offboarding at sign-in)
+        self.mcp_stale_days = float(_env("PORTAL_MCP_STALE_DAYS", "7"))
         # Traefik middlewares in front of every user's server (proxy mode: the forward-auth chain)
         self.server_middlewares = _env("PORTAL_TRAEFIK_MIDDLEWARES", "")
         if self.auth not in ("local", "proxy"):
@@ -171,7 +194,7 @@ class User:
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,31}$")
 # host names next to the users' <user>.<domain>: nobody may be called that
-RESERVED = {"auth", "keycloak", "sso", "portal", "www", "traefik"}
+RESERVED = {"auth", "keycloak", "sso", "portal", "www", "traefik", "mcp", "apps"}
 
 
 def limits_for(cfg, groups):
@@ -329,6 +352,64 @@ class Docker:
             ti.size, ti.mode, ti.mtime = len(data), mode, int(time.time())
             tar.addfile(ti, io.BytesIO(data))
         self.call("PUT", f"/containers/{name}/archive?path=/", raw=buf.getvalue(), ctype="application/x-tar")
+
+    def put_archive(self, name, dir_path, tar_bytes):
+        """Extract a tar into an existing directory of a container (running or not)."""
+        q = urllib.parse.quote(dir_path)
+        self.call("PUT", f"/containers/{name}/archive?path={q}", raw=tar_bytes, ctype="application/x-tar")
+
+    def get_archive(self, name, path, max_bytes=16 << 20):
+        """A tar of one file or directory of a container. FileNotFoundError if absent."""
+        with self.archive_stream(name, path) as r:
+            data = r.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ValueError(f"{path}: larger than {max_bytes} bytes")
+        return data
+
+    def archive_stream(self, name, path):
+        """Context manager: the HTTP response streaming a tar of path (for large directories)."""
+        docker = self
+
+        class _Stream:
+            def __enter__(self):
+                self.conn = _UnixConn(docker.socket_path)
+                self.conn.request("GET", f"/containers/{name}/archive?path={urllib.parse.quote(path)}")
+                r = self.conn.getresponse()
+                if r.status == 404:
+                    r.read()
+                    self.conn.close()
+                    raise FileNotFoundError(path)
+                if r.status != 200:
+                    msg = r.read().decode(errors="replace")
+                    self.conn.close()
+                    raise DockerError(r.status, msg)
+                return r
+
+            def __exit__(self, *exc):
+                self.conn.close()
+
+        return _Stream()
+
+    def exec_run(self, name, cmd, timeout=30):
+        """Run a command in a running container: (exit code, combined output)."""
+        ex = self.call("POST", f"/containers/{name}/exec",
+                       {"Cmd": list(cmd), "AttachStdout": True, "AttachStderr": True})
+        conn = _UnixConn(self.socket_path)
+        conn.timeout = timeout
+        try:
+            conn.request("POST", f"/exec/{ex['Id']}/start", body=json.dumps({"Detach": False, "Tty": False}),
+                         headers={"Content-Type": "application/json"})
+            r = conn.getresponse()
+            raw = r.read()
+        finally:
+            conn.close()
+        out, i = [], 0
+        while i + 8 <= len(raw):  # multiplexed stream: 8-byte header per frame
+            n = int.from_bytes(raw[i + 4:i + 8], "big")
+            out.append(raw[i + 8:i + 8 + n])
+            i += 8 + n
+        code = (self.call("GET", f"/exec/{ex['Id']}/json") or {}).get("ExitCode")
+        return code, b"".join(out).decode(errors="replace")
 
 
 def mem_bytes(s):
@@ -529,6 +610,16 @@ class Servers:
         host = self.cfg.public_host or (request_host or "localhost").split(":")[0]
         return f"http://{host}:{st['port']}{q}"
 
+    def public_url(self, user):
+        """The server's address for people (no key in it)."""
+        if self.cfg.routing == "subdomain":
+            port = f":{self.cfg.proxy_port}" if self.cfg.proxy_port else ""
+            return f"{self.cfg.scheme}://{self.host_of(user)}{port}/ide/"
+        return f"{self.cfg.public_url}/open"
+
+    def origin(self, user):
+        return self.public_url(user).rsplit("/ide/", 1)[0] if self.cfg.routing == "subdomain" else None
+
     def push_token(self, u):
         token, exp = mint_jwt(self.cfg.jwt_secret, u.name, u.groups, self.cfg.token_ttl)
         self.docker.put_file(self.name(u.name), "/run/qdb/token", token + "\n")
@@ -551,7 +642,7 @@ class Servers:
                 continue
             u = self.users.get(user)
             st = self.state.setdefault(user, {})
-            last = max(st.get("last_login") or 0, st.get("last_seen") or 0) or c.get("Created", now)
+            last = max(st.get("last_login") or 0, st.get("last_seen") or 0, st.get("last_tool") or 0) or c.get("Created", now)
             try:
                 if u is None:
                     print(f"stopping {user}: no longer a user (or no {self.cfg.group_prefix}* group)", flush=True)
@@ -583,7 +674,7 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8">
 @media (prefers-color-scheme: light){{:root{{--bg:#f4f5f8;--card:#fff;--line:#e3e6ee;--fg:#141821;--mut:#5d6578;--acc:#0a6fd6;--ok:#13895b;--warn:#a86a00;--bad:#c62828}}}}
 *{{box-sizing:border-box}}body{{margin:0;font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--fg);
 min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px}}
-.card{{width:100%;max-width:440px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:28px}}
+.card{{width:100%;max-width:560px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:28px}}
 h1{{font-size:20px;margin:0 0 4px}}.sub{{color:var(--mut);margin:0 0 22px;font-size:14px}}
 label{{display:block;font-size:13px;color:var(--mut);margin:14px 0 6px}}
 input{{width:100%;padding:10px 12px;border-radius:8px;border:1px solid var(--line);background:transparent;color:var(--fg);font-size:15px}}
@@ -604,10 +695,11 @@ def page(body, refresh=None):
     return PAGE.format(body=body, refresh=r).encode()
 
 
-def login_page(error=""):
+def login_page(error="", next_url=""):
     err = f'<p class="err">{html.escape(error)}</p>' if error else ""
+    nxt = f'<input type="hidden" name="next" value="{html.escape(next_url)}">' if next_url else ""
     return page(f"""<h1>Deephaven on QuestDB</h1><p class="sub">Sign in to open your own Deephaven server.</p>
-<form method="post" action="/login"><label for="u">User</label><input id="u" name="user" autocomplete="username" autofocus required>
+<form method="post" action="/login">{nxt}<label for="u">User</label><input id="u" name="user" autocomplete="username" autofocus required>
 <label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required>
 <button class="wide" type="submit">Sign in</button></form>{err}""")
 
@@ -704,6 +796,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._home(user)
         else:
             user = self._session_user()
+        if self._extra_get(path, user):
+            return
         if path in ("/", "/login"):
             return self._home(user) if user else self._send(200, login_page())
         if path == "/api/me" and user:
@@ -719,26 +813,36 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
+        if path == "/internal/offboard":
+            return self._offboard()
         if self.app.cfg.auth == "proxy":
             user, err = self._user()
             if err:
                 return self._deny(err)
+            if self._extra_post(path, user):
+                return
             return self._actions(path, user)
         if path == "/login":
             f = self._form()
             user = (f.get("user") or "").strip().lower()
+            nxt = f.get("next") or ""
             if not self.app.authenticate(user, f.get("password") or "", self.client_address[0]):
-                return self._send(401, login_page("Wrong user name or password."))
+                return self._send(401, login_page("Wrong user name or password.", nxt))
             try:
                 self.app.servers.ensure(user)
             except Exception as e:
                 return self._send(500, login_page(f"Could not start your server: {e}"))
-            return self._redirect("/", [("Set-Cookie", self.app.session_cookie(user))])
+            to = nxt if nxt.startswith("/oauth/authorize?") or nxt in ("/chat", "/connect") else "/"
+            return self._redirect(to, [("Set-Cookie", self.app.session_cookie(user))])
         user = self._session_user()
         if not user:
+            if path == "/oauth/authorize":
+                return self._send(401, login_page("Sign in first."))
             return self._redirect("/")
         if path == "/logout":
             return self._redirect("/", [("Set-Cookie", "qdb_portal=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict")])
+        if self._extra_post(path, user):
+            return
         return self._actions(path, user)
 
     def _actions(self, path, user):
@@ -761,6 +865,208 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self._send(500, page(f'<h1>Error</h1><p class="err">{html.escape(str(e))}</p><a class="btn ghost" href="/">Back</a>'))
         return self._redirect("/")
+
+    # -- Claude: chat, "connect Claude" page, OAuth consent ---------------------------------------
+    def _json(self, code, obj, headers=()):
+        return self._send(code, json.dumps(obj, default=str).encode(), "application/json", headers)
+
+    def _body_json(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 1 << 20:
+            raise ValueError("request too large")
+        return json.loads(self.rfile.read(n) or b"{}")
+
+    def _query(self):
+        return dict(urllib.parse.parse_qsl(urllib.parse.urlparse(self.path).query))
+
+    def _extra_get(self, path, user):
+        """Routes added for Claude. True when handled."""
+        if path == "/oauth/authorize":
+            self._authorize_page(user, self._query())
+            return True
+        if not user:
+            return False
+        chat = self.app.chat
+        q = self._query()
+        if path == "/chat":
+            st = self.app.servers.status(user)
+            cfg = {"user": user, "enabled": chat.enabled, "models": self.app.cfg.claude_models,
+                   "serverOrigin": self.app.servers.origin(user), "psk": st.get("psk"),
+                   "suggestions": chat_ui.SUGGESTIONS}
+            self._send(200, chat_ui.chat_page(cfg))
+        elif path == "/api/server":
+            st = self.app.servers.status(user)
+            self._json(200, {"state": st["state"]})
+        elif path == "/api/chat/list":
+            b = chat.budget(user)
+            self._json(200, {"conversations": chat.list(user), "used": b.used(), "budget_left": b.left(),
+                             "enabled": chat.enabled})
+        elif path == "/api/chat/conv":
+            try:
+                c = chat.load(user, q.get("id", ""))
+            except ValueError:
+                c = None
+            if c is None:
+                self._json(404, {"error": "no such chat"})
+            else:
+                self._json(200, {"id": c["id"], "title": c.get("title"), "model": c.get("model"),
+                                 "display": c.get("display", []), "running": chat.running(user, c["id"])})
+        elif path == "/api/chat/events":
+            self._sse(user, q.get("conv", ""), int(q.get("since") or 0))
+        elif path == "/connect":
+            self._connect_page(user)
+        else:
+            return False
+        return True
+
+    def _extra_post(self, path, user):
+        if path == "/oauth/authorize":
+            self._authorize_decision(user)
+            return True
+        if path.startswith("/api/chat/"):
+            if self.headers.get("X-Qdb-Chat") != "1":  # plain forms cannot set it: no cross-site requests
+                self._json(403, {"error": "forbidden"})
+                return True
+            try:
+                body = self._body_json()
+                chat = self.app.chat
+                if path == "/api/chat/send":
+                    cid = chat.send(user, body.get("conv"), body.get("text"), body.get("model"))
+                    self._json(200, {"conv": cid, "since": 0})
+                elif path == "/api/chat/stop":
+                    chat.stop(user, body.get("conv", ""))
+                    self._json(200, {})
+                elif path == "/api/chat/delete":
+                    chat.delete(user, body.get("conv", ""))
+                    self._json(200, {})
+                else:
+                    self._json(404, {"error": "not found"})
+            except ValueError as e:
+                self._json(400, {"error": str(e)})
+            return True
+        if path == "/connect/token":
+            f = self._form()
+            days = max(1, min(int(f.get("days") or 30), 365))
+            token = self.app.oauth.personal_token(user, f.get("label") or "token", days)
+            self._connect_page(user, new_token=token)
+            return True
+        if path == "/connect/revoke":
+            self.app.oauth.revoke(user, self._form().get("id", ""))
+            self._redirect("/connect")
+            return True
+        return False
+
+    def _sse(self, user, cid, since):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        try:
+            while True:
+                evs, done = self.app.chat.events(user, cid, since)
+                for e in evs:
+                    self.wfile.write(f"data: {json.dumps(e, default=str)}\n\n".encode())
+                    since = e["seq"] + 1
+                if done and not evs:
+                    self.wfile.write(b"event: end\ndata: {}\n\n")
+                    self.wfile.flush()
+                    return
+                if not evs:
+                    self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+
+    def _connect_page(self, user, new_token=None):
+        cfg = self.app.cfg
+        if not cfg.mcp_enabled:
+            return self._send(404, page("<h1>Not available</h1><p>The MCP endpoint is turned off (PORTAL_MCP).</p>"))
+        url = cfg.mcp_url + "/mcp"
+        rows = "".join(
+            f"<tr><td>{html.escape(g['client_name'])}<br><span class='meta'>{'token' if g['kind'] == 'pat' else 'app'} · "
+            f"since {time.strftime('%Y-%m-%d', time.gmtime(g['created']))}"
+            + (f" · used {time.strftime('%Y-%m-%d %H:%M', time.gmtime(g['last_used']))} UTC" if g.get('last_used') else "")
+            + (f" · expires {time.strftime('%Y-%m-%d', time.gmtime(g['expires']))}" if g.get('expires') else "")
+            + f"</span></td><td style='text-align:right'><form method='post' action='/connect/revoke'>"
+            f"<input type='hidden' name='id' value='{html.escape(g['id'])}'><button class='ghost' style='padding:4px 10px;font-size:13px'>"
+            f"Revoke</button></form></td></tr>"
+            for g in self.app.oauth.grants_of(user))
+        tok = ""
+        if new_token:
+            tok = (f"<div class='status'><span>Your new token (shown once):<br><code style='word-break:break-all'>"
+                   f"{html.escape(new_token)}</code></span></div>")
+        body = f"""<h1>Connect Claude</h1><p class="sub">Use Claude Desktop, claude.ai or Claude Code with your Deephaven
+server: the same tools as the portal chat, acting as you.</p>
+<label>MCP server URL</label><input readonly value="{html.escape(url)}" onclick="this.select()">
+<p class="meta"><b>Claude (claude.ai, Desktop, mobile):</b> add a custom connector with this URL, then sign in
+when asked. The hosted Claude apps connect from Anthropic's cloud, so this URL must be reachable from the
+internet over HTTPS.<br><b>Claude Code:</b> <code>claude mcp add --transport http deephaven {html.escape(url)}</code>,
+then <code>/mcp</code> to sign in (works on your own network).<br><b>Other MCP clients</b> that take a fixed
+header: create a token below and send <code>Authorization: Bearer &lt;token&gt;</code>.</p>{tok}
+<form method="post" action="/connect/token" class="row"><input name="label" placeholder="token name (e.g. laptop)"
+style="flex:1;min-width:160px"><input name="days" type="number" min="1" max="365" value="30" style="width:90px">
+<button class="ghost">Create token</button></form>
+<p class="meta"><b>Connected apps and tokens</b></p><table>{rows or "<tr><td class='meta'>none yet</td></tr>"}</table>
+<p class="meta">Access follows your QuestDB groups as of your last sign-in to this portal; after
+{cfg.mcp_stale_days:g} days without one, connected apps must wait until you sign in again.</p>
+<div class="row"><a class="btn ghost" href="/">Back</a><a class="btn ghost" href="/chat">Chat in the portal</a></div>"""
+        return self._send(200, page(body))
+
+    def _authorize_page(self, user, q, error=None):
+        oauth = self.app.oauth
+        try:
+            client, p = oauth.check_authorize(q)
+        except Exception as e:  # bad client or redirect URI: never redirect, show it
+            return self._send(400, page(f'<h1>Cannot connect</h1><p class="err">{html.escape(str(e))}</p>'))
+        if p.get("error"):
+            return self._redirect(oauth.error_redirect(p, *p["error"]))
+        if not user:
+            nxt = "/oauth/authorize?" + urllib.parse.urlencode(q)
+            return self._send(200, login_page("Sign in to connect an app.", nxt))
+        host = urllib.parse.urlsplit(p["redirect_uri"]).hostname or "?"
+        local = oauth_mod.LOOPBACK.match(p["redirect_uri"]) is not None
+        warn = ("<p class='err'>This app runs on your own computer (it receives the sign-in at a local address). "
+                "Only continue if you started it yourself, just now.</p>") if local else ""
+        hidden = "".join(f'<input type="hidden" name="{k}" value="{html.escape(v)}">' for k, v in q.items()
+                         if k in ("client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method",
+                                  "response_type", "scope", "resource"))
+        consent = oauth.consent_token(user, p)
+        body = f"""<h1>Connect {html.escape(client['client_name'])}?</h1>
+<p class="sub">It asks to work with your Deephaven server as <b>{html.escape(user)}</b>.</p>
+<div class="status"><span>It will be able to read and change your notebooks, run code in your server, start and
+stop it, and query QuestDB with your access ({html.escape(', '.join(self.app.users.get(user).groups))}).</span></div>
+<p class="meta">Access is sent to <b>{html.escape(host)}</b>{' (' + html.escape(client['client_id']) + ')' if client.get('cimd') else ''}.
+You can revoke it at any time on the <a href="/connect">Connect Claude</a> page.</p>{warn}
+<form method="post" action="/oauth/authorize" class="row">{hidden}<input type="hidden" name="consent" value="{consent}">
+<button name="decision" value="allow">Allow</button><button class="ghost" name="decision" value="deny">Deny</button></form>"""
+        return self._send(200, page(body))
+
+    def _authorize_decision(self, user):
+        oauth = self.app.oauth
+        f = self._form()
+        try:
+            client, p = oauth.check_authorize(f)
+        except Exception as e:
+            return self._send(400, page(f'<h1>Cannot connect</h1><p class="err">{html.escape(str(e))}</p>'))
+        if p.get("error"):
+            return self._redirect(oauth.error_redirect(p, *p["error"]))
+        if not user or not oauth.check_consent(user, p, f.get("consent")):
+            return self._send(400, page('<h1>Expired</h1><p class="err">This page expired; start again from the app.</p>'))
+        if f.get("decision") != "allow":
+            return self._redirect(oauth.error_redirect(p, "access_denied", "the user denied access"))
+        return self._redirect(oauth.issue_code(user, client, p))
+
+    def _offboard(self):
+        """POST /internal/offboard?user=x from inside the portal container (sso-user.sh disable):
+        revoke Claude access, forget the user's groups, stop their server."""
+        if self.client_address[0] not in ("127.0.0.1", "::1"):
+            return self._send(403, b"forbidden", "text/plain")
+        user = self._query().get("user", "")
+        if not NAME_RE.match(user):
+            return self._send(400, b"bad user", "text/plain")
+        n = self.app.offboard(user)
+        return self._send(200, f"{user}: {n} Claude grant(s) revoked, server stopped\n".encode(), "text/plain")
 
     def _home(self, user):
         u = self.app.users.get(user)
@@ -809,9 +1115,18 @@ class Handler(BaseHTTPRequestHandler):
                 + "</td></tr>"
                 for s in self.app.servers.all_servers())
             admin = f'<p class="meta"><b>All servers</b></p><table>{rows}</table>'
+        claude = ""
+        if self.app.chat.enabled or self.app.cfg.mcp_enabled:
+            links = []
+            if self.app.chat.enabled:
+                links.append('<a class="btn" href="/chat">Chat with Claude</a>')
+            if self.app.cfg.mcp_enabled:
+                links.append('<a class="btn ghost" href="/connect">Connect Claude Desktop / Code</a>')
+            claude = ('<p class="meta"><b>Claude</b>: describe what you want; Claude writes the notebooks, runs them in '
+                      'your server and shows the live tables.</p><div class="row">' + "".join(links) + "</div>")
         body = f"""<h1>Hi {html.escape(user)}</h1><p class="sub">Your personal Deephaven server, fed live from QuestDB.</p>
 <div class="status {state}"><span class="dot"></span><span>{label}</span></div>{main}
-<div class="row">{''.join(ctl)}</div><p class="meta">{meta}</p>{admin}"""
+<div class="row">{''.join(ctl)}</div>{claude}<p class="meta">{meta}</p>{admin}"""
         return self._send(200, page(body, refresh=2 if state == "starting" else None))
 
 
@@ -823,6 +1138,38 @@ class App:
         self.users = ProxyUsers(cfg, self.servers.state) if cfg.auth == "proxy" else Users(cfg.users_file, cfg)
         self.servers.users = self.users
         self._fails = {}
+        # Claude: one tool registry (tools.py) behind the portal chat and the MCP endpoint
+        self.executor = dhexec.DeephavenExecutor(self.servers, self.docker)
+        self.notebooks = tools.NotebookStore(self.docker, self.servers)
+        self.questdb = tools.QuestDb(cfg, mint_jwt)
+        self.chat = chat_mod.ChatService(self, cfg)
+        self.oauth = oauth_mod.OAuthServer(cfg.secret, cfg.oauth_file, issuer=cfg.mcp_url,
+                                           resource=cfg.mcp_url + "/mcp",
+                                           authorize_url=cfg.public_url + "/oauth/authorize")
+        self.mcp = mcpserver.McpServer(self, lambda user: chat_mod.guide(self, user))
+
+    def offboard(self, user):
+        """The user left: revoke every Claude grant, forget their groups, stop their server."""
+        n = self.oauth.revoke_user(user)
+        st = self.servers.state.get(user)
+        if st is not None and self.cfg.auth == "proxy":
+            st["groups"] = []
+        try:
+            self.executor.reset(user)
+        except Exception:
+            pass
+        self.servers.stop(user)
+        return n
+
+    def mcp_user_ok(self, user):
+        """MCP calls act with the groups seen at the user's last portal sign-in; refuse when that is old
+        (an offboarded or regrouped user is only noticed when they come through single sign-on)."""
+        if self.users.get(user) is None:
+            return False
+        if self.cfg.auth != "proxy":
+            return True
+        seen = (self.servers.state.get(user) or {}).get("last_seen") or 0
+        return time.time() - seen < self.cfg.mcp_stale_days * 86400
 
     def groups_changed(self, user):
         """The IdP changed a user's groups: a running server gets a token with the new ones now."""
@@ -876,6 +1223,102 @@ class App:
             time.sleep(min(60, max(5, self.cfg.token_ttl // 10)))
 
 
+class McpHandler(BaseHTTPRequestHandler):
+    """The public MCP + OAuth endpoints (PORTAL_MCP_PORT, routed as mcp.<domain> without single sign-on:
+    Claude's servers call it with bearer tokens). Users sign in only at /oauth/authorize on the portal."""
+
+    app = None
+    protocol_version = "HTTP/1.1"
+    server_version = "qdb-mcp"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):
+        if os.environ.get("PORTAL_VERBOSE"):
+            super().log_message(fmt, *args)
+
+    def _cors(self):
+        return [("Access-Control-Allow-Origin", "*"),
+                ("Access-Control-Allow-Headers", "Authorization, Content-Type, Mcp-Protocol-Version, Mcp-Session-Id"),
+                ("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"),
+                ("Access-Control-Expose-Headers", "WWW-Authenticate, Mcp-Session-Id")]
+
+    def _send(self, code, obj=None, headers=(), ctype="application/json"):
+        body = b"" if obj is None else (obj if isinstance(obj, bytes) else json.dumps(obj).encode())
+        self.send_response(code)
+        for k, v in list(headers) + self._cors():
+            self.send_header(k, v)
+        self.send_header("Cache-Control", "no-store")
+        if body or code not in (202, 204):
+            self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body and self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _read(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n > 4 << 20:
+            raise ValueError("request too large")
+        return self.rfile.read(n)
+
+    def _path(self):
+        return urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
+
+    def do_OPTIONS(self):
+        self._send(204)
+
+    def do_GET(self):
+        path, oauth = self._path(), self.app.oauth
+        if path in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"):
+            return self._send(200, oauth.resource_metadata())
+        if path in ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"):
+            return self._send(200, oauth.server_metadata())
+        if path == "/healthz":
+            return self._send(200, {"ok": True})
+        if path == "/mcp":  # no server-initiated stream
+            return self._send(405, {"error": "use POST"}, [("Allow", "POST")])
+        if path == "/" :
+            return self._send(200, f"Deephaven MCP server. Connect with {self.app.cfg.mcp_url}/mcp\n".encode(),
+                              ctype="text/plain")
+        return self._send(404, {"error": "not found"})
+
+    def do_DELETE(self):
+        return self._send(405, {"error": "no sessions"}, [("Allow", "POST")])
+
+    def do_POST(self):
+        path, oauth = self._path(), self.app.oauth
+        try:
+            body = self._read()
+        except ValueError as e:
+            return self._send(413, {"error": str(e)})
+        try:
+            if path == "/oauth/register":
+                return self._send(201, oauth.register(json.loads(body or b"{}")))
+            if path == "/oauth/token":
+                form = dict(urllib.parse.parse_qsl(body.decode()))
+                return self._send(200, oauth.token(form))
+            if path == "/oauth/revoke":
+                oauth.revoke_token(dict(urllib.parse.parse_qsl(body.decode())).get("token"))
+                return self._send(200, {})
+        except oauth_mod.OAuthError as e:
+            return self._send(e.status, e.body())
+        except ValueError:
+            return self._send(400, {"error": "invalid_request", "error_description": "malformed body"})
+        if path != "/mcp":
+            return self._send(404, {"error": "not found"})
+        auth = self.headers.get("Authorization") or ""
+        user = oauth.verify(auth[7:].strip()) if auth[:7].lower() == "bearer " else None
+        if user is None:
+            return self._send(401, {"error": "invalid_token"},
+                              [("WWW-Authenticate", oauth.challenge("invalid_token" if auth else None))])
+        if not self.app.mcp_user_ok(user):
+            return self._send(401, {"error": "invalid_token",
+                                    "error_description": "sign in to the portal again to refresh your access"},
+                              [("WWW-Authenticate", oauth.challenge("invalid_token"))])
+        status, payload = self.app.mcp.handle(user, body)
+        return self._send(status, payload)
+
+
 def main(argv):
     if len(argv) > 1 and argv[1] == "hash-password":
         import getpass
@@ -895,6 +1338,11 @@ def main(argv):
     app = App(cfg)
     Handler.app = app
     threading.Thread(target=app.reaper, daemon=True, name="reaper").start()
+    if cfg.mcp_enabled:
+        McpHandler.app = app
+        msrv = ThreadingHTTPServer(("0.0.0.0", cfg.mcp_port), McpHandler)
+        threading.Thread(target=msrv.serve_forever, daemon=True, name="mcp").start()
+        print(f"MCP on :{cfg.mcp_port} ({cfg.mcp_url}/mcp), chat {'on' if app.chat.enabled else 'off'}", flush=True)
     srv = ThreadingHTTPServer(("0.0.0.0", cfg.port), Handler)
     who = "single sign-on via proxy headers" if cfg.auth == "proxy" else f"users {cfg.users_file}"
     print(f"portal on :{cfg.port} (image {cfg.image}, network {cfg.network}, {who})", flush=True)

@@ -1,0 +1,143 @@
+"""Unit tests for the Claude integration (no Docker, no network): python3 portal/test/test_claude.py"""
+
+import base64
+import hashlib
+import json
+import os
+import secrets
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+
+import chat  # noqa: E402
+import dhexec  # noqa: E402
+import mcpserver  # noqa: E402
+import oauth  # noqa: E402
+import tools  # noqa: E402
+
+RES = "https://mcp.example.com/mcp"
+
+
+def pkce():
+    v = secrets.token_urlsafe(48)
+    return v, base64.urlsafe_b64encode(hashlib.sha256(v.encode()).digest()).rstrip(b"=").decode()
+
+
+class OAuthTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.docs = {}
+        self.o = oauth.OAuthServer(b"k" * 32, os.path.join(self.dir, "o.json"), "https://mcp.example.com", RES,
+                                   "https://example.com/oauth/authorize", fetch=lambda u: self.docs[u])
+
+    def authorize(self, client_id, redirect, user="alice"):
+        v, ch = pkce()
+        client, p = self.o.check_authorize({"client_id": client_id, "redirect_uri": redirect, "state": "s1",
+                                            "response_type": "code", "code_challenge": ch,
+                                            "code_challenge_method": "S256", "resource": RES})
+        self.assertNotIn("error", p)
+        self.assertTrue(self.o.check_consent(user, p, self.o.consent_token(user, p)))
+        self.assertFalse(self.o.check_consent("mallory", p, self.o.consent_token(user, p)))
+        loc = self.o.issue_code(user, client, p)
+        code = dict(x.split("=", 1) for x in loc.split("?", 1)[1].split("&"))["code"]
+        return code, v
+
+    def test_dcr_pkce_refresh_reuse(self):
+        c = self.o.register({"client_name": "Claude", "redirect_uris": ["http://127.0.0.1/callback"]})
+        code, v = self.authorize(c["client_id"], "http://127.0.0.1:53111/callback")  # any loopback port
+        with self.assertRaises(oauth.OAuthError):
+            self.o.token({"grant_type": "authorization_code", "code": code, "code_verifier": pkce()[0],
+                          "redirect_uri": "http://127.0.0.1:53111/callback"})
+        code, v = self.authorize(c["client_id"], "http://127.0.0.1:53111/callback")
+        t = self.o.token({"grant_type": "authorization_code", "code": code, "code_verifier": v,
+                          "redirect_uri": "http://127.0.0.1:53111/callback", "client_id": c["client_id"]})
+        self.assertEqual(self.o.verify(t["access_token"]), "alice")
+        with self.assertRaises(oauth.OAuthError):  # codes are single use
+            self.o.token({"grant_type": "authorization_code", "code": code, "code_verifier": v})
+        t2 = self.o.token({"grant_type": "refresh_token", "refresh_token": t["refresh_token"]})
+        self.assertEqual(self.o.verify(t2["access_token"]), "alice")
+        with self.assertRaises(oauth.OAuthError):  # reuse of the rotated token revokes the grant
+            self.o.token({"grant_type": "refresh_token", "refresh_token": t["refresh_token"]})
+        self.assertIsNone(self.o.verify(t2["access_token"]))
+
+    def test_redirects_and_pkce_required(self):
+        with self.assertRaises(oauth.OAuthError):
+            self.o.register({"redirect_uris": ["http://evil.example.com/cb"]})
+        c = self.o.register({"redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]})
+        with self.assertRaises(oauth.OAuthError):
+            self.o.check_authorize({"client_id": c["client_id"], "redirect_uri": "https://evil.example.com/cb"})
+        _, p = self.o.check_authorize({"client_id": c["client_id"], "response_type": "code"})
+        self.assertEqual(p["error"][0], "invalid_request")  # no PKCE
+
+    def test_cimd_pat_revoke(self):
+        url = "https://client.example.com/oauth/metadata.json"
+        self.docs[url] = {"client_id": url, "client_name": "Example", "redirect_uris": ["http://localhost/cb"]}
+        code, v = self.authorize(url, "http://localhost:8765/cb")
+        t = self.o.token({"grant_type": "authorization_code", "code": code, "code_verifier": v})
+        pat = self.o.personal_token("alice", "laptop", 7)
+        self.assertEqual(self.o.verify(pat), "alice")
+        self.assertEqual(len(self.o.grants_of("alice")), 2)
+        self.assertIsNone(self.o.verify(pat[:-2] + "xx"))
+        self.assertEqual(self.o.revoke_user("alice"), 2)
+        self.assertIsNone(self.o.verify(pat))
+        self.assertIsNone(self.o.verify(t["access_token"]))
+
+
+class FakeApp:
+    def __init__(self):
+        self.executor = dhexec.FakeExecutor()
+        self.servers = type("S", (), {"state": {}})()
+        self.users = type("U", (), {"get": lambda s, u: None})()
+        self.apps = None
+
+
+class McpTest(unittest.TestCase):
+    def test_protocol(self):
+        m = mcpserver.McpServer(FakeApp(), lambda u: "guide")
+        st, r = m.handle("alice", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                              "params": {"protocolVersion": "2025-06-18"}}))
+        self.assertEqual((st, r["result"]["protocolVersion"]), (200, "2025-06-18"))
+        st, r = m.handle("alice", json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        self.assertEqual((st, r), (202, None))
+        st, r = m.handle("alice", json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+        names = {t["name"] for t in r["result"]["tools"]}
+        self.assertTrue({"run_code", "notebook_write", "questdb_query"} <= names)
+        st, r = m.handle("alice", json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                                              "params": {"name": "run_code", "arguments": {"code": "z = 2 + 3\nz"}}}))
+        self.assertIn("5", r["result"]["content"][0]["text"])
+        self.assertFalse(r["result"]["isError"])
+        st, r = m.handle("alice", json.dumps({"jsonrpc": "2.0", "id": 4, "method": "nope"}))
+        self.assertEqual(r["error"]["code"], mcpserver.METHOD_NOT_FOUND)
+        st, r = m.handle("alice", "{bad")
+        self.assertEqual(st, 400)
+
+
+class ToolsTest(unittest.TestCase):
+    def test_paths_and_errors(self):
+        self.assertEqual(tools.norm_path("notebooks/a/b.py", write=True), "a/b.py")
+        for bad in ("../x.py", "a/../../x.py", ".hidden/x.py"):
+            with self.assertRaises(tools.ToolError):
+                tools.norm_path(bad, write=True)
+        ctx = tools.Context(FakeApp(), "alice", "chat")
+        r = tools.call(ctx, "run_code", {"code": "1/0"})
+        self.assertIn("ZeroDivisionError", r["text"])
+        self.assertNotIn("_qdb_assistant", r["text"])
+        self.assertTrue(tools.call(ctx, "run_code", {})["is_error"])
+
+
+class ChatTest(unittest.TestCase):
+    def test_blocks_and_display(self):
+        self.assertEqual(chat.clean_blocks([{"type": "text", "text": ""}, {"type": "text", "text": "hi", "x": None}]),
+                         [{"type": "text", "text": "hi"}])
+        d = chat.consolidate([{"type": "user", "text": "q", "seq": 0}, {"type": "text", "index": 0, "text": "a", "seq": 1},
+                              {"type": "text", "index": 0, "text": "b", "seq": 2},
+                              {"type": "tool_start", "id": "t", "name": "run_code", "input": {}, "seq": 3},
+                              {"type": "tool_end", "id": "t", "name": "run_code", "text": "ok", "is_error": False,
+                               "data": {}, "seconds": 0.1, "seq": 4}])
+        self.assertIn("ab", json.dumps(d))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)
