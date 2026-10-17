@@ -30,6 +30,25 @@ Exchanges -> cryptofeed -> QWP/WebSocket (questdb:9000) -> QuestDB 10.0.1 (WAL t
 - Notebooks: static `trades_static.py` (binds `trades_static`), `orderbooks_static.py` (binds `orderbooks_static`); live notebooks bind `trades` / `orderbooks`; live `trades_live_via_questdb_wal.py`, `orderbooks_live_via_questdb_wal.py` (add `latency_seconds`); charts `trades_chart_live.py` (TradingView candles + volume, tick lines; `tvl` plugin 0.0.1 has no `tvl.legend`; candles are binned with `agg_by`, because plugin `auto_bin` produced a 0-based price axis), `trades_chart_simple.py`; dashboard `perps_dashboard.py` (see Gotchas).
 - `docs/` status, orderbooks, bug report, `history/`; `docker/cryptofeed/tests/` unit/integration/simulation + `utils/` (status scripts) + `run_tests.sh`.
 
+## Plugins (built from source) and multi-tenant mode
+
+Two Java plugins live in this repo and are compiled inside `docker compose build`; no jars are committed.
+
+- `docker/questdb/plugin/` -> `questdb-pubsub.jar` (module `qdb.pubsub`), started instead of QuestDB's `ServerMain` (`docker/questdb/Dockerfile` CMD):
+  - `qdb.pubsub`: push subscriptions on :9010 over QuestDB's QWP egress protocol. `SUBSCRIBE <table> [SNAPSHOT 15m|ALL | SINCE <ticks>]` streams applied, de-duplicated WAL rows (+ `qdb_op`, `qdb_seq_txn`); `HISTOGRAM <table> FROM lo TO hi BUCKET w` gives exact counts as of one transaction (MVCC-pinned). WAL symbol keys are resolved per transaction (`SymbolMapDiff`), not with WalReader's segment-cumulative map. REPLACE_RANGE (mat-view refresh) and schema changes end the stream.
+  - `qdb.acl`: optional access control through QuestDB's own `FactoryProvider` hook (enabled by `QDB_ACL_*` env): bearer JWT (HS256/RS256), grants file (`select t`, `select t(cols)`, `insert t`, `admin`; hot reload), applied to REST, QWP and the pub/sub port. Live streams are re-authorized every 5 s by identity (grants re-resolved; tokens checked at (re)connect).
+  - Build: `javac --system <QuestDB jlinked runtime>` (`/app` of the base image), so it always matches the QuestDB it runs in. Local: `docker/questdb/plugin/build.sh`.
+- `docker/deephaven/plugin/` -> `qdb-deephaven.jar` (+ QuestDB's Java client from Maven Central) on `EXTRA_CLASSPATH`: `QuestDb.blink/ring/appendOnly(host, 9010, table, snapshot)` = a pushed subscription as a Deephaven table; each batch calls `UpdateGraph.requestRefresh()` (measured ~3 ms p50 row -> listener at a 2 ms producer flush). Reconnects resume with `SINCE` + row-hash dedup (exact). Sends `QDB_TOKEN_FILE` / `QDB_TOKEN` as a bearer token. Python wrapper: `notebooks/qdb_java.py`.
+- Python push paths: `qdb_pubsub.py`, `qdb_hybrid.py` (+ `qdb_hybrid_core.py`, larger-than-RAM: paged history + pushed tail), `qdb_push_table.py`; all connect through `qdb_auth.conf(...)` (adds the token when one is set).
+- Multi-tenant mode: `docker-compose.tenants.yml` + `portal/` (see `portal/README.md`): login portal starts one Deephaven container per user (`dh-<user>`, PSK, own URL `<user>.<PORTAL_DOMAIN>` via Traefik >= 3.6), writes and refreshes the user's QuestDB token at `/run/qdb/token`; grants in `portal/conf/acl.conf`, users in `portal/users.conf`. `make tenants-setup`, `make tenants-up`.
+
+### Upgrading QuestDB or Deephaven (runbook)
+
+1. Bump the version ARG: `QUESTDB_VERSION` (`docker/questdb/Dockerfile`; `JDK_IMAGE` must match the Java in the image's `/app/release`), `DEEPHAVEN_IMAGE` / `QDB_CLIENT_VERSION` (`docker/deephaven/Dockerfile`).
+2. `docker compose build questdb deephaven`. A compile error = an internal API moved; each plugin README's "Upgrading" section lists every API used. Fix in `plugin/src`, rebuild.
+3. QuestDB: diff the new image's `/docker-entrypoint.sh` JVM flags against our CMD; diff `io/questdb/cairo/SecurityContext.java` between versions (a new read-type `authorize*` must be overridden in `AclSecurityContext`, or it bypasses grants).
+4. Verify: Deephaven tables equal QuestDB (`docker/deephaven/plugin/test/verify.py`, `docker/questdb/plugin/test/`), latency (`docker/deephaven/plugin/test/measure.sh`), and the access matrix in `portal/README.md` (allowed / denied / revoke mid-stream / token expiry / offboarding).
+
 ## How to run
 
 - First run: `make rebuild`, wait ~30s, `make test`. Deephaven http://localhost:10000, QuestDB http://localhost:9000.
