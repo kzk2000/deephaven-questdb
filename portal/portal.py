@@ -5,8 +5,14 @@
                           |                         |
                           +-- QuestDB token ------->+--> QuestDB (pub/sub 9010, QWP/REST 9000)
 
-* Users and their QuestDB groups live in a users file (see users.conf.example); passwords are
-  PBKDF2-hashed (``portal.py hash-password``). Swap ``authenticate()`` for OIDC to use an IdP.
+* Who the user is comes from either
+  - PORTAL_AUTH=proxy (docker-compose.tenants.yml): single sign-on. Traefik forward-auth through
+    oauth2-proxy (OIDC: Keycloak, Okta, ...) puts the user and their IdP groups in request headers;
+    the portal trusts them only with Traefik's shared secret header. IdP groups named
+    ``<PORTAL_GROUP_PREFIX><group>`` (``qdb-quant``) become QuestDB groups (``quant``). The same
+    chain guards every user's server: only its owner (and admins) get through (``/authz``).
+  - PORTAL_AUTH=local: a users file (see users.conf.example) with PBKDF2-hashed passwords
+    (``portal.py hash-password``), for running without an identity provider.
 * Each user gets one container, created on first login and reused afterwards: a pre-shared key
   (PSK) protects the Deephaven UI, notebooks persist in a per-user volume, memory/CPU are capped.
 * The portal mints a short-lived QuestDB token (HS256 JWT: sub = user, groups = the user's
@@ -82,6 +88,31 @@ class Config:
         self.questdb_host = _env("PORTAL_QUESTDB_HOST", "questdb")
         self.docker_socket = _env("DOCKER_SOCKET", "/var/run/docker.sock")
         self.secure_cookies = _env("PORTAL_SECURE_COOKIES", "false").lower() == "true"
+        self.auth = _env("PORTAL_AUTH", "local")
+        self.proxy_secret = _env("PORTAL_PROXY_SECRET", "")
+        self.group_prefix = _env("PORTAL_GROUP_PREFIX", "qdb-")
+        # "quant=16g:4,research=8g:2": a user gets the largest memory and CPU of their groups
+        self.group_limits = {}
+        for item in filter(None, (_env("PORTAL_GROUP_LIMITS", "") or "").split(",")):
+            g, _, lim = item.strip().partition("=")
+            mem, _, cpus = lim.partition(":")
+            self.group_limits[g.strip()] = (mem.strip() or self.default_mem, float(cpus or self.default_cpus))
+        # sign-out: oauth2-proxy's session, then (if set) the IdP's end-session endpoint
+        public = _env("PORTAL_PUBLIC_URL", "")
+        auth_url = _env("PORTAL_AUTH_URL", "")
+        idp_logout = _env("PORTAL_IDP_LOGOUT_URL", "")
+        back = public + "/" if public else "/"
+        if idp_logout:
+            back = idp_logout + "?" + urllib.parse.urlencode(
+                {"client_id": _env("PORTAL_IDP_CLIENT_ID", ""), "post_logout_redirect_uri": public + "/"})
+        self.logout_url = _env("PORTAL_LOGOUT_URL") or (
+            f"{auth_url}/oauth2/sign_out?rd={urllib.parse.quote(back, safe='')}")
+        # Traefik middlewares in front of every user's server (proxy mode: the forward-auth chain)
+        self.server_middlewares = _env("PORTAL_TRAEFIK_MIDDLEWARES", "")
+        if self.auth not in ("local", "proxy"):
+            sys.exit("PORTAL_AUTH must be local or proxy")
+        if self.auth == "proxy" and len(self.proxy_secret) < 16:
+            sys.exit("PORTAL_AUTH=proxy needs PORTAL_PROXY_SECRET (16+ characters, the same value Traefik sends)")
         if len(self.secret) < 16 or len(self.jwt_secret) < 16:
             sys.exit("PORTAL_SECRET and QDB_JWT_SECRET must be set (16+ characters); run portal/setup.sh")
 
@@ -139,6 +170,54 @@ class User:
 
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,31}$")
+# host names next to the users' <user>.<domain>: nobody may be called that
+RESERVED = {"auth", "keycloak", "sso", "portal", "www", "traefik"}
+
+
+def limits_for(cfg, groups):
+    mems = [mem_bytes(cfg.group_limits[g][0]) for g in groups if g in cfg.group_limits]
+    cpus = [cfg.group_limits[g][1] for g in groups if g in cfg.group_limits]
+    mem = cfg.default_mem
+    if mems:
+        mem = f"{max(mems) // (1 << 20)}m"
+    return mem, max(cpus) if cpus else cfg.default_cpus
+
+
+class ProxyUsers:
+    """Users known from the identity provider: whoever signed in, with the groups their last
+    request carried (kept in the portal state, so tokens can be refreshed between visits)."""
+
+    def __init__(self, cfg, state):
+        self.cfg, self.state = cfg, state
+
+    def map_groups(self, raw):
+        p = self.cfg.group_prefix
+        out = []
+        for g in raw:
+            g = g.strip().lstrip("/")
+            if not g:
+                continue
+            if p:
+                if not g.startswith(p):
+                    continue
+                g = g[len(p):]
+            if re.fullmatch(r"[A-Za-z0-9_.-]+", g) and g not in out:
+                out.append(g)
+        return out
+
+    def observe(self, name, groups):
+        st = self.state.setdefault(name, {})
+        changed = st.get("groups") != groups
+        st["groups"] = groups
+        st["last_seen"] = time.time()
+        return changed
+
+    def get(self, name):
+        st = self.state.get(name)
+        if not st or not st.get("groups"):
+            return None
+        mem, cpus = limits_for(self.cfg, st["groups"])
+        return User(name, None, st["groups"], mem, cpus)
 
 
 class Users:
@@ -354,9 +433,20 @@ class Servers:
             self.state.setdefault(user, {})["last_login"] = time.time()
             self._save_state()
 
+    def _host_limits(self):
+        try:
+            info = self.docker.call("GET", "/info")
+            return info.get("NCPU") or 0, info.get("MemTotal") or 0
+        except DockerError:
+            return 0, 0
+
     def _create(self, u):
         psk = secrets.token_urlsafe(24)
-        heap_mb = max(512, int(mem_bytes(u.mem) * 0.75) // (1 << 20))
+        # never ask Docker for more than the host has (it refuses CPUs beyond the host's count)
+        ncpu, memtotal = self._host_limits()
+        cpus = min(u.cpus, ncpu) if ncpu else u.cpus
+        mem = min(mem_bytes(u.mem), memtotal) if memtotal else mem_bytes(u.mem)
+        heap_mb = max(512, int(mem * 0.75) // (1 << 20))
         start_opts = " ".join(filter(None, [
             f"-Xmx{heap_mb}m",
             "-DAuthHandlers=io.deephaven.authentication.psk.PskAuthenticationHandler",
@@ -384,8 +474,8 @@ class Servers:
                 "PortBindings": {} if self.cfg.routing == "subdomain"
                 else {"10000/tcp": [{"HostIp": self.cfg.bind_ip, "HostPort": ""}]},
                 "Binds": binds,
-                "Memory": mem_bytes(u.mem),
-                "NanoCpus": int(u.cpus * 1e9),
+                "Memory": mem,
+                "NanoCpus": int(cpus * 1e9),
                 "RestartPolicy": {"Name": "unless-stopped"},
                 "NetworkMode": self.cfg.network,
                 "Init": True,
@@ -397,7 +487,7 @@ class Servers:
             if e.status == 404 and "image" in str(e).lower():
                 raise DockerError(404, f"image {self.cfg.image} not found: build it (portal/setup.sh)") from e
             raise
-        print(f"created server for {u.name} ({u.mem}, {u.cpus} cpu)", flush=True)
+        print(f"created server for {u.name} ({mem >> 20} MiB, {cpus:g} cpu)", flush=True)
 
     def _image_id(self):
         try:
@@ -406,7 +496,9 @@ class Servers:
             return None  # missing image: _create reports it
 
     def _route_key(self, user):
-        return f"{self.cfg.routing}:{self.host_of(user)}" if self.cfg.routing == "subdomain" else "port"
+        if self.cfg.routing != "subdomain":
+            return "port"
+        return f"subdomain:{self.host_of(user)}:{self.cfg.server_middlewares}"
 
     def _route_labels(self, user):
         if self.cfg.routing != "subdomain":
@@ -421,6 +513,8 @@ class Servers:
         }
         if self.cfg.traefik_certresolver:
             labels[f"traefik.http.routers.{r}.tls.certresolver"] = self.cfg.traefik_certresolver
+        if self.cfg.server_middlewares:
+            labels[f"traefik.http.routers.{r}.middlewares"] = self.cfg.server_middlewares
         return labels
 
     def host_of(self, user):
@@ -457,10 +551,10 @@ class Servers:
                 continue
             u = self.users.get(user)
             st = self.state.setdefault(user, {})
-            last = st.get("last_login") or c.get("Created", now)
+            last = max(st.get("last_login") or 0, st.get("last_seen") or 0) or c.get("Created", now)
             try:
                 if u is None:
-                    print(f"stopping {user}: no longer a user", flush=True)
+                    print(f"stopping {user}: no longer a user (or no {self.cfg.group_prefix}* group)", flush=True)
                     self.stop(user)
                 elif now - last > self.cfg.session_hours * 3600:
                     print(f"stopping {user}: idle for {(now - last) / 3600:.1f} h", flush=True)
@@ -553,6 +647,45 @@ class Handler(BaseHTTPRequestHandler):
         user = self.app.read_session(m.value) if m else None
         return user if user and self.app.users.get(user) else None
 
+    def _proxy_ok(self):
+        got = (self.headers.get("X-Qdb-Proxy-Secret") or "").encode()
+        return hmac.compare_digest(got, self.app.cfg.proxy_secret.encode())
+
+    def _user(self):
+        """(user, error) for this request; error is None, "forbidden" or a message for the user."""
+        if self.app.cfg.auth == "local":
+            return self._session_user(), None
+        if not self._proxy_ok():
+            return None, "forbidden"  # not through Traefik's auth chain: headers cannot be trusted
+        name = (self.headers.get("X-Auth-Request-Preferred-Username")
+                or self.headers.get("X-Auth-Request-User") or "").strip().lower()
+        if not NAME_RE.match(name) or name in RESERVED:
+            return None, f"The user name {name!r} cannot be used here (lower case letters, digits, _ . -)."
+        groups = self.app.users.map_groups((self.headers.get("X-Auth-Request-Groups") or "").split(","))
+        if self.app.users.observe(name, groups):
+            self.app.groups_changed(name)
+        if not groups:
+            return None, (f"You are signed in as {name}, but not in any {self.app.cfg.group_prefix}* group, "
+                          "so you have no data access. Ask an administrator to add you to one.")
+        return name, None
+
+    def _deny(self, err):
+        if err == "forbidden":
+            return self._send(403, b"forbidden", "text/plain")
+        out = f'<a class="btn ghost" href="{html.escape(self.app.cfg.logout_url)}">Sign out</a>'
+        return self._send(403, page(f'<h1>No access</h1><p class="err">{html.escape(err)}</p><div class="row">{out}</div>'))
+
+    def _authz(self):
+        """Traefik forward-auth for <user>.<domain>: the owner and admins only."""
+        user, err = self._user()
+        if err:
+            return self._send(403, b"forbidden", "text/plain")
+        host = (self.headers.get("X-Forwarded-Host") or "").split(":")[0].lower()
+        u = self.app.users.get(user)
+        if host == self.app.servers.host_of(user) or (u is not None and u.is_admin):
+            return self._send(200, b"", "text/plain")
+        return self._send(403, b"not your server", "text/plain")
+
     def log_message(self, fmt, *args):
         sys.stdout.write("%s %s\n" % (self.address_string(), fmt % args))
 
@@ -561,7 +694,16 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path == "/healthz":
             return self._send(200, b"ok", "text/plain")
-        user = self._session_user()
+        if self.app.cfg.auth == "proxy":
+            if path == "/authz":
+                return self._authz()
+            user, err = self._user()
+            if err:
+                return self._deny(err)
+            if path in ("/", "/login"):
+                return self._home(user)
+        else:
+            user = self._session_user()
         if path in ("/", "/login"):
             return self._home(user) if user else self._send(200, login_page())
         if path == "/api/me" and user:
@@ -577,6 +719,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
+        if self.app.cfg.auth == "proxy":
+            user, err = self._user()
+            if err:
+                return self._deny(err)
+            return self._actions(path, user)
         if path == "/login":
             f = self._form()
             user = (f.get("user") or "").strip().lower()
@@ -592,13 +739,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._redirect("/")
         if path == "/logout":
             return self._redirect("/", [("Set-Cookie", "qdb_portal=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict")])
+        return self._actions(path, user)
+
+    def _actions(self, path, user):
         try:
+            flags = self.app.servers.state.setdefault(user, {})
+            if path in ("/server/start", "/server/restart"):
+                flags.pop("stopped_by_user", None)
             if path == "/server/start":
                 self.app.servers.ensure(user)
             elif path == "/server/restart":
                 self.app.servers.stop(user)
                 self.app.servers.ensure(user)
             elif path == "/server/stop":
+                flags["stopped_by_user"] = True
                 self.app.servers.stop(user)
             elif path == "/admin/stop" and self.app.users.get(user).is_admin:
                 target = self._form().get("user", "")
@@ -611,6 +765,13 @@ class Handler(BaseHTTPRequestHandler):
     def _home(self, user):
         u = self.app.users.get(user)
         st = self.app.servers.status(user)
+        stopped_by_user = self.app.servers.state.get(user, {}).get("stopped_by_user")
+        if self.app.cfg.auth == "proxy" and (st["state"] == "absent" or (st["state"] == "stopped" and not stopped_by_user)):
+            try:  # first sign-in, or stopped by the system (idle, offboarding): start it right away
+                self.app.servers.ensure(user)
+            except Exception as e:
+                return self._send(500, page(f'<h1>Error</h1><p class="err">Could not start your server: {html.escape(str(e))}</p>'))
+            st = self.app.servers.status(user)
         state = st["state"]
         label = {"ready": "Running", "starting": "Starting… (about 20 s)", "stopped": "Stopped", "absent": "Not created yet"}[state]
         if state == "ready":
@@ -618,8 +779,10 @@ class Handler(BaseHTTPRequestHandler):
             shown = link.split("?")[0]
             main = ('<a class="btn wide" href="/open" target="_blank" rel="noopener">Open Deephaven</a>'
                     f'<p class="meta">Your server: <code>{html.escape(shown)}</code><br>'
-                    f'<a href="#" onclick="navigator.clipboard.writeText({html.escape(json.dumps(link))});this.textContent=\'Link copied\';return false">'
-                    'Copy sign-in link</a> · anyone with this link works in your server, with your data access.</p>')
+                    + (f'<a href="#" onclick="navigator.clipboard.writeText({html.escape(json.dumps(link))});this.textContent=\'Link copied\';return false">'
+                       'Copy sign-in link</a> · anyone with this link works in your server, with your data access.</p>'
+                       if self.app.cfg.auth == "local" else
+                       'Only you (and administrators) can open it, after signing in.</p>'))
         elif state == "starting":
             main = ""
         else:
@@ -628,7 +791,10 @@ class Handler(BaseHTTPRequestHandler):
         if state in ("ready", "starting"):
             ctl.append('<form method="post" action="/server/restart"><button class="ghost">Restart</button></form>')
             ctl.append('<form method="post" action="/server/stop"><button class="ghost">Stop</button></form>')
-        ctl.append('<form method="post" action="/logout"><button class="ghost">Sign out</button></form>')
+        if self.app.cfg.auth == "proxy":
+            ctl.append(f'<a class="btn ghost" href="{html.escape(self.app.cfg.logout_url)}">Sign out</a>')
+        else:
+            ctl.append('<form method="post" action="/logout"><button class="ghost">Sign out</button></form>')
         groups = ", ".join(u.groups) or "none"
         exp = st.get("token_exp")
         meta = f"QuestDB groups: <b>{html.escape(groups)}</b> · {html.escape(u.mem)} RAM · {u.cpus:g} CPU"
@@ -652,10 +818,20 @@ class Handler(BaseHTTPRequestHandler):
 class App:
     def __init__(self, cfg):
         self.cfg = cfg
-        self.users = Users(cfg.users_file, cfg)
         self.docker = Docker(cfg.docker_socket)
-        self.servers = Servers(cfg, self.users, self.docker)
+        self.servers = Servers(cfg, None, self.docker)
+        self.users = ProxyUsers(cfg, self.servers.state) if cfg.auth == "proxy" else Users(cfg.users_file, cfg)
+        self.servers.users = self.users
         self._fails = {}
+
+    def groups_changed(self, user):
+        """The IdP changed a user's groups: a running server gets a token with the new ones now."""
+        u = self.users.get(user)
+        c = self.docker.inspect(self.servers.name(user))
+        if u is not None and c is not None and c["State"].get("Running"):
+            with self.servers.lock(user):
+                self.servers.push_token(u)
+            print(f"{user}: groups now {u.groups}, token re-issued", flush=True)
 
     def authenticate(self, user, password, ip):
         key = (user, ip)
@@ -720,7 +896,8 @@ def main(argv):
     Handler.app = app
     threading.Thread(target=app.reaper, daemon=True, name="reaper").start()
     srv = ThreadingHTTPServer(("0.0.0.0", cfg.port), Handler)
-    print(f"portal on :{cfg.port} (image {cfg.image}, network {cfg.network}, users {cfg.users_file})", flush=True)
+    who = "single sign-on via proxy headers" if cfg.auth == "proxy" else f"users {cfg.users_file}"
+    print(f"portal on :{cfg.port} (image {cfg.image}, network {cfg.network}, {who})", flush=True)
     srv.serve_forever()
 
 

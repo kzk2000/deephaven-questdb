@@ -171,13 +171,16 @@ urls:
 format:
 	uvx ruff@0.17.0 format --no-cache
 
-# Multi-tenant mode (portal + per-user Deephaven servers, QuestDB access control)
-.PHONY: tenants-setup tenants-up tenants-down
+# Multi-tenant mode (single sign-on, per-user Deephaven servers, QuestDB access control)
+.PHONY: tenants-setup tenants-up tenants-down sso-user
+TENANTS = docker compose -f docker-compose.yml -f docker-compose.tenants.yml
 tenants-setup:
 	portal/setup.sh
 tenants-up:
-	docker compose -f docker-compose.yml -f docker-compose.tenants.yml up -d
-	@echo "portal: http://localhost:8080"
+	$(TENANTS) up -d
+	@echo "portal: http://dh.localhost:8000"
 tenants-down:  # user servers first: they hold the network
 	-docker ps -aq --filter label=io.qdb.portal.user | xargs -r docker rm -f
-	docker compose -f docker-compose.yml -f docker-compose.tenants.yml down
+	$(TENANTS) down
+sso-user:  # make sso-user U=alice G=quant,research
+	portal/sso-user.sh add $(U) $(G)

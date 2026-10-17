@@ -27,14 +27,15 @@ basis, volume and flow.
 
 The QuestDB web console is at http://localhost:9000.
 
-### Multi-tenant: a Deephaven server per user
+### Multi-tenant: single sign-on, a Deephaven server per user
 
-Log in at a portal, get your own Deephaven server at its own URL, with QuestDB deciding what each
-user may read (tables, views, columns; live push included):
+Sign in (Keycloak bundled, or Okta & co), get your own Deephaven server at its own URL, with
+QuestDB deciding from your groups what you may read (tables, views, columns; live push included):
 
 ```bash
-portal/setup.sh && docker compose -f docker-compose.yml -f docker-compose.tenants.yml up -d
-# http://localhost:8080  ->  http://<user>.dh.localhost:8000
+portal/setup.sh     # once: secrets, images, start, first admin
+# http://dh.localhost:8000  ->  sign in  ->  http://<user>.dh.localhost:8000
+portal/sso-user.sh add alice quant
 ```
 
 See [portal/README.md](portal/README.md).
