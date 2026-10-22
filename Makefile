@@ -3,7 +3,7 @@
 # bash is required for `read -n` and `[[ ]]` in the clean target
 SHELL := /bin/bash
 
-.PHONY: help build build_with_drop up down restart clean rebuild ps logs logs-dh logs-qdb logs-cf test pytest urls format lock-cryptofeed lock-deephaven
+.PHONY: help build build_with_drop up down restart clean rebuild ps logs logs-dh logs-qdb logs-cf test pytest urls format lock-cryptofeed lock-deephaven cold-up cold-down
 
 help:
 	@echo "Deephaven-QuestDB Development Commands"
@@ -13,6 +13,7 @@ help:
 	@echo "  make build_with_drop  - Drop QuestDB tables and build images"
 	@echo "  make up               - Start all services"
 	@echo "  make rebuild          - Clean build and start (recommended for first setup)"
+	@echo "  make cold-up          - Start with cold storage (S3 bucket, docker/questdb/COLD_STORAGE.md)"
 	@echo ""
 	@echo "Management:"
 	@echo "  make down      - Stop all services"
@@ -52,6 +53,13 @@ build_with_drop:
 	@echo ""
 	@echo "Building images..."
 	docker compose build
+
+# Start with cold storage: old partitions served from an S3 bucket (docker-compose.cold.yml)
+cold-up:
+	docker compose -f docker-compose.yml -f docker-compose.cold.yml up -d --build
+
+cold-down:
+	docker compose -f docker-compose.yml -f docker-compose.cold.yml down
 
 # Start all services
 up:

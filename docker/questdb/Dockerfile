@@ -1,13 +1,48 @@
-# QuestDB + the qdb.pubsub plugin (push subscriptions on 9010, qdb.acl access control),
-# compiled from plugin/src against the exact QuestDB runtime inside the base image.
+# QuestDB + the qdb.pubsub plugin (push subscriptions on 9010, qdb.acl access control, qdb.tier
+# cold storage), compiled from plugin/src against the exact QuestDB runtime the image runs.
+#
+# QuestDB itself is built from source at QUESTDB_VERSION with the patches in questdb-patches/
+# (storage policies: old partitions move to Parquet and, with cold storage, to an object store;
+# see STORAGE_POLICY.md and COLD_STORAGE.md).
+# QUESTDB_FLAVOR=stock uses the released image unchanged (no storage policies, no cold storage), e.g.
+#   docker compose build --build-arg QUESTDB_FLAVOR=stock questdb
 #
 # Upgrade QuestDB: bump QUESTDB_VERSION (and JDK_IMAGE if that release moved to a newer Java,
-# see /app/release in the image), then `docker compose build questdb`. A compile error means
-# an internal API the plugin uses has moved: plugin/README.md "Upgrading" lists them.
+# see /app/release in the image), then `docker compose build questdb`. A patch that no longer
+# applies stops the build: rebase it onto the new tag (CLAUDE.md runbook). A compile error in
+# the plugin means an internal API it uses has moved: plugin/README.md "Upgrading" lists them.
 ARG QUESTDB_VERSION=10.0.1
 ARG JDK_IMAGE=eclipse-temurin:25-jdk
+ARG QUESTDB_FLAVOR=patched
 
-FROM questdb/questdb:${QUESTDB_VERSION} AS questdb
+FROM questdb/questdb:${QUESTDB_VERSION} AS questdb-stock
+
+# QuestDB from source + questdb-patches/*.patch -> jlinked runtime (what the official image has at /app)
+FROM ${JDK_IMAGE} AS questdb-source
+ARG QUESTDB_VERSION
+RUN apt-get update && apt-get install -y --no-install-recommends git maven \
+ && rm -rf /var/lib/apt/lists/*
+RUN git clone --depth 1 --branch ${QUESTDB_VERSION} https://github.com/questdb/questdb.git /build/questdb
+COPY questdb-patches/ /patches/
+WORKDIR /build/questdb
+RUN for p in /patches/*.patch; do \
+      git apply --whitespace=nowarn "$p" \
+      || { echo "$p does not apply to QuestDB ${QUESTDB_VERSION}: rebase it (CLAUDE.md runbook)"; exit 1; }; \
+    done
+# native libraries are prebuilt in the source tree; this compiles Java, fetches the web console, jlinks
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn -B -q clean package -pl core -am -DskipTests -Djdk.lang.Process.launchMechanism=vfork \
+      -P build-web-console,build-binaries
+RUN mkdir /questdb-runtime \
+ && tar xzf core/target/questdb-*-rt-*.tar.gz --strip-components=1 -C /questdb-runtime \
+ && /questdb-runtime/bin/java --list-modules | grep -q '^io.questdb'
+
+# the official image (entrypoint, gosu, user) with the patched runtime in /app
+FROM questdb-stock AS questdb-patched
+RUN rm -rf /app/*
+COPY --from=questdb-source /questdb-runtime/ /app/
+
+FROM questdb-${QUESTDB_FLAVOR} AS questdb
 
 FROM ${JDK_IMAGE} AS build
 # /app is QuestDB's jlinked runtime (io.questdb is a system module there): compile against it
@@ -16,9 +51,15 @@ COPY plugin/src /src
 RUN javac --system /questdb-runtime -nowarn -d /classes $(find /src/main/java -name '*.java') \
  && jar --create --file /questdb-pubsub.jar --main-class qdb.pubsub.PubSubServerMain -C /classes .
 
-FROM questdb/questdb:${QUESTDB_VERSION}
+FROM questdb
+# cold storage (qdb.tier, see COLD_STORAGE.md): rclone mounts the bucket read-only, tar packs
+# bootstrap snapshots. Unused unless QDB_TIER_ENABLED=true.
+# (the QuestDB image is Fedora minimal)
+RUN microdnf install -y rclone fuse3 tar util-linux && microdnf clean all
+COPY tier-entrypoint.sh /tier-entrypoint.sh
 COPY --from=build /questdb-pubsub.jar /app/plugins/questdb-pubsub.jar
 EXPOSE 9010/tcp
+ENTRYPOINT ["/tier-entrypoint.sh"]
 # The stock docker-entrypoint.sh JVM flags, plus the plugin on the module path and its main
 # class (starts QuestDB's ServerMain unchanged, then the pub/sub endpoint). On upgrades, diff
 # these flags against the new image's /docker-entrypoint.sh.

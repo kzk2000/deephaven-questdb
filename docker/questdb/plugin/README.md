@@ -11,7 +11,8 @@ with db.query("SUBSCRIBE trades SNAPSHOT 15m") as result:
         ...
 ```
 
-A separate jar. QuestDB's source is not modified.
+A separate jar. Pub/sub and access control don't modify QuestDB's source. Cold storage
+(`qdb.tier`, see below) needs the QuestDB built from `../questdb-patches` (the image's default).
 
 ## Semantics
 
@@ -82,6 +83,11 @@ QuestDB it runs in). Outside Docker:
      `QwpEgressRequestDecoder`, `QwpEgressMsgKind`, `QwpIngressHttpProcessor.writeResponse` /
      `computeAcceptKey`, `WebSocketFrameParser` / `WebSocketFrameWriter`, `QwpServerInfoProvider`,
      `QwpColumnTypeMapper`.
+   - **Cold storage** (`qdb.tier`): `Bootstrap.newCairoEngine` / `CairoEngine.getFunctionFactories`
+     (function registration), `QdbrWalLocker`, `FunctionFactory` / `StrFunction`, `TableReader`
+     (`getSymbolMapReader`, metadata `getWriterIndex`), `CairoEngine.awaitTable`, the
+     `table_partitions()` / `wal_tables()` columns, and, by reflection, the patch's
+     `io.questdb.cairo.policy.RemotePartitions` / `StoragePolicy.enableRemoteStages`.
    - **Startup / access control**: `ServerMain`, `Bootstrap`, `DefaultBootstrapConfiguration`,
      `DynamicPropServerConfiguration` (constructor), `FactoryProvider` / `FactoryProviderImpl`,
      `HttpAuthenticator` / `HttpRequestHeader`, `SecurityContextFactory`, `PrincipalContext`,
@@ -115,6 +121,14 @@ Then in compose:
 ```
 -p questdb.jar:questdb-pubsub.jar -m qdb.pubsub/qdb.pubsub.PubSubServerMain -d <root>
 ```
+
+## Cold storage (optional): `qdb.tier`
+
+With `QDB_TIER_ENABLED=true`, partitions past a table's `TO REMOTE` age move to an S3 bucket that
+every node serves them from. Policies use QuestDB's syntax:
+`ALTER TABLE t SET STORAGE POLICY(TO PARQUET 1d, TO REMOTE 7d, DROP REMOTE 1y)`.
+See [../COLD_STORAGE.md](../COLD_STORAGE.md) for design, settings and tests.
+Code: `src/main/java/qdb/tier/`. Tests (two or three nodes, outside Docker): `test/tier/README.md`.
 
 ## Access control (optional)
 
