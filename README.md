@@ -91,7 +91,7 @@ started in tenant mode unless the `shared-dh` profile is enabled.
 
 ```bash
 make tenants-up
-make tenants-down               # removes personal server containers; keeps their volumes
+make tenants-down               # same checkout-scoped shutdown as make down; keeps volumes
 ```
 
 See the [portal guide](portal/README.md) for OIDC, users, TLS, app publishing,
@@ -132,7 +132,8 @@ quotes = push_table('quotes', symbols=['BTC-USD'], capacity=200_000)
 
 | Command | Purpose |
 |---|---|
-| `make build`, `make up`, `make down` | Base image build and service lifecycle |
+| `make build`, `make up` | Build and start the default base deployment |
+| `make down`, `make tenants-down` | Stop all Compose projects from this checkout, including personal/app containers; retain data |
 | `make ps`, `make logs`, `make test` | Base status, logs and health/data checks |
 | `make pytest` | Pinned Python suite; some tests need a running QuestDB |
 | `python3 portal/test/test_claude.py` | Portal tools, OAuth, app and MCP unit tests |
@@ -141,7 +142,12 @@ quotes = push_table('quotes', symbols=['BTC-USD'], capacity=200_000)
 For a routine image update, use `make build && make up`. **`make rebuild` runs
 `docker compose down -v`**, removing named volumes, including the ingest spool.
 `make build_with_drop` drops market-data tables/views. These are not routine restart
-commands. A plain `down` retains volumes and bind-mounted data.
+commands. A plain `down` retains volumes and bind-mounted data. `make down` discovers the
+original project names, overlays and environment files from Docker labels, so it
+also stops custom review deployments. Preview it with
+`python3 -B scripts/stack_down.py --dry-run`. Other checkouts are excluded.
+`make up` still starts the default base deployment; use the original Compose
+project/override arguments to restart a custom deployment.
 
 ## Verification and documentation
 

@@ -141,9 +141,11 @@ See [portal configuration and workflows](../portal/README.md).
 | Optional development cold bucket | Named volume `cold-s3` |
 
 Notebook files persist across server recreation; live Python variables and ticking
-tables do not. `make tenants-down` removes personal server containers but retains
-their data volumes. It does not explicitly remove separately deployed app
-containers; stop them through the app catalog when shutting down an app deployment.
+tables do not. `make down` and `make tenants-down` discover all Compose deployments created
+from this checkout, stop their portal sweepers, remove personal/app containers
+on their Compose-owned networks, and run each original Compose invocation with
+`down`. Volumes are retained; other checkouts are excluded. Preview the commands
+with `python3 -B scripts/stack_down.py --dry-run`.
 `make rebuild` and any `down -v` remove Compose named volumes, so use `build` then
 `up -d` for routine upgrades. Database bind mounts are not deleted by `down -v`.
 
@@ -173,9 +175,9 @@ development stand-in, not a separate durable backup service. Follow the
 
 ## Current local deployment
 
-The review session intentionally used isolated projects and data. At this
-snapshot, both the base review stack and tenant stack are running; they use
-**different QuestDB databases**. The portal is at `http://dh.localhost:8000/`.
+The review session intentionally used isolated projects and data. The base review stack and tenant stack use **different QuestDB databases**.
+Both were stopped while validating the repaired `make down` command; their data
+volumes remain. When started, the portal is at `http://dh.localhost:8000/`.
 
 | Project | Containers / endpoints | Database data |
 |---|---|---|
@@ -197,12 +199,13 @@ docker compose --env-file /tmp/dq-review/tenants.env -p dq-tenant-review \
   -f /tmp/dq-review/tenants.yml ps
 ```
 
-Use the matching project/overrides when operating these services. Default Make
-commands target the normal deployment, not these review projects. `/tmp` data and
+Use the matching project/overrides when operating these services. `make down` now discovers and stops both review projects. Other default Make
+commands, including `make up`, target the normal deployment; use the matching
+project/override arguments with `up -d` to restart these review services. `/tmp` data and
 configuration are temporary: preserve/migrate them deliberately before treating
 this machine as a durable deployment. Cold-storage, ACL-probe and app-probe test
 containers were removed after testing; cold storage is not currently enabled in
-these two running stacks.
+these two review stacks.
 
 ## Validation and remaining work
 

@@ -16,7 +16,7 @@ help:
 	@echo "  make cold-up          - Start with cold storage (S3 bucket, docker/questdb/COLD_STORAGE.md)"
 	@echo ""
 	@echo "Management:"
-	@echo "  make down      - Stop all services"
+	@echo "  make down      - Stop this checkout's running deployments (keep data)"
 	@echo "  make restart   - Restart all services"
 	@echo "  make clean     - Stop and remove all data (destructive!)"
 	@echo ""
@@ -72,9 +72,10 @@ up:
 	@echo "  Deephaven: http://localhost:10000"
 	@echo "  QuestDB:   http://localhost:9000"
 
-# Stop all services
+# Stop all deployments created from this checkout, including custom project names.
+# Compose metadata preserves the original overlays and env-file; never delete volumes.
 down:
-	docker compose down
+	python3 -B scripts/stack_down.py
 
 # Clean build and start (recommended for first setup)
 rebuild:
@@ -187,8 +188,6 @@ tenants-setup:
 tenants-up:
 	$(TENANTS) up -d
 	@echo "portal: http://dh.localhost:8000"
-tenants-down:  # user servers first: they hold the network
-	-docker ps -aq --filter label=io.qdb.portal.user | xargs -r docker rm -f
-	$(TENANTS) down
+tenants-down: down  # same checkout-scoped shutdown, including user/app containers
 sso-user:  # make sso-user U=alice G=quant,research
 	portal/sso-user.sh add $(U) $(G)

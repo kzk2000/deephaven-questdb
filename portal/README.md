@@ -38,7 +38,7 @@ open http://dh.localhost:8000        # sign in -> your server at http://<you>.dh
 portal/sso-user.sh add alice quant   # more users: <user> <group,group> [email]
 portal/sso-user.sh disable alice     # offboard
 make tenants-up                     # later start
-make tenants-down                   # stop services and remove personal containers; retain volumes
+make tenants-down                   # stop all deployments from this checkout; retain volumes
 ```
 
 - Grants: `conf/acl.conf` (`group:quant select *`, `group:research select trades`, ...).
