@@ -93,6 +93,7 @@ class QuoteTest(unittest.TestCase):
         self.assertEqual(ticker_sizes({"bid_qty": 0.5, "ask_qty": 0.25}, cache, "KRAKEN"), (0.5, 0.25))
         self.assertEqual(ticker_sizes({"bidSz": "7", "askSz": ""}, cache, "OKX"), (7.0, None))
         self.assertEqual(ticker_sizes({"price": "1"}, cache, "OTHER"), (None, None))
+        self.assertEqual(ticker_sizes({"bidSz": "8"}, cache, "OKX"), (None, None))
         self.assertEqual(cache["BINANCE"], ("B", "A"))
 
     def test_skip_unchanged_and_l1(self):
@@ -138,6 +139,9 @@ class BookTest(unittest.TestCase):
         h.tick(now=0.100)
         self.assertEqual([b[1] for b in w.books], [0, 3])  # latest state, receipt of the last update
         self.assertEqual(w.books[-1][2], 0.090)
+        book.state = 4
+        run(h(book, 0.195))  # less than 100 ms since the actual flush at 0.100
+        self.assertEqual([b[1] for b in w.books], [0, 3])
         book.state = 9
         run(h(book, 0.250))  # quiet interval passed: written at once
         self.assertEqual([b[1] for b in w.books], [0, 3, 9])

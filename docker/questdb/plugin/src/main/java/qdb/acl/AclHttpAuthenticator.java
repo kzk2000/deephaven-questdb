@@ -28,6 +28,7 @@ public final class AclHttpAuthenticator implements HttpAuthenticator {
     private final byte[] adminPassword;
     private final ObjList<CharSequence> groups = new ObjList<>();
     private String principal;
+    private byte authType = SecurityContext.AUTH_TYPE_NONE;
 
     public AclHttpAuthenticator(Jwt jwt, String adminUser, String adminPassword) {
         this.jwt = jwt;
@@ -46,6 +47,7 @@ public final class AclHttpAuthenticator implements HttpAuthenticator {
     /** Same as {@link #authenticate(HttpRequestHeader)} for a raw Authorization header value. */
     public boolean authenticate(String authorization) {
         principal = null;
+        authType = SecurityContext.AUTH_TYPE_NONE;
         groups.clear();
         if (authorization == null) {
             return false;
@@ -70,6 +72,7 @@ public final class AclHttpAuthenticator implements HttpAuthenticator {
             if (adminUser != null && adminPassword != null && adminUser.equals(user)
                     && MessageDigest.isEqual(adminPassword, pass.getBytes(StandardCharsets.UTF_8))) {
                 principal = user;
+                authType = SecurityContext.AUTH_TYPE_CREDENTIALS;
                 return true;
             }
             return token(pass, user);
@@ -83,6 +86,7 @@ public final class AclHttpAuthenticator implements HttpAuthenticator {
             return false;
         }
         principal = c.principal();
+        authType = SecurityContext.AUTH_TYPE_JWK_TOKEN;
         for (String g : c.groups()) {
             groups.add(g);
         }
@@ -91,7 +95,7 @@ public final class AclHttpAuthenticator implements HttpAuthenticator {
 
     @Override
     public byte getAuthType() {
-        return SecurityContext.AUTH_TYPE_CREDENTIALS;
+        return authType;
     }
 
     @Override
@@ -107,6 +111,7 @@ public final class AclHttpAuthenticator implements HttpAuthenticator {
     @Override
     public void clear() {
         principal = null;
+        authType = SecurityContext.AUTH_TYPE_NONE;
         groups.clear();
     }
 }

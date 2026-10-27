@@ -98,3 +98,4 @@ expect_err "materialized view rejected" "create materialized view mv2 as (select
 Q "drop materialized view if exists mv1" >/dev/null
 
 echo "passed=$PASS failed=$FAIL"
+test "$FAIL" -eq 0

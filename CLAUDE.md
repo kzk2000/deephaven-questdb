@@ -5,8 +5,8 @@ Real-time crypto analytics stack. Cryptofeed streams trades and orderbooks (Coin
 ## Architecture
 
 ```
-Exchanges -> cryptofeed -> QWP/WebSocket (questdb:9000) -> QuestDB 10.0.1 (WAL tables)
-          -> Postgres wire (questdb:8812, admin/quest) -> Deephaven server-ui 42.6 (UI :10000)
+Exchanges -> cryptofeed -> QWP/WebSocket (questdb:9000) -> QuestDB 10.1.0 (WAL tables)
+          -> Postgres wire (questdb:8812, admin/quest) -> Deephaven server-ui 42.7 (UI :10000)
 ```
 
 - `docker-compose.yml`: services `deephaven` (-Xmx12g, anonymous auth), `questdb`, `cryptofeed` on network `quest_ntw`. Deephaven and cryptofeed wait for QuestDB's healthcheck. QuestDB sets `QDB_CAIRO_WRITER_DATA_APPEND_PAGE_SIZE=1M` (the 16M default preallocated ~700 MB for a few thousand rows of a 42-column table).

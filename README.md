@@ -53,12 +53,12 @@ See [portal/README.md](portal/README.md).
   (BTC/ETH/AVAX/SOL-USD; order books BTC-USD), and BTC/ETH perpetual futures (linear and
   inverse) from Deribit, OKX, Hyperliquid, Bybit (WebSocket only, 1000-level books) and
   Binance (USDT-M, WebSocket only, 20-level books).
-- **QuestDB 10.0.1** stores everything in WAL tables: `trades` (deduplicated on
+- **QuestDB 10.1.0** stores everything in WAL tables: `trades` (deduplicated on
   timestamp/exchange/symbol/trade_id), `orderbooks` (`DOUBLE[][]` levels, 1 h TTL),
   `perps_liquidity` (per-second spread / depth / slippage computed at ingest from the full book),
   and the materialized views `orderbooks_1s`, `perps_liquidity_1m`, `perps_trades_10s` and
   `spot_trades_10s`.
-- **Deephaven 42.6** reads QuestDB as static snapshots, as ticking tables (`qdb_feed`) and
+- **Deephaven 42.7** reads QuestDB as static snapshots, as ticking tables (`qdb_feed`) and
   renders the dashboards.
 
 ## Architecture
@@ -68,9 +68,9 @@ Crypto exchanges (spot: Coinbase, Bitstamp, Kraken; perps: Deribit, OKX, Hyperli
     ↓ WebSocket
 Cryptofeed 3.0.1 (Python 3.13)
     ↓ QWP over WebSocket (port 9000, 25 ms client flush)
-QuestDB 10.0.1 (WAL tables + materialized views)
+QuestDB 10.1.0 (WAL tables + materialized views)
     ↓ PostgreSQL wire (8812) / QWP reads
-Deephaven server-ui 42.6 (qdb_feed polling feeds, static snapshots, TableDataService backend)
+Deephaven server-ui 42.7 (qdb_feed polling feeds, static snapshots, TableDataService backend)
     ↓
 Browser UI (http://localhost:10000)
 ```

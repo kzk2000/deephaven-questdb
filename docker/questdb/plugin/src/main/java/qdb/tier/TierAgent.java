@@ -311,6 +311,13 @@ public final class TierAgent implements Closeable {
                     continue;
                 }
                 if (r != null) {
+                    // DROP REMOTE is not TTL for local data. An old partition may never
+                    // have been uploaded, or may contain late writes absent from the
+                    // manifest. Only retire a verified remote copy. Local versions go
+                    // through upload/adoption below before a later cycle can drop them.
+                    if (!Core.isRemotelyServed(engine, tok, part) || pending(tok, part) != null) {
+                        continue;
+                    }
                     sql.exec("ALTER TABLE " + Sql.ident(name) + " DROP PARTITION LIST " + Sql.lit(part));
                     await(name);
                     local.remove(part);
@@ -429,9 +436,8 @@ public final class TierAgent implements Closeable {
                     continue;
                 }
                 long[] range = Partitions.range(part, partitionBy);
-                if (active && Policy.due(p.dropRemote, range[0], ref)) {
-                    continue;
-                }
+                // Even already-expired local partitions must be uploaded and verified
+                // before DROP REMOTE may remove them on the next cycle.
                 long[] stamp = null;
                 if (r != null) {
                     // the version first, then its rows: the switch refuses if the partition moved on in between

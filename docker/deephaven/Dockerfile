@@ -5,7 +5,7 @@
 # Upgrade Deephaven: bump DEEPHAVEN_IMAGE; QuestDB client: bump QDB_CLIENT_VERSION; then
 # `docker compose build deephaven`. A compile error means an engine API the plugin uses has
 # moved: plugin/README.md "Upgrading" lists them.
-ARG DEEPHAVEN_IMAGE=ghcr.io/deephaven/server-ui:42.6
+ARG DEEPHAVEN_IMAGE=ghcr.io/deephaven/server-ui:42.7
 ARG JDK_IMAGE=eclipse-temurin:21-jdk
 ARG QDB_CLIENT_VERSION=1.3.9
 

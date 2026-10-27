@@ -1,11 +1,13 @@
 # Current System Status
 
-**Last Updated:** October 10, 2026
+**Last Updated:** October 26, 2026
+
+The image upgrade and patch regression results are recorded in `review-2026-10-26/report.txt`. Historical performance figures below are not new benchmarks.
 
 ## Architecture Overview
 
 ### Data Ingestion
-- **Stack:** QuestDB 10.0.1, Deephaven server-ui 42.6 (Python 3.12), cryptofeed 3.0.1 (Python 3.13)
+- **Stack:** QuestDB 10.1.0, Deephaven server-ui 42.7 (Python 3.12), cryptofeed 3.0.1 (Python 3.13)
 - **SDK Version:** questdb==5.0.0 (official QuestDB Python client)
 - **Perpetuals:** BTC/ETH linear and inverse perps from Deribit, OKX, Hyperliquid, Bybit and Binance (USDT-M only) stream into `trades` / `orderbooks`, with per-second liquidity metrics in `perps_liquidity` (Bybit and Binance over WebSocket only because their REST APIs are region blocked; Binance books are 20 levels; see CLAUDE.md)
 - **Coinbase:** no-auth override of cryptofeed's Coinbase feed (`docker/cryptofeed/src/coinbase.py`) on the public Exchange websocket; Bitstamp and Kraken use cryptofeed's own feeds

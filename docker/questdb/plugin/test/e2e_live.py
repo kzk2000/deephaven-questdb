@@ -2,18 +2,19 @@
 End-to-end check of the live-table logic against a real QuestDB + qdb.pubsub plugin.
 
 Drives the production core (qdb_hybrid_core.LiveIndex/LiveFeed) and the repo's own qdb_prefix
-(history counting) with list-backed rows: pushed rows come from the Java reference QWP client
-(Tap.java), SQL goes over QuestDB's HTTP endpoint. Meanwhile ILP ingest writes new rows, late
+(history counting) with list-backed rows: pushed rows come from the Python QuestDB SDK,
+SQL goes over QuestDB's HTTP endpoint. Meanwhile ILP ingest writes new rows, late
 rows (2-30 s old), exact re-sends and updates; a reader thread keeps re-reading random ranges
 and checks that no position ever changes. At the end the table view must equal QuestDB.
 
-    python3 e2e_live.py <seconds> <qdb_prefix dir> <tap classpath>
+    python3 e2e_live.py <seconds>
+
+Requires questdb and pyarrow (the same pinned versions as make pytest).
 """
 
 import json
 import random
 import socket
-import subprocess
 import sys
 import threading
 import time
@@ -22,12 +23,14 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-sys.path.insert(0, sys.argv[2])
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "data/deephaven/notebooks"))
+import questdb
+import pyarrow as pa
+import pyarrow.compute as pc
 import qdb_prefix  # noqa: E402
 from qdb_hybrid_core import OP_SNAPSHOT, OP_UPDATE, LiveFeed, LiveIndex, history_from_buckets, start_live  # noqa: E402
 
 SECONDS = float(sys.argv[1])
-CP = sys.argv[3]
 T = "live_e2e"
 SETTLE = 150_000  # 0.15 s in micros
 URL = "http://localhost:9000/exp?query="
@@ -99,7 +102,7 @@ arrival = {}  # key -> when the harness parsed the pushed row
 ingest_stats = {"rows": 0, "late": 0, "dups": 0, "updates": 0}
 
 
-LATE_FRACTION = float(sys.argv[4]) if len(sys.argv) > 4 else 0.01
+LATE_FRACTION = float(sys.argv[2]) if len(sys.argv) > 2 else 0.01
 
 
 def post(body):
@@ -129,29 +132,26 @@ def ingest():
         time.sleep(0.01)
 
 
-# ---- the push stream through the Java reference client -----------------------------------------
+# ---- the push stream through the production SDK -----------------------------------------------
 
 def subscribe(since):
-    p = subprocess.Popen(["java", "-cp", CP, "Tap", "localhost", "9010", f"SUBSCRIBE {T} SINCE {since}"],
-                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1)
-    batch = []
+    db = questdb.connect("ws::addr=localhost:9010;")
     try:
-        for line in p.stdout:
-            if line.startswith("R "):
-                _, ts, rid, px, seq, op = line.split()
-                batch.append({"ts": int(ts), "id": int(rid), "val": float(px), "seq": int(seq), "op": int(op)})
-            elif line.startswith("B"):
+        with db.query(f"SUBSCRIBE {T} SINCE {since}") as result:
+            for rb in result.iter_arrow():
+                tab = pa.Table.from_batches([rb])
+                ticks = pc.cast(tab.column("ts"), pa.int64()).to_pylist()
+                batch = [{"ts": ts, "id": r["id"], "val": r["px"],
+                          "seq": r["qdb_seq_txn"], "op": r["qdb_op"]}
+                         for ts, r in zip(ticks, tab.to_pylist())]
                 t = time.time_ns() // 1000
                 for r in batch:
                     if r["op"] == 0 and len(arrival) < 2_000_000:
                         arrival[(r["ts"], r["id"])] = t
                 yield batch
-                batch = []
-            elif line.startswith("E"):
-                raise ConnectionError(line.strip())
-        raise ConnectionError("tap exited")
+        raise ConnectionError("subscription ended")
     finally:
-        p.kill()
+        db.close()
 
 
 def main():
@@ -175,10 +175,12 @@ def main():
     oldest = int(sql_rows(f"select cast(min(ts) as long) from {T}")[0][0])
 
     def histogram():
-        out = subprocess.run(["java", "-cp", CP, "Hist", "localhost", "9010",
-                              f"HISTOGRAM {T} FROM {oldest} TO {w0} BUCKET 1000000"],
-                             capture_output=True, text=True).stdout.split("\n")
-        rows = [line.split()[1:] for line in out if line.startswith("H ")]
+        db = questdb.connect("ws::addr=localhost:9010;")
+        try:
+            out = db.query(f"HISTOGRAM {T} FROM {oldest} TO {w0} BUCKET 1000000").to_arrow()
+            rows = list(zip(*(out.column(c).to_pylist() for c in ("bucket", "n", "seq_txn"))))
+        finally:
+            db.close()
         f0 = int(rows[-1][2])
         bounds, cum = history_from_buckets(oldest, w0, [(int(b), int(n)) for b, n, _ in rows[:-1]])
         return bounds, cum, f0
@@ -281,6 +283,8 @@ def main():
                     print('  in hot not table', list(hk - fk)[:3], ' in table not hot', list(fk - hk)[:3])
                     for k in list(hk - fk)[:3]:
                         print('   hot row', [r for r in seg.hot if (r['ts'], r['id']) == k], 'table', sql_rows(f"select cast(ts as long), id, px from {T} where id = {k[1]}"))
+    if not ok:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

@@ -4,9 +4,10 @@ Needs the tenants stack with the bundled Keycloak and these users (password = na
   ops (admin), alice (quant), bob (research), eve (marketing), mallory (no qdb-* group; create
   it in the Keycloak console). Usage: python3 portal/test/e2e_sso.py <screenshot dir>
 """
-import json, re, sys
+import json, os, re, sys
 from playwright.sync_api import sync_playwright
 OUT = sys.argv[1]
+os.makedirs(OUT, exist_ok=True)
 red = lambda u: re.sub(r"(psk|code|state|session_state)=[^&]*", r"\1=…", u)
 
 def status(ctx, url):
@@ -27,7 +28,7 @@ def login(b, user, shots=False):
     return ctx, pg
 
 with sync_playwright() as p:
-    b = p.chromium.launch()
+    b = p.chromium.launch(executable_path=os.environ.get("CHROME_BIN"))
     # bob first, so his server exists
     bctx, bpg = login(b, "bob")
     bpg.wait_for_selector("text=Open Deephaven", timeout=90000)
@@ -40,21 +41,26 @@ with sync_playwright() as p:
     with apg.expect_popup() as pop:
         apg.click("text=Open Deephaven")
     dh = pop.value
-    dh.wait_for_selector(".console-input", timeout=90000)
+    dh.wait_for_selector(".monaco-editor textarea", state="attached", timeout=90000)
     print("[alice] own server:", red(dh.url), "-> Deephaven console loaded")
     dh.screenshot(path=f"{OUT}/dh-alice.png")
-    print("[alice] bob's server:", status(actx, "http://bob.dh.localhost:8000/ide/"))
+    denied = status(actx, "http://bob.dh.localhost:8000/ide/")
+    assert denied[0] == 403, denied
+    print("[alice] bob's server:", denied)
     json.dump(actx.cookies(), open(f"{OUT}/alice-cookies.json", "w"))
     # admin can open anyone's
     octx, opg = login(b, "ops")
     opg.wait_for_selector("text=All servers", timeout=90000)
     print("[ops] admin table:", " / ".join(opg.inner_text("table").split("\n")[:3]))
-    print("[ops] alice's server:", status(octx, "http://alice.dh.localhost:8000/ide/")[:2])
+    allowed = status(octx, "http://alice.dh.localhost:8000/ide/")
+    assert allowed[0] == 200, allowed
+    print("[ops] alice's server:", allowed[:2])
     # eve: qdb-marketing (no grants in acl.conf), mallory: no qdb-* group at all
     ectx, epg = login(b, "eve")
     epg.wait_for_selector("text=Hi eve", timeout=30000)
     print("[eve] portal:", epg.inner_text("h1"))
     mctx, mpg = login(b, "mallory")
+    assert mpg.inner_text("h1") == "No access", mpg.inner_text("body")
     print("[mallory]", mpg.inner_text("h1"), "|", mpg.inner_text(".err")[:90])
     mpg.screenshot(path=f"{OUT}/no-access.png")
     # sign-out ends the SSO session: the portal asks for a login again
@@ -62,6 +68,7 @@ with sync_playwright() as p:
     if apg.query_selector("#kc-logout"):  # Keycloak: "Do you want to log out?"
         apg.click("#kc-logout"); apg.wait_for_load_state()
     apg.goto("http://dh.localhost:8000/")
+    assert apg.query_selector("#username") is not None, apg.url
     print("[alice] after sign-out, portal ->", red(apg.url)[:70])
     print("[alice] after sign-out, own server ->", status(actx, "http://alice.dh.localhost:8000/ide/")[1])
     b.close()

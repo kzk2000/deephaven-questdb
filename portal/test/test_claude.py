@@ -141,6 +141,51 @@ class ChatTest(unittest.TestCase):
 
 
 class AppsTest(unittest.TestCase):
+    def test_viewer_change_stops_old_key_before_deploy(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            registry = apps.Apps(SimpleNamespace(users={}), SimpleNamespace(apps_dir=directory), None)
+            registry.db["desk"] = {"owner": "alice", "viewers": ["all"], "desired": "running"}
+            calls = []
+            registry.stop = lambda name, reason: calls.append("stop")
+            registry.deploy = lambda name: calls.append("deploy")
+            registry.settings("desk", viewers=["user:bob"])
+            self.assertEqual(calls, ["stop", "deploy"])
+            calls.clear()
+            registry.settings("desk", title="New title")
+            self.assertEqual(calls, [])
+            registry.deploy = Mock(side_effect=RuntimeError("build unavailable"))
+            with self.assertRaises(RuntimeError):
+                registry.settings("desk", viewers=[])
+            self.assertEqual(calls, ["stop"])
+
+    def test_publish_rechecks_owner_after_notebook_read(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            user = SimpleNamespace(groups=["quant"], is_admin=False)
+            app = SimpleNamespace(users={"alice": user, "bob": user})
+            cfg = SimpleNamespace(apps_dir=directory, apps_groups=[], apps_per_user=5)
+            registry = apps.Apps(app, cfg, None)
+            claimed = {"owner": "bob", "versions": [], "viewers": []}
+
+            def read(user, path):
+                registry.db["desk"] = claimed
+                return "x = 1"
+
+            app.notebooks = SimpleNamespace(read=read)
+            with self.assertRaisesRegex(tools.ToolError, "taken"):
+                registry.publish("alice", "desk", "notebooks/desk.py")
+            self.assertEqual(claimed["versions"], [])
+
+    def test_offboarded_owner_has_no_app_access(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            registry = apps.Apps(SimpleNamespace(users={}), SimpleNamespace(apps_dir=directory), None)
+            registry.db["desk"] = {"owner": "alice", "viewers": ["all"]}
+            self.assertFalse(registry.can_view("alice", "desk"))
+            self.assertFalse(registry.can_manage("alice", "desk"))
+
     def test_viewers(self):
         self.assertEqual(apps.parse_viewers("group:Quant, user:bob  all"), ["group:quant", "user:bob", "all"])
         for bad in ("quant", "team:x", "user:"):

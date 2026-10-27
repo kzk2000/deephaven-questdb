@@ -28,8 +28,8 @@ public final class AclConfig {
     public final String adminGroup = str("acl.admin.group", "admin");
     /** grants file; re-read when it changes */
     public final String grantsFile = str("acl.grants.file", null);
-    /** ILP over TCP has no bearer tokens: trust it (network-level control) unless an auth db is configured */
-    public final boolean ilpTcpTrusted = bool("acl.ilp.tcp.trusted", true);
+    /** Anonymous TCP ingestion must be explicitly opted into on a trusted network. */
+    public final boolean ilpTcpTrusted = bool("acl.ilp.tcp.trusted", false);
     public final boolean enabled = bool("acl.enabled", hs256Secret != null || rs256PublicKeyFile != null || grantsFile != null);
 
     static String raw(String key) {

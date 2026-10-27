@@ -37,7 +37,7 @@ build-backend = "hatchling.build"
 bypass-selection = true
 
 [tool.ruff]
-# Lowest interpreter that runs this code: Deephaven server-ui 42.6 is Python 3.12 (notebooks);
+# Lowest interpreter that runs this code: Deephaven server-ui 42.7 is Python 3.12 (notebooks);
 # the cryptofeed image is 3.13
 line-length = 100
 target-version = "py312"

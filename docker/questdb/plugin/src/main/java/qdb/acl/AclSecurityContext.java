@@ -87,12 +87,12 @@ public final class AclSecurityContext extends AbstractReadOnlySecurityContext {
         }
     }
 
-    // No @Override: QuestDB 10.0.1's SecurityContext has neither of the next two methods; newer
-    // releases do (catalogue hiding, per-principal statement caches) and pick these up unchanged.
+    @Override
     public boolean isTableVisible(TableToken tableToken) {
         return perms.canSee(tableToken.getTableName());
     }
 
+    @Override
     public CharSequence getSelectCacheScope() {
         // principals see different objects: never share compiled statements across them
         return principal;

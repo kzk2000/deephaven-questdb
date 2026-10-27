@@ -96,7 +96,7 @@ QuestDB it runs in). Outside Docker:
    two versions. New `authorize*` methods inherit `AbstractReadOnlySecurityContext`'s defaults
    (writes denied, reads allowed): a new *read* path must be overridden in `AclSecurityContext`
    or it bypasses grants. Releases that add `isTableVisible` / `getSelectCacheScope` pick up the
-   versions already in `AclSecurityContext` (kept without `@Override` for 10.0.1).
+   overrides in `AclSecurityContext` (enabled in QuestDB 10.1.0).
 5. Re-run the checks: exactness (`test/`, `docker/cryptofeed/tests/unit/test_hybrid_core.py`), and the access matrix from
    `portal/README.md` (allowed, denied, revoke mid-stream, token expiry).
 
@@ -112,7 +112,7 @@ Then in compose:
 
 ```yaml
   questdb:
-    image: questdb-pubsub:10.0.1
+    image: questdb-pubsub:10.1.0
     ports: ["9000:9000", "8812:8812", "9009:9009", "9010:9010"]
 ```
 

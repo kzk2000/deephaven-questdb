@@ -1,0 +1,84 @@
+Patch review and stable image upgrade — 2026-10-26 (America/New_York)
+Branch: claude/patch-review-testing-jb1lyw
+Starting commit: 764d12361d9a031a95b6d80bb8743d8055435a4d
+This report accompanies the local review commit; nothing was pushed.
+
+UPGRADE
+QuestDB 10.1.0 (official stable release, 2026-10-22):
+https://github.com/questdb/questdb/releases/tag/10.1.0
+Deephaven server-ui 42.7 (official stable release, 2026-10-19):
+https://github.com/deephaven/deephaven-core/releases/tag/v42.7
+Local images: questdb-pubsub:10.1.0 and deephaven-qdb:42.7.
+Storage policy source patch rebased onto QuestDB 10.1.0; plugin adapted to
+writeResponse and advanceStartRow API changes. New SecurityContext catalogue
+visibility and cache-scope methods reviewed and explicitly overridden.
+Portal client updated to pydeephaven 42.7.0; bitstring pinned to 4.3.1 because
+version 5 removed the integer constructor used by pydeephaven.
+Dockerfiles, Compose, portal defaults and current version documentation updated.
+
+FIXES
+- Local expired partitions must be uploaded/adopted before DROP REMOTE can delete
+  them. The original data-loss regression failed before the fix and passes now.
+- Anonymous ILP TCP is untrusted by default with ACL enabled. Tenant Compose
+  disables that listener and binds database endpoints to localhost.
+- A JWT principal named admin no longer acquires basic-auth superuser privilege.
+- Published app ownership/quota is checked again after reading notebook files;
+  offboarded owners cannot view/manage apps.
+- Viewer changes rotate the shared app key by stopping/redeploying. Group changes
+  and offboarding rotate other running apps too. Rotation failures continue
+  through the remaining apps and report errors; stopped apps stay stopped if
+  deployment fails. This intentionally causes brief app interruptions.
+- Partial ticker messages no longer raise on a missing cached ask-size key.
+- Book conflation measures the next interval from the actual flush time.
+- Test harness fixes: explicit trickle INSERT columns, Python SDK replaces missing
+  Java helpers, failed storage-policy checks exit nonzero, SSO assertions and
+  current Monaco selector, ingest unit tests isolate container environment.
+
+VALIDATION ON THE UPGRADED STACK
+- QuestDB, Deephaven, cryptofeed and portal images build successfully.
+- Host Python suite: 212 passed, 5 cryptofeed-dependent skips (before the final
+  additional portal key-rotation test). Final portal suite separately: 12 passed.
+- Full cryptofeed test suite inside its image: 206 passed, no skips. The temporary
+  test container installed pytest and pyarrow, which are test dependencies.
+- ACL and cold data-loss regressions: 4 passed.
+- Storage policy functional checks: 31/31 passed. Test check/retry intervals were
+  5000/1000 ms; the production defaults intentionally run more slowly.
+- Pubsub/hybrid exactness: 65,258 rows, exact final values, no missing rows,
+  no null or moved positions; 56,073 positions reread; no reconnect in this run.
+- Deephaven smoke: static, Java push, Python push, hybrid, perps dashboard,
+  ingest dashboard; actual Arrow reads from the four test tables succeeded.
+- Cold storage: 61 functional checks passed in 155 seconds (including rollback,
+  crash recovery, unavailable mount/object store, bootstrap and failover).
+- Cold storage stress: 3,263 inserts, 1,087 late writes, 90 agent cycles;
+  both nodes ended with exactly 28,343 rows and identical values, no suspended
+  tables or ingestion errors, 13 remote partitions each.
+- Browser SSO on freshly recreated Deephaven 42.7 user servers passed: own IDE,
+  denial of another user's server, admin access, no-group denial and logout.
+- Live venue data was observed in the base stack; this is not a completeness
+  audit of every venue or instrument.
+
+LIMITS / FOLLOW-UP REVIEW
+These results are not a guarantee that every patch path is correct. The following
+remain outside the completed runtime coverage or need further design work:
+- Pubsub's snapshot fallback after repeated concurrent apply can emit overlapping
+  snapshot/live rows. Dedup-index seeding also reads a separate snapshot. Normal
+  exactness passed, but these races have not been eliminated or stress-qualified.
+- Timestamp-based reconnect windows cannot promise recovery of arbitrarily late
+  rows after a long disconnect; no durable transaction-resume protocol was added.
+- Published-app key rotation has focused unit coverage, not a full browser/runtime
+  revocation suite. The separate formula probe on the previous Deephaven image
+  rejected System.getenv as expected; it is not a complete application sandbox audit.
+- Claude chat/MCP have unit coverage, not a live external Claude integration test.
+- Ingest worker failure isolation, initializer error propagation, portal request
+  origin/metadata-fetch hardening and hostname collision handling need further review.
+
+ENVIRONMENT
+Tests used isolated Compose projects and disposable data under /tmp/dq-review;
+existing repository database files were not used for destructive tests.
+Obsolete tenant, cold-storage, ACL and app-probe containers were removed at the
+user's request. Named volumes and old images were retained. The tenant stack was
+then restarted for requested portal access at http://dh.localhost:8000/.
+The upgraded base stack remains running as project dq-review. Its data remains under /tmp/dq-review;
+that directory is temporary and is not a production deployment.
+Selected logs alongside this report are durable evidence; full build logs and
+browser screenshots remain under /tmp/dq-review. No credentials/cookies were copied.

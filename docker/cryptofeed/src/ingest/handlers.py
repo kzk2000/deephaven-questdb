@@ -27,7 +27,7 @@ def ticker_sizes(raw, cache, exchange):
     pair = cache.get(exchange)
     if pair is not None:
         b, a = pair
-        if b in raw:
+        if b in raw and a in raw:
             return _f(raw[b]), _f(raw[a])
     for b, a in _SIZE_KEYS:
         if b in raw and a in raw:
@@ -148,5 +148,5 @@ class BookConflator:
         due = [k for k in self._dirty if now - self._last_write.get(k, float("-inf")) >= self.interval]
         for k in due:
             book, receipt = self._dirty.pop(k)
-            self._last_write[k] = now
             self._write(k, book, receipt)
+            self._last_write[k] = now

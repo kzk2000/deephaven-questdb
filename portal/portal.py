@@ -75,7 +75,7 @@ class Config:
         self.jwt_secret = (_env("QDB_JWT_SECRET") or "").encode()
         self.users_file = _env("PORTAL_USERS_FILE", "/etc/portal/users.conf")
         self.state_file = _env("PORTAL_STATE_FILE", "/var/lib/portal/state.json")
-        self.image = _env("PORTAL_DH_IMAGE", "deephaven-qdb:42.6")
+        self.image = _env("PORTAL_DH_IMAGE", "deephaven-qdb:42.7")
         self.network = _env("PORTAL_NETWORK", "quest_ntw")
         # How browsers reach a user's server:
         #   subdomain: https://<user>.<PORTAL_DOMAIN>/  via Traefik (docker labels; one entry point, TLS-able)
@@ -1320,6 +1320,8 @@ class App:
 
     def groups_changed(self, user):
         """The IdP changed a user's groups: a running server gets a token with the new ones now."""
+        if self.apps is not None:
+            self.apps.revoke_viewer_sessions(user)
         u = self.users.get(user)
         c = self.docker.inspect(self.servers.name(user))
         if u is not None and c is not None and c["State"].get("Running"):

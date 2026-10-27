@@ -41,7 +41,8 @@ public final class AclSecurityContextFactory implements SecurityContextFactory {
                 groups.add(g.getQuick(i).toString());
             }
         }
-        if (adminUsers.contains(principal) || groups.contains(cfg.adminGroup)) {
+        if ((principalContext.getAuthType() == SecurityContext.AUTH_TYPE_CREDENTIALS
+                && adminUsers.contains(principal)) || groups.contains(cfg.adminGroup)) {
             return AllowAllSecurityContext.INSTANCE.forPrincipal(principal);
         }
         Grants.Perms perms = grants.resolve(principal, groups);

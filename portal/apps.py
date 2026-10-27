@@ -188,11 +188,11 @@ class Apps:
         a = self.db.get(name)
         if a is None or not user:
             return False
-        if user == a["owner"] or self.is_admin(user):
-            return True
         u = self.app.users.get(user)
         if u is None:
             return False
+        if user == a["owner"] or u.is_admin:
+            return True
         for v in a.get("viewers", []):
             if v == "all" or v == f"user:{user}" or (v.startswith("group:") and v[6:] in u.groups):
                 return True
@@ -200,7 +200,8 @@ class Apps:
 
     def can_manage(self, user, name):
         a = self.db.get(name)
-        return a is not None and (user == a["owner"] or self.is_admin(user))
+        return (a is not None and self.app.users.get(user) is not None
+                and (user == a["owner"] or self.is_admin(user)))
 
     def _need_manage(self, user, name):
         if name not in self.db:
@@ -246,6 +247,14 @@ class Apps:
                 raise ToolError(f"field {f!r} is not a variable name")
         with self.lock:
             a = self.db.get(name)
+            # Notebook reads happen outside the lock. Revalidate before mutating:
+            # another publisher may have claimed the name or filled the quota.
+            if self.app.users.get(user) is None:
+                raise ToolError("you have no data access (no qdb-* group)")
+            if a is not None and not self.can_manage(user, name):
+                raise ToolError(f"the name {name} is taken (by {a['owner']}); pick another")
+            if a is None and sum(1 for x in self.db.values() if x["owner"] == user) >= self.cfg.apps_per_user:
+                raise ToolError(f"you already have {self.cfg.apps_per_user} apps; delete one first")
             if a is None:
                 a = {"name": name, "owner": user, "created": time.time(), "viewers": [], "versions": [],
                      "title": name, "description": "", "desired": "running"}
@@ -432,14 +441,38 @@ class Apps:
     def settings(self, name, title=None, description=None, viewers=None):
         with self.lock:
             a = self.db[name]
+            rotate = False
             if viewers is not None:
-                a["viewers"] = parse_viewers(viewers)
+                updated = parse_viewers(viewers)
+                rotate = updated != a.get("viewers", []) and a.get("desired") == "running"
+                a["viewers"] = updated
             if title is not None:
                 a["title"] = str(title)[:80] or name
             if description is not None:
                 a["description"] = str(description)[:500]
             self._save()
+            if rotate:
+                self._rotate_key(name)
             return a
+
+    def _rotate_key(self, name):
+        # Viewers know the shared PSK. Stop old sessions before replacing it;
+        # if redeployment fails, remain stopped instead of retaining revoked access.
+        self.stop(name, "viewer access changed")
+        self.deploy(name)
+
+    def revoke_viewer_sessions(self, user):
+        # Previously issued keys are not tracked per recipient. Rotate all other
+        # running apps when group membership changes or a user is offboarded.
+        failures = []
+        for name, a in list(self.db.items()):
+            if a["owner"] != user and a.get("desired") == "running":
+                try:
+                    self._rotate_key(name)
+                except Exception as e:
+                    failures.append(f"{name}: {e}")
+        if failures:
+            raise ToolError("app key rotation failed: " + "; ".join(failures))
 
     # ---------------------------------------------------------------- status & logs
     def status(self, name):
@@ -546,6 +579,7 @@ class Apps:
             if a["owner"] == user:
                 self.stop(name, "the owner was offboarded", desired="blocked")
                 n += 1
+        self.revoke_viewer_sessions(user)
         return n
 
     # ---------------------------------------------------------------- views

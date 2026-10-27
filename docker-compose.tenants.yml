@@ -24,6 +24,12 @@ services:
       QDB_PG_USER: admin
       QDB_PG_PASSWORD: ${QDB_ADMIN_PASSWORD:?run portal/setup.sh}
       QDB_PG_READONLY_USER_ENABLED: "false"
+      QDB_LINE_TCP_ENABLED: "false"
+      QDB_ACL_ILP_TCP_TRUSTED: "false"
+    ports: !override
+      - "127.0.0.1:8812:8812"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9010:9010"
     volumes:
       - ./portal/conf:/etc/qdb-acl:ro
 
@@ -66,7 +72,7 @@ services:
       PORTAL_DEFAULT_MEM: ${PORTAL_DEFAULT_MEM:-8g}
       PORTAL_DEFAULT_CPUS: ${PORTAL_DEFAULT_CPUS:-2}
       PORTAL_SESSION_HOURS: ${PORTAL_SESSION_HOURS:-12}
-      PORTAL_DH_IMAGE: deephaven-qdb:42.6
+      PORTAL_DH_IMAGE: deephaven-qdb:42.7
       PORTAL_DH_OPTS: ${PORTAL_DH_OPTS:-}
       PORTAL_NETWORK: quest_ntw
       PORTAL_ROUTING: subdomain

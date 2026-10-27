@@ -183,7 +183,7 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
             maxBatchRows = Math.min(mbr, cfg.maxBatchRows);
         }
         byte[] accept = QwpIngressHttpProcessor.computeAcceptKey(new Utf8String(wsKey));
-        int respLen = QwpIngressHttpProcessor.writeResponse(out.addr + outEnd, accept, version, null, false, null);
+        int respLen = QwpIngressHttpProcessor.writeResponse(out.addr + outEnd, accept, version);
         outEnd += respLen;
         // Unsolicited SERVER_INFO frame right after the 101, exactly like the built-in egress endpoint.
         QwpServerInfoProvider p = server.engine.getQwpServerInfoProvider();
@@ -633,9 +633,7 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
         }
         final int qwpSize = (int) (preludeEnd + delta + tb - qwpStart);
         placeFrame(qwpStart, qwpSize);
-        if (k < rows) {
-            batch.advanceDeltaStart();
-        }
+        // QuestDB 10.1 advances the symbol delta watermark with the shipped rows.
         batch.advanceStartRow(k);
         batchSeq++;
         firstBatchPending = false;
