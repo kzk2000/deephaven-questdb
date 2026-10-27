@@ -383,7 +383,7 @@ class Apps:
                 "Hostname": cname,
                 "Env": [f"START_OPTS={start_opts}", "QDB_TOKEN_FILE=/run/qdb/token", f"QDB_USER={u.name}",
                         f"QDB_HOST={cfg.questdb_host}", f"QDB_APP={name}",
-                        f"PYTHONPATH={APP_DIR}/lib:/data/storage/notebooks/shared"],
+                        f"PYTHONPATH={APP_DIR}/lib:/data/storage/notebooks/shared:/data/storage/notebooks/shared/lib"],
                 "Labels": {f"{LABEL}.app": name, f"{LABEL}.owner": u.name, f"{LABEL}.psk": psk,
                            f"{LABEL}.version": str(v["n"]), **self._route_labels(name)},
                 "ExposedPorts": {"10000/tcp": {}},

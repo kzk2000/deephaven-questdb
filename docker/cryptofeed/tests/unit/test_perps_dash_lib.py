@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 notebooks = Path(__file__).parent.parent.parent.parent.parent / "data" / "deephaven" / "notebooks"
-sys.path.insert(0, str(notebooks))
+sys.path.insert(0, str(notebooks / "lib"))
 
 import perps_dash_lib as lib  # noqa: E402
 

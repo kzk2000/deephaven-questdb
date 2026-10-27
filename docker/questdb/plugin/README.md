@@ -191,10 +191,10 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
 
 ## Deephaven
 
-`data/deephaven/notebooks/qdb_hybrid.py` (`create_hybrid_table`) gives an exact, pushed Deephaven
+`data/deephaven/notebooks/lib/qdb_hybrid.py` (`create_hybrid_table`) gives an exact, pushed Deephaven
 TableDataService table over a QuestDB table of any size. RAM holds only the live tail and
 the late rows, and everything else is re-read from QuestDB on demand. The logic lives in
 `qdb_hybrid_core.py`, which is unit tested in `docker/cryptofeed/tests/unit/test_hybrid_core.py`. `test/e2e_live.py` checks it
 end to end against a live server.
 
-`data/deephaven/notebooks/qdb_pubsub.py` is the simple variant: an append-only in-RAM log of everything pushed.
+`data/deephaven/notebooks/lib/qdb_pubsub.py` is the simple variant: an append-only in-RAM log of everything pushed.

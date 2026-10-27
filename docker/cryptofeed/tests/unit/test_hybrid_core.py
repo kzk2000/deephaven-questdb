@@ -12,10 +12,7 @@ import threading
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent.parent / "data" / "deephaven" / "notebooks"))
-for p in (Path(__file__).parent.parent.parent.parent.parent / "data" / "deephaven" / "notebooks",):
-    if p.exists():
-        sys.path.insert(0, str(p))
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "data/deephaven/notebooks/lib"))
 
 from qdb_hybrid_core import (  # noqa: E402
     OP_HISTORY,

@@ -90,6 +90,14 @@ make test             # Verify health
 make pytest           # Python test suite
 ```
 
+## Shared scripts
+
+In a personal server, `shared/` has five main entry points: the perps and ingestion
+dashboards, Java-pushed live trades, paged live order books, and TradingView charts.
+`shared/examples/` contains static snapshots and alternative demos; `shared/lib/`
+contains the supporting modules. Imports such as `import qdb` are unchanged.
+The base stack uses the same layout directly under `notebooks/`.
+
 ## Example Usage
 From Deephaven UI (http://localhost:10000):
 
@@ -98,11 +106,11 @@ From Deephaven UI (http://localhost:10000):
 exec(open('/data/storage/notebooks/perps_dashboard.py').read())
 
 # Static snapshots (QWP, Arrow)
-exec(open('/data/storage/notebooks/trades_static.py').read())
+exec(open('/data/storage/notebooks/examples/trades_static.py').read())
 
 # Live, ticking tables: TableDataService paging QuestDB storage. Exact rows (positions never
 # move), sub-second: shown ~0.6 s after receipt (settle_seconds=0.3 by default)
-exec(open('/data/storage/notebooks/trades_live_via_questdb_wal.py').read())
+exec(open('/data/storage/notebooks/examples/trades_live_via_questdb_wal.py').read())
 
 # TradingView charts (candles + volume, tick lines per exchange)
 exec(open('/data/storage/notebooks/trades_chart_live.py').read())

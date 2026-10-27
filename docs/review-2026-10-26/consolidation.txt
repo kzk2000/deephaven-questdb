@@ -1,0 +1,24 @@
+Shared script consolidation
+
+The notebook root now has five runnable scripts instead of 25 Python files.
+Fourteen supporting modules moved to lib/ without changing their import names.
+Six alternative demos moved to examples/. README.txt describes the entry points.
+No backend implementation or demo was removed.
+
+Updated search paths for the base image, personal servers, published apps,
+standalone regression harness and unit tests; updated current documentation.
+For the existing personal server, installed a persistent .pth search path and
+added lib/ to the active interpreter without restarting or losing variables.
+Future servers receive the path through the updated image/portal configuration.
+
+Validation:
+- Python suite: 213 passed, 5 cryptofeed-dependent skips.
+- Deephaven and portal images rebuilt successfully.
+- Fresh base-server smoke: static queries, Java push, Python push, hybrid,
+  perps dashboard and ingest dashboard all passed; Arrow table reads succeeded.
+- Existing personal-server imports resolve shared/lib/qdb.py and qdb_hybrid.py.
+- Portal login redirect ends on HTTP 200 with the username field present.
+- git diff --check passed.
+
+Refresh the Deephaven File Explorer to see the reorganized scripts.
+Previously opened demo tabs should be reopened from examples/.

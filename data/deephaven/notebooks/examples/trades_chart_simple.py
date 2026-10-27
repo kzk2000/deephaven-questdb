@@ -5,7 +5,7 @@ This demonstrates live trade data visualization using Deephaven's native compone
 For full TradingView Lightweight Charts integration, a custom JS plugin is required.
 
 Usage:
-    exec(open('/data/storage/notebooks/trades_chart_simple.py').read())
+    exec(open('/data/storage/notebooks/examples/trades_chart_simple.py').read())
 
 Author: Claude Code
 Version: 1.0 (Working Demo)

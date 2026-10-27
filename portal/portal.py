@@ -569,7 +569,7 @@ class Servers:
                 "QDB_TOKEN_FILE=/run/qdb/token",
                 f"QDB_USER={u.name}",
                 f"QDB_HOST={self.cfg.questdb_host}",
-                "PYTHONPATH=/data/storage/notebooks:/data/storage/notebooks/shared",
+                "PYTHONPATH=/data/storage/notebooks:/data/storage/notebooks/shared:/data/storage/notebooks/shared/lib",
             ],
             "Labels": {f"{LABEL}.user": u.name, f"{LABEL}.psk": psk, f"{LABEL}.route": self._route_key(u.name),
                        **self._route_labels(u.name)},

@@ -5,7 +5,7 @@
 #   appended (never dropped). New rows appear ~settle after their timestamp; settle adapts to
 #   the measured arrival lag (p99), typically 20-100 ms here.
 #
-#   exec(open('/data/storage/notebooks/trades_live_hybrid.py').read())
+#   exec(open('/data/storage/notebooks/examples/trades_live_hybrid.py').read())
 
 from qdb_hybrid import create_hybrid_table, get_hybrid_backend, stop_hybrid
 

@@ -23,7 +23,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "data/deephaven/notebooks"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "data/deephaven/notebooks/lib"))
 import questdb
 import pyarrow as pa
 import pyarrow.compute as pc

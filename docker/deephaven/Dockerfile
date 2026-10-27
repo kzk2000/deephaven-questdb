@@ -25,7 +25,7 @@ RUN javac --release 21 -nowarn -cp "/dhlib/*:/qdb/questdb-client.jar" -d /classe
 
 FROM ${DEEPHAVEN_IMAGE}
 ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONPATH="${PYTHONPATH}:/data/storage/notebooks"
+ENV PYTHONPATH="${PYTHONPATH}:/data/storage/notebooks:/data/storage/notebooks/lib"
 
 # Only what the notebooks use; exact versions are in constraints.txt so a rebuild cannot
 # change behaviour (SQLAlchemy 2.1 silently changed the default postgresql:// driver once).

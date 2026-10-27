@@ -4,7 +4,7 @@
 # timestamp, drops rows later than that): rows arrive milliseconds after QuestDB applies them,
 # late rows are appended rather than dropped, and QuestDB's DEDUP has already removed re-sends.
 #
-#   exec(open('/data/storage/notebooks/trades_live_via_pubsub.py').read())
+#   exec(open('/data/storage/notebooks/examples/trades_live_via_pubsub.py').read())
 
 from qdb_pubsub import create_pubsub_table, get_pubsub_backend, stop_pubsub
 

@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 notebooks = Path(__file__).parent.parent.parent.parent.parent / "data" / "deephaven" / "notebooks"
-sys.path.insert(0, str(notebooks))
+sys.path.insert(0, str(notebooks / "lib"))
 
 from qdb_prefix import StablePrefix, order_by, take_indices, tie_order  # noqa: E402
 
