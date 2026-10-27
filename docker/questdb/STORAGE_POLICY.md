@@ -1,7 +1,8 @@
 # Storage policies: old partitions move to Parquet by themselves
 
 The QuestDB in this image is built from source with `questdb-patches/0001-storage-policies.patch`
-(on top of the released `QUESTDB_VERSION`). It adds QuestDB Enterprise's storage-policy syntax. Set
+(currently rebased onto QuestDB 10.1.0). This repository implements storage-policy syntax
+in its custom build; this is not the upstream Enterprise implementation. Set
 a policy once, and a background job keeps converting partitions to Parquet as they age. Queries,
 late (O3) rows, DEDUP and the pub/sub plugin keep working on converted partitions. With cold
 storage turned on, the same policy also moves partitions to an object store and drops them there
@@ -66,3 +67,10 @@ inside `docker compose build`) was not run here: no Maven Central access.
   agent shares it through the bucket (COLD_STORAGE.md).
 - Hybrid tables (`qdb_hybrid.py`) count Parquet history over SQL (the plugin's `HISTOGRAM` reads
   native partitions only); push subscriptions are unaffected (they read the WAL).
+
+## Current validation
+
+The October 26 review passed all 31 functional checks on the 10.1.0 custom image,
+using the short check/retry intervals specified in `questdb-patches/test/storage_policy.sh`.
+The script now exits nonzero when a check fails. The older results above remain
+historical. See the [review report](../../docs/review-2026-10-26/report.txt).

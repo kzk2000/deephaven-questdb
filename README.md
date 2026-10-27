@@ -1,135 +1,164 @@
-# Deephaven + QuestDB Real-Time Crypto Analytics
+# Deephaven + QuestDB
 
-Real-time cryptocurrency analytics platform combining Deephaven (streaming analytics) with
-QuestDB (time-series database persistent storage).
+A crypto market-data stack with persistent storage in QuestDB, live analytics in
+Deephaven, and an optional single-sign-on portal with a separate server per user.
+It includes spot and perpetual-futures ingestion, dashboards, published apps,
+Claude/MCP integration, and optional cold storage.
 
-## Quick Start
+The repository builds **QuestDB 10.1.0** and **Deephaven server-ui 42.7** with its
+own Java plugins. QuestDB also receives the repository's storage-policy source
+patch. These are custom builds, not unmodified upstream images.
 
-```bash
-git clone <your-repo-url>
-cd deephaven-questdb
+## Data flow
 
-make build && make up   # or `make rebuild` for a clean (no-cache) build; then wait ~30 s
-make test               # services healthy, tables exist, row counts
+```mermaid
+flowchart LR
+    E[Exchange WebSockets] --> C[Cryptofeed workers]
+    C -->|QWP / HTTP :9000| Q[QuestDB WAL tables and views]
+    Q -->|Push subscriptions :9010| D[Deephaven]
+    Q -->|QWP queries :9000 / PG :8812| D
+    D --> B[Tables, charts and dashboards]
+    Q -. optional tier agent .-> S[S3-compatible cold storage]
+    U[Browser] --> T[Traefik + OIDC]
+    T --> P[Portal]
+    P -->|Docker API| D
 ```
 
-### Perps liquidity dashboard (start here)
+- **Ingestion:** cryptofeed 3.0.1, sharded workers, trade deduplication, top-of-book
+  quotes, conflated order books, and perps depth/slippage metrics. Configure venues,
+  symbols and channels in [feeds.yaml](docker/cryptofeed/feeds.yaml). The checked-in
+  configuration uses a **100 ms** flush interval and retains unacknowledged writes
+  in a persistent client spool.
+- **Storage:** WAL tables and materialized views. The `qdb.pubsub` plugin tails
+  applied WAL transactions; `qdb.acl` enforces optional table/view/column grants.
+- **Analytics:** Java push for recent live rows; Python push and hybrid/paged
+  backends for other workloads; polling state tables for dashboards over views.
+- **Portal:** Traefik, oauth2-proxy, Keycloak and PostgreSQL provide sign-in and
+  routing. The portal creates personal Deephaven containers, manages notebooks,
+  and optionally runs published apps and Claude tools.
+- **Cold storage:** the patched storage-policy scheduler and `qdb.tier` can convert
+  partitions to Parquet and move them into an S3-compatible bucket.
 
-Deribit against the other perpetual-futures venues: depth and slippage matrices, prices and
-basis, volume and flow.
+See [stack architecture and operations](docs/CURRENT_STATUS.md) for the services,
+ports, persistence, read paths, and validation boundaries.
 
-1. Open the Deephaven UI: http://localhost:10000
-2. Run in the console (takes ~10-15 s):
-   ```python
-   exec(open('/data/storage/notebooks/perps_dashboard.py').read())
-   ```
-3. Open the widget full-page: http://localhost:10000/iframe/widget/?name=perps_dashboard
+## Start a base stack
 
-The QuestDB web console is at http://localhost:9000.
-
-### Many symbols: trades, quotes and books
-
-Subscriptions are configured in `docker/cryptofeed/feeds.yaml` (venues × symbols × channels); the
-container runs them as supervised, sharded worker processes and reports its health to
-`ingest_stats` (live dashboard: `notebooks/ingest_dashboard.py`). Users pull only the symbols they
-need: `push_table("quotes", symbols=["BTC-USDT"])`. See [docker/cryptofeed/INGEST.md](docker/cryptofeed/INGEST.md).
-
-### Multi-tenant: single sign-on, a Deephaven server per user
-
-Sign in (Keycloak bundled, or Okta & co), get your own Deephaven server at its own URL, with
-QuestDB deciding from your groups what you may read (tables, views, columns; live push included):
+Requires Docker Engine with Compose v2 supporting `!override`, Make, and enough
+memory for the configured heaps. The base Deephaven heap is 12 GiB; adjust
+`START_OPTS` for a smaller machine. Python and `uv` are used by setup/test commands.
 
 ```bash
-portal/setup.sh     # once: secrets, images, start, first admin
-# http://dh.localhost:8000  ->  sign in  ->  http://<user>.dh.localhost:8000
+git clone https://github.com/kzk2000/deephaven-questdb.git
+cd deephaven-questdb
+make build
+make up
+make ps
+make test
+```
+
+Open **http://localhost:10000** for Deephaven and **http://localhost:9000** for
+QuestDB. The base stack uses anonymous Deephaven access and publishes database
+ports on the host; it is intended for a trusted development environment.
+
+Run the main dashboard in the Deephaven console:
+
+```python
+exec(open('/data/storage/notebooks/perps_dashboard.py').read())
+```
+
+The resulting widget is named `perps_dashboard`. Startup includes database and
+Java/Python initialization; use service logs and health status rather than a fixed
+30-second wait.
+
+## Start the portal / personal servers
+
+For a new tenant installation:
+
+```bash
+portal/setup.sh                  # writes .env secrets, builds, starts, creates first admin
 portal/sso-user.sh add alice quant
 ```
 
-See [portal/README.md](portal/README.md).
+Open **http://dh.localhost:8000/**, sign in, and select **Open Deephaven**. Personal
+servers use `http://<user>.dh.localhost:8000/ide/`. There is no universal default
+portal password: setup/user creation establishes the credentials.
 
-## What This Does
-
-- **Cryptofeed** streams live spot trades and order books from Coinbase, Bitstamp and Kraken
-  (BTC/ETH/AVAX/SOL-USD; order books BTC-USD), and BTC/ETH perpetual futures (linear and
-  inverse) from Deribit, OKX, Hyperliquid, Bybit (WebSocket only, 1000-level books) and
-  Binance (USDT-M, WebSocket only, 20-level books).
-- **QuestDB 10.1.0** stores everything in WAL tables: `trades` (deduplicated on
-  timestamp/exchange/symbol/trade_id), `orderbooks` (`DOUBLE[][]` levels, 1 h TTL),
-  `perps_liquidity` (per-second spread / depth / slippage computed at ingest from the full book),
-  and the materialized views `orderbooks_1s`, `perps_liquidity_1m`, `perps_trades_10s` and
-  `spot_trades_10s`.
-- **Deephaven 42.7** reads QuestDB as static snapshots, as ticking tables (`qdb_feed`) and
-  renders the dashboards.
-
-## Architecture
-
-```
-Crypto exchanges (spot: Coinbase, Bitstamp, Kraken; perps: Deribit, OKX, Hyperliquid, ...)
-    ↓ WebSocket
-Cryptofeed 3.0.1 (Python 3.13)
-    ↓ QWP over WebSocket (port 9000, 25 ms client flush)
-QuestDB 10.1.0 (WAL tables + materialized views)
-    ↓ PostgreSQL wire (8812) / QWP reads
-Deephaven server-ui 42.7 (qdb_feed polling feeds, static snapshots, TableDataService backend)
-    ↓
-Browser UI (http://localhost:10000)
-```
-
-## Common Commands
+The tenant configuration enables QuestDB ACLs, disables anonymous TCP ILP, and
+binds database endpoints to localhost. `qdb-*` identity-provider groups map to
+[ACL grants](portal/conf/acl.conf). The shared anonymous Deephaven service is not
+started in tenant mode unless the `shared-dh` profile is enabled.
 
 ```bash
-make help             # Show all available commands
-make build            # Build images
-make up               # Start services
-make rebuild          # Clean no-cache rebuild and start (first time setup)
-make build_with_drop  # Drop trades/orderbooks (and their views) and build (wrong timestamp type)
-make down             # Stop services
-make ps               # Check status
-make logs             # View all logs (logs-dh, logs-qdb, logs-cf per service)
-make test             # Verify health
-make pytest           # Python test suite
+make tenants-up
+make tenants-down               # removes personal server containers; keeps their volumes
 ```
 
-## Shared scripts
+See the [portal guide](portal/README.md) for OIDC, users, TLS, app publishing,
+Claude chat and MCP. **For the already-running review installation on this
+machine**, use the separate project commands in
+[Current local deployment](docs/CURRENT_STATUS.md#current-local-deployment);
+ordinary `make up` targets a different Compose deployment.
 
-In a personal server, `shared/` has five main entry points: the perps and ingestion
-dashboards, Java-pushed live trades, paged live order books, and TradingView charts.
-`shared/examples/` contains static snapshots and alternative demos; `shared/lib/`
-contains the supporting modules. Imports such as `import qdb` are unchanged.
-The base stack uses the same layout directly under `notebooks/`.
+## Shared notebooks
 
-## Example Usage
-From Deephaven UI (http://localhost:10000):
+In a personal server, open `notebooks/shared/` in the File Explorer. In the base
+stack, these files are directly under `notebooks/`.
+
+| Main script | Purpose |
+|---|---|
+| `perps_dashboard.py` | Perps liquidity, prices, basis, volume and flow |
+| `ingest_dashboard.py` | Worker health and ingestion metrics |
+| `trades_live_java.py` | Recent live trades from the Java push client |
+| `orderbooks_live_via_questdb_wal.py` | Live paged order books |
+| `trades_chart_live.py` | Interactive TradingView candles and tick charts |
+
+`examples/` holds six static/alternative demos. `lib/` holds fourteen support
+modules; imports remain unchanged. Shared files are read-only in personal servers;
+save your own notebooks outside `shared/`.
 
 ```python
-# Perps liquidity dashboard (see above)
-exec(open('/data/storage/notebooks/perps_dashboard.py').read())
+# Personal server: run a shared dashboard.
+exec(open('/data/storage/notebooks/shared/perps_dashboard.py').read())
 
-# Static snapshots (QWP, Arrow)
-exec(open('/data/storage/notebooks/examples/trades_static.py').read())
-
-# Live, ticking tables: TableDataService paging QuestDB storage. Exact rows (positions never
-# move), sub-second: shown ~0.6 s after receipt (settle_seconds=0.3 by default)
-exec(open('/data/storage/notebooks/examples/trades_live_via_questdb_wal.py').read())
-
-# TradingView charts (candles + volume, tick lines per exchange)
-exec(open('/data/storage/notebooks/trades_chart_live.py').read())
-
-# Query recent trades
+# Static query and bounded live subscription, in either deployment.
 import qdb
-trades = qdb.get_trades(last_nticks=1000)
-
-# Aggregate to candles
-candles = qdb.get_candles(sample_by='1m')
-
-# Ticking tables for dashboards and views: poll QuestDB, publish each row once (~0.25 s)
-from qdb_feed import feed_table
-live_trades = feed_table("trades", history_seconds=900)
+snapshot = qdb.get_trades(last_nticks=1000)
+from qdb_java import push_table
+quotes = push_table('quotes', symbols=['BTC-USD'], capacity=200_000)
 ```
 
-## Documentation
+## Operations and tests
 
-- **[Main Documentation](docs/)** - Technical documentation and guides
-- **[Current Status](docs/CURRENT_STATUS.md)** - System architecture and status
-- **[Orderbooks Guide](docs/orderbooks.md)** - How orderbooks work
-- **[Change History](docs/history/)** - Migration and refactoring logs
+| Command | Purpose |
+|---|---|
+| `make build`, `make up`, `make down` | Base image build and service lifecycle |
+| `make ps`, `make logs`, `make test` | Base status, logs and health/data checks |
+| `make pytest` | Pinned Python suite; some tests need a running QuestDB |
+| `python3 portal/test/test_claude.py` | Portal tools, OAuth, app and MCP unit tests |
+| `make cold-up`, `make cold-down` | Base stack with the optional cold-storage overlay |
+
+For a routine image update, use `make build && make up`. **`make rebuild` runs
+`docker compose down -v`**, removing named volumes, including the ingest spool.
+`make build_with_drop` drops market-data tables/views. These are not routine restart
+commands. A plain `down` retains volumes and bind-mounted data.
+
+## Verification and documentation
+
+The October 26 review validated image builds, live read paths, dashboards, SSO,
+ACL/data-loss regressions, and cold-storage recovery/stress tests. After script
+consolidation, the host suite passed **213 tests with 5 skips**, and a fresh
+Deephaven server passed the runtime smoke checks. Snapshot/reconnect races and
+parts of app/MCP runtime behavior remain outside that assurance; this is not a
+blanket production-readiness claim.
+
+- [Documentation index](docs/README.md)
+- [Architecture, deployment and current validation](docs/CURRENT_STATUS.md)
+- [Ingestion and scaling](docker/cryptofeed/INGEST.md)
+- [Portal, published apps and Claude/MCP](portal/README.md)
+- [QuestDB pubsub / ACL plugin](docker/questdb/plugin/README.md)
+- [Deephaven Java plugin](docker/deephaven/plugin/README.md)
+- [Storage policies](docker/questdb/STORAGE_POLICY.md) and [cold storage](docker/questdb/COLD_STORAGE.md)
+- [Review evidence and outstanding work](docs/review-2026-10-26/report.txt)
+- [Shared-script validation](docs/review-2026-10-26/consolidation.txt)
+- [Historical records](docs/history/README.md)

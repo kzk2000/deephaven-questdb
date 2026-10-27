@@ -1,5 +1,10 @@
 # Multi-tenant mode: single sign-on, a Deephaven server per user
 
+The current custom images are `questdb-pubsub:10.1.0` and `deephaven-qdb:42.7`.
+See [current architecture and validation](../docs/CURRENT_STATUS.md) for the complete
+stack and known gaps. The [local review deployment](../docs/CURRENT_STATUS.md#current-local-deployment)
+uses separate Compose overrides; the commands here describe a normal installation.
+
 ```
 browser ─▶ traefik :8000 ─┬─ dh.localhost           ─▶ portal         ┐ every request: forward-auth
                           ├─ <user>.dh.localhost    ─▶ dh-<user>      ┘ (oauth2-proxy; servers: owner check)
@@ -32,7 +37,8 @@ portal/setup.sh                      # secrets in .env, images, start, first adm
 open http://dh.localhost:8000        # sign in -> your server at http://<you>.dh.localhost:8000
 portal/sso-user.sh add alice quant   # more users: <user> <group,group> [email]
 portal/sso-user.sh disable alice     # offboard
-make tenants-up / make tenants-down  # later starts and stops
+make tenants-up                     # later start
+make tenants-down                   # stop services and remove personal containers; retain volumes
 ```
 
 - Grants: `conf/acl.conf` (`group:quant select *`, `group:research select trades`, ...).
@@ -40,10 +46,40 @@ make tenants-up / make tenants-down  # later starts and stops
   `KEYCLOAK_ADMIN_PASSWORD` in `.env`). Users created there need email, first and last name, and
   `qdb-*` groups.
 - QuestDB console: `http://localhost:9000` (user `admin`, `QDB_ADMIN_PASSWORD`).
+  Tenant ports 9000, 8812 and 9010 bind to localhost; TCP ILP is disabled.
+  A user named `admin` authenticated by JWT still needs the admin group.
+- Wait for the portal and Keycloak to finish starting before signing in. A brief
+  404/502 during startup is not a successful readiness check; inspect Compose
+  health and logs, then refresh. If it persists, check Traefik routing and the IdP.
+- Existing push connections recheck grants but can outlive token expiry; reconnect
+  requires valid credentials. Browser logout alone is not a data-stream revocation mechanism.
 - `*.localhost` resolves to this machine in Chrome and Firefox without DNS (Safari may need
   `/etc/hosts` entries).
 - Sign-out ends the portal session, then Keycloak asks "Do you want to log out?"; confirming ends
   the single sign-on session too.
+
+## Shared notebooks
+
+The File Explorer's `notebooks/shared/` directory is a read-only mount of the
+repository scripts. It contains five main entry points:
+
+- `perps_dashboard.py`: liquidity, prices, basis and flow.
+- `ingest_dashboard.py`: worker health and ingestion metrics.
+- `trades_live_java.py`: recent trades through Java push.
+- `orderbooks_live_via_questdb_wal.py`: paged live order books.
+- `trades_chart_live.py`: TradingView charts.
+
+`examples/` contains static snapshots and alternate trade-table demos. `lib/`
+contains support modules, available by their existing import names (`qdb`,
+`qdb_java`, `qdb_hybrid`, etc.). Run a dashboard from the File Explorer or with:
+
+```python
+exec(open('/data/storage/notebooks/shared/perps_dashboard.py').read())
+```
+
+Save your own scripts outside `shared/`; they live in `dhdata-<user>`. Refresh the
+File Explorer after repository updates, and reopen relocated example files.
+Restarting a server preserves files but loses the live session's variables.
 
 ## Okta (or any OIDC provider) instead of Keycloak
 
@@ -120,7 +156,8 @@ A user (or Claude, `app_publish`) publishes a notebook as an always-on app; view
 
 - Publish freezes the notebook (+ `include`d helper files) as version N under `PORTAL_APPS_DIR` and starts
   `app-<name>` from the user-server image in Application Mode (`-Ddeephaven.application.dir=/qdb-app`) with
-  `-Ddeephaven.console.disable=true`: viewers can open, sort and filter its objects but cannot run code.
+  `-Ddeephaven.console.disable=true`: the interactive console is disabled and viewers
+  use the published objects. This setting is not a complete security audit of every RPC.
   The notebook's top-level tables, figures and deephaven.ui components (or the listed `fields`) become
   application fields and query-scope variables. Success or the traceback is written to
   `/tmp/qdb-app/status.json` in the app and shown to the owner (and to Claude, which can fix and republish).
@@ -133,6 +170,11 @@ A user (or Claude, `app_publish`) publishes a notebook as an always-on app; view
   stopped when the owner loses access: no `qdb-*` group, `sso-user.sh disable`, or no portal sign-in for
   `PORTAL_APPS_STALE_DAYS` (30); it restarts at the owner's next sign-in. Choose viewers accordingly: they
   see what the owner's grants allow the app to show.
+- Changing the viewer list stops/redeploys a running app with a new shared key.
+  Group changes and offboarding rotate the keys of other running apps too, because
+  old keys are not tracked per recipient. Expect a brief interruption; a failed
+  redeployment leaves the stopped app stopped. These paths have focused unit
+  coverage; full runtime revocation testing remains outstanding.
 - From another user's notebook: `from qdb_apps import published; t = published("btc-desk", "positions")`
   (Barrage subscription; the portal's `/internal/apps/connect` checks the caller's server token and the
   viewer list). Tables only; figures and ui components are opened from the app page.

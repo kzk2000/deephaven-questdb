@@ -38,7 +38,10 @@ metrics (`perps_liquidity`) are computed at ingest from the full in-memory book,
 ## Using the data
 
 - Static, 1-second snapshots: `qdb.get_orderbooks(last_n=...)` (reads `orderbooks_1s`)
-- Live, ticking: `orderbooks_live_via_questdb_wal.py` (binds `orderbooks`)
+- Live, ticking: `orderbooks_live_via_questdb_wal.py` at the shared-script root (binds `orderbooks`).
+- Static demo: `examples/orderbooks_static.py`; support code is in `lib/`.
+  Personal servers expose these paths under `notebooks/shared/`; the base server
+  exposes them directly under `notebooks/`. Imports such as `import qdb` stay unchanged.
 
 ## Testing
 
