@@ -1,0 +1,240 @@
+diff --git a/packages/code-studio/src/main/AppMainContainer.tsx b/packages/code-studio/src/main/AppMainContainer.tsx
+index 5e257ab..43c23b1 100644
+--- a/packages/code-studio/src/main/AppMainContainer.tsx
++++ b/packages/code-studio/src/main/AppMainContainer.tsx
+@@ -1,3 +1,4 @@
++import PortalPublishButton from './PortalPublishButton';
+ import React, {
+   type ClipboardEvent,
+   type ChangeEvent,
+@@ -989,6 +990,14 @@ export class AppMainContainer extends Component<
+             </div>
+           )}
+           <div className="app-main-right-menu-buttons">
++            {activeTabKey !== DEFAULT_DASHBOARD_ID && (
++              <PortalPublishButton
++                widget={String(
++                  tabs.find(tab => tab.key === activeTabKey)?.title ?? ''
++                )}
++                hasUnsaved={unsavedNotebookCount > 0}
++              />
++            )}
+             <Button
+               kind="ghost"
+               className="btn-panels-menu"
+diff --git a/packages/code-studio/src/main/PortalPublishButton.tsx b/packages/code-studio/src/main/PortalPublishButton.tsx
+new file mode 100644
+index 0000000..d5e6bea
+--- /dev/null
++++ b/packages/code-studio/src/main/PortalPublishButton.tsx
+@@ -0,0 +1,147 @@
++import React, { useEffect, useRef, useState } from 'react';
++import { createPortal } from 'react-dom';
++
++export default function PortalPublishButton({
++  widget,
++  hasUnsaved,
++}: {
++  widget: string;
++  hasUnsaved: boolean;
++}): JSX.Element {
++  const [open, setOpen] = useState(false);
++  const [config, setConfig] = useState<{
++    portal: string;
++    can_publish: boolean;
++  }>();
++  const [error, setError] = useState('');
++  const close = useRef<HTMLButtonElement>(null);
++  const trigger = useRef<HTMLButtonElement>(null);
++  useEffect(() => {
++    fetch('/ide/portal-config.json')
++      .then(r => {
++        if (!r.ok) throw Error();
++        return r.json();
++      })
++      .then(setConfig)
++      .catch(() =>
++        setError(
++          'Publishing is unavailable. Open the portal to check your session.'
++        )
++      );
++  }, []);
++  useEffect(() => {
++    if (!open) return undefined;
++    close.current?.focus();
++    const handler = (e: KeyboardEvent): void => {
++      if (e.key === 'Escape') {
++        setOpen(false);
++        trigger.current?.focus();
++      }
++    };
++    window.addEventListener('keydown', handler);
++    return () => window.removeEventListener('keydown', handler);
++  }, [open]);
++  const dismiss = (): void => {
++    setOpen(false);
++    trigger.current?.focus();
++  };
++  return (
++    <>
++      <button
++        ref={trigger}
++        type="button"
++        className="btn btn-primary"
++        style={{ marginRight: 12 }}
++        onClick={() => setOpen(true)}
++      >
++        Publish
++      </button>
++      {open &&
++        createPortal(
++          <div
++            style={{
++              position: 'fixed',
++              inset: 0,
++              background: '#0009',
++              zIndex: 10000,
++              display: 'grid',
++              placeItems: 'center',
++            }}
++          >
++            <section
++              role="dialog"
++              aria-modal="true"
++              aria-label="Publish app"
++              style={{
++                width: 'min(940px, 95vw)',
++                height: 'min(850px, 92vh)',
++                background: '#fff',
++                borderRadius: 12,
++                overflow: 'hidden',
++                display: 'flex',
++                flexDirection: 'column',
++                boxShadow: '0 25px 100px #0006',
++              }}
++            >
++              <div
++                style={{
++                  padding: '12px 20px',
++                  borderBottom: '1px solid #ddd',
++                  color: '#27313b',
++                  display: 'flex',
++                  alignItems: 'center',
++                  justifyContent: 'space-between',
++                }}
++              >
++                <strong>Publish app</strong>
++                <button
++                  ref={close}
++                  type="button"
++                  onClick={dismiss}
++                  aria-label="Close publish dialog"
++                  style={{
++                    border: 0,
++                    background: 'transparent',
++                    color: '#27313b',
++                    fontSize: 24,
++                  }}
++                >
++                  ×
++                </button>
++              </div>
++              {hasUnsaved ? (
++                <p style={{ padding: 28, color: '#27313b' }}>
++                  Save your open notebooks, then run the source notebook before
++                  publishing.
++                </p>
++              ) : error ? (
++                <p role="alert" style={{ padding: 28, color: '#27313b' }}>
++                  {error}
++                </p>
++              ) : config ? (
++                config.can_publish ? (
++                  <iframe
++                    title="Publish app settings"
++                    src={`${config.portal}/publish?widget=${encodeURIComponent(
++                      widget
++                    )}`}
++                    style={{ border: 0, flex: 1, width: '100%' }}
++                  />
++                ) : (
++                  <p style={{ padding: 28, color: '#27313b' }}>
++                    Publishing is available only from your own workspace and
++                    requires publishing permission.
++                  </p>
++                )
++              ) : (
++                <p style={{ padding: 28, color: '#27313b' }}>
++                  Connecting to the portal…
++                </p>
++              )}
++            </section>
++          </div>,
++          document.body
++        )}
++    </>
++  );
++}
+diff --git a/packages/dashboard-core-plugins/src/panels/NotebookPanel.tsx b/packages/dashboard-core-plugins/src/panels/NotebookPanel.tsx
+index d57f804..111db23 100644
+--- a/packages/dashboard-core-plugins/src/panels/NotebookPanel.tsx
++++ b/packages/dashboard-core-plugins/src/panels/NotebookPanel.tsx
+@@ -1,3 +1,4 @@
++import { portalRun } from './PortalRun';
+ // Wrapper for the Notebook for use in a golden layout container
+ import React, { Component, type ReactElement, Suspense, lazy } from 'react';
+ import ReactDOM from 'react-dom';
+@@ -1091,7 +1092,17 @@ class NotebookPanel extends Component<NotebookPanelProps, NotebookPanelState> {
+       log.error('Editor is not initialized.');
+       return;
+     }
+-    this.runCommand(this.notebook.getValue() ?? undefined);
++    const source = this.notebook.getValue();
++    const filename = this.state.fileMetadata?.itemName;
++    if (
++      source != null &&
++      filename?.endsWith('.py') &&
++      window.location.pathname.startsWith('/ide')
++    ) {
++      this.runCommand(portalRun(source, filename));
++    } else {
++      this.runCommand(source ?? undefined);
++    }
+   }
+ 
+   handleRunSelected(): void {
+diff --git a/packages/dashboard-core-plugins/src/panels/PortalRun.ts b/packages/dashboard-core-plugins/src/panels/PortalRun.ts
+new file mode 100644
+index 0000000..e2a30d5
+--- /dev/null
++++ b/packages/dashboard-core-plugins/src/panels/PortalRun.ts
+@@ -0,0 +1,29 @@
++/** Record source provenance only after a successful full notebook run. Metadata is a hint;
++ * the portal rechecks the saved source and executes an isolated preview before publishing. */
++export function portalRun(source: string, filename: string): string {
++  return `def _dw_notebook_run(_g, _source, _filename):
++    import os, json, hashlib, time
++    _path = '/data/storage/.portal-publish-runs.json'
++    try:
++        with open(_path) as _f: _runs = json.load(_f)
++    except (OSError, ValueError):
++        _runs = {}
++    _runs = {k: v for k, v in _runs.items() if v.get('notebook') != _filename}
++    def _write():
++        with open(_path + '.tmp', 'w') as _f: json.dump(_runs, _f)
++        os.replace(_path + '.tmp', _path)
++    _write()
++    _before = {k: id(v) for k, v in _g.items()}
++    exec(compile(_source, _filename, 'exec'), _g)
++    for _name, _value in list(_g.items()):
++        if not _name.startswith('_') and _before.get(_name) != id(_value):
++            _runs[_name] = {'notebook': _filename, 'sha256': hashlib.sha256(_source.encode()).hexdigest(), 'ran': time.time()}
++    _write()
++try:
++    _dw_notebook_run(globals(), ${JSON.stringify(source)}, ${JSON.stringify(
++      filename
++    )})
++finally:
++    del _dw_notebook_run
++`;
++}

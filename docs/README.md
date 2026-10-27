@@ -8,7 +8,7 @@ architecture, data model, operating modes, persistence and validation limits.
 |---|---|
 | Current services and local review deployment | [Architecture and operations](CURRENT_STATUS.md) |
 | Venues, symbols, workers, conflation, synthetic feeds | [Ingestion](../docker/cryptofeed/INGEST.md) |
-| SSO, users, ACL configuration, apps, Claude/MCP | [Portal](../portal/README.md) |
+| SSO, users, ACL configuration, apps, Claude/MCP | [Portal](../docker/portal/README.md) |
 | Applied-WAL push protocol and access control | [QuestDB plugin](../docker/questdb/plugin/README.md) |
 | Java push into Deephaven | [Deephaven plugin](../docker/deephaven/plugin/README.md) |
 | Partition conversion and retention stages | [Storage policies](../docker/questdb/STORAGE_POLICY.md) |

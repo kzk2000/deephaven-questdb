@@ -125,7 +125,7 @@ coverage, not a complete runtime security qualification.
 Portal chat requires an Anthropic API key. MCP exposes the same notebook and
 execution tools through its OAuth flow. These features have unit coverage;
 a live external Claude session was not part of the recorded stack validation.
-See [portal configuration and workflows](../portal/README.md).
+See [portal configuration and workflows](../docker/portal/README.md).
 
 ## Persistence and lifecycle
 
@@ -177,7 +177,12 @@ development stand-in, not a separate durable backup service. Follow the
 
 The review session intentionally used isolated projects and data. The base review stack and tenant stack use **different QuestDB databases**.
 Both were stopped while validating the repaired `make down` command; their data
-volumes remain. When started, the portal is at `http://dh.localhost:8000/`.
+volumes remain. The later Data Workspace preview validation restarted the tenant
+portal, QuestDB, Traefik, OAuth proxy, and Keycloak/PostgreSQL, plus Alice's personal
+workspace. The base review stack and ingestion were not restarted. The portal is
+at `http://dh.localhost:8000/`; its new overview is at
+`http://dh.localhost:8000/preview/`. Check live container status before relying on
+this snapshot.
 
 | Project | Containers / endpoints | Database data |
 |---|---|---|
@@ -223,7 +228,7 @@ these two review stacks.
 | Browser SSO on Deephaven 42.7 | Own-server access, cross-user denial, admin access, no-group denial and logout passed |
 
 Reproduce the base checks with `make test` and `make pytest`; run portal unit tests
-with `python3 portal/test/test_claude.py`. The storage-policy harness is
+with `python3 docker/portal/test/test_claude.py`. The storage-policy harness is
 `docker/questdb/questdb-patches/test/storage_policy.sh`; it requires the short
 check/retry intervals documented in its header. The opt-in ACL/cold regressions
 in `tests/stack/test_runtime.py` need dedicated configured endpoints. Cold-tier
@@ -241,3 +246,24 @@ The [review report](review-2026-10-26/report.txt),
 [consolidation report](review-2026-10-26/consolidation.txt), and adjacent logs retain
 the evidence and limitations. Historical timing numbers elsewhere are not fresh
 benchmarks or throughput guarantees.
+
+## IDE publishing and portal relocation (2026-10-26)
+
+Portal code, configuration, frontend, and tests now live in `docker/portal/`.
+Compose, setup scripts, Make targets, and active documentation use that location.
+The portal image serves a version-pinned Deephaven UI patch with a top-right
+Publish button on rendered dashboard tabs. Save and Run the source notebook,
+select its dashboard tab, then Publish → Run preview → Publish version. Full
+notebook execution records source provenance so notebook and app name can be
+filled automatically. Preview runs in a separate private app server; promotion
+uses the exact previewed source and briefly restarts the published app.
+
+Validation: 27 Python tests, 8 frontend browser tests, frontend production build,
+and patched upstream TypeScript checks passed. The live native IDE flow opened
+`portal_publish_demo.py` from File Explorer, ran it, automatically selected the
+existing app, rendered the fresh preview, and published `synthetic-market-demo`
+version 4. Personal workspaces were not restarted. See
+[patch and live-test instructions](../docker/portal/ide-patch/README.md).
+The published v4 server is healthy. Browser inspection verified two charts, each
+with three 120-point series; Alice can view the shared app, Alice receives 403
+for Ops's IDE, and an administrator opening Alice's IDE cannot publish from it.

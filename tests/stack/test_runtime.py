@@ -2,7 +2,7 @@
 
 QDB_REVIEW_ACL_URL=http://localhost:29000 QDB_REVIEW_ILP_PORT=29009
 QDB_REVIEW_COLD_URL=http://localhost:19000 python -m unittest discover -s tests/stack -v
-The ACL node uses the test-only credentials below and portal/conf/acl.conf.
+The ACL node uses the test-only credentials below and docker/portal/conf/acl.conf.
 Never point the cold node at a production database: its tests exercise retention.
 """
 import base64

@@ -1,8 +1,8 @@
 #!/bin/bash
 # One-time setup for multi-tenant mode: secrets in .env, images, start, first admin user.
-#   portal/setup.sh            then open http://dh.localhost:8000
+#   docker/portal/setup.sh            then open http://dh.localhost:8000
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 rand() { python3 -c "import secrets;print(secrets.token_urlsafe(${1:-32}))"; }
 touch .env
 add() { grep -q "^$1=" .env || { echo "$1=$2" >> .env; echo "  .env: $1 set"; }; }
@@ -20,7 +20,7 @@ add KEYCLOAK_DB_PASSWORD "$(rand)"
 add QDB_SSO_SSL_REQUIRED none
 set -a; . ./.env; set +a
 # ingest service account: admin, because cryptofeed also creates its tables and views
-add CRYPTOFEED_TOKEN "$(QDB_JWT_SECRET=$QDB_JWT_SECRET python3 portal/portal.py mint cryptofeed admin 3650)"
+add CRYPTOFEED_TOKEN "$(QDB_JWT_SECRET=$QDB_JWT_SECRET python3 docker/portal/portal.py mint cryptofeed admin 3650)"
 chmod 600 .env
 C="docker compose -f docker-compose.yml -f docker-compose.tenants.yml"
 docker compose build deephaven            # the per-user server image (deephaven-qdb:42.7)
@@ -38,7 +38,7 @@ if [[ ",${COMPOSE_PROFILES:-}," == *",keycloak,"* ]]; then
   if [ -z "$(docker exec keycloak /opt/keycloak/bin/kcadm.sh get users -r qdb -q briefRepresentation=true --fields username --format csv --noquotes 2>/dev/null)" ]; then
     echo "First user (an administrator):"
     read -rp "user name: " U
-    portal/sso-user.sh add "$U" admin
+    docker/portal/sso-user.sh add "$U" admin
   fi
 fi
-echo "Ready: ${QDB_PORTAL_URL:-http://dh.localhost:8000}   (add users: portal/sso-user.sh add <user> <groups>)"
+echo "Ready: ${QDB_PORTAL_URL:-http://dh.localhost:8000}   (add users: docker/portal/sso-user.sh add <user> <groups>)"

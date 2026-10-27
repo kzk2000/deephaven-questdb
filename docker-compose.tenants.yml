@@ -1,5 +1,5 @@
 # Multi-tenant mode: single sign-on, one Deephaven server per user, QuestDB access control.
-#   portal/setup.sh          # once: secrets in .env, images, first admin user
+#   docker/portal/setup.sh          # once: secrets in .env, images, first admin user
 #   make tenants-up          # = docker compose -f docker-compose.yml -f docker-compose.tenants.yml up -d
 #   open http://dh.localhost:8000  ->  sign in  ->  your server at http://<user>.dh.localhost:8000
 #
@@ -9,20 +9,20 @@
 #                             └─ keycloak.<domain>   ─▶ keycloak (profile "keycloak": the bundled IdP)
 #
 # Identity provider: Keycloak (COMPOSE_PROFILES=keycloak in .env, the default) or any OIDC
-# provider such as Okta: drop the profile and set the QDB_OIDC_* variables (portal/README.md).
-# QuestDB checks every read against portal/conf/acl.conf, using the IdP group names minus the
+# provider such as Okta: drop the profile and set the QDB_OIDC_* variables (docker/portal/README.md).
+# QuestDB checks every read against docker/portal/conf/acl.conf, using the IdP group names minus the
 # "qdb-" prefix (qdb-quant -> group:quant). *.localhost needs no DNS on this machine; a real
-# domain needs a wildcard DNS record pointing at this host, and TLS (portal/README.md).
+# domain needs a wildcard DNS record pointing at this host, and TLS (docker/portal/README.md).
 
 services:
   questdb:
     environment:
-      QDB_ACL_JWT_HS256_SECRET: ${QDB_JWT_SECRET:?run portal/setup.sh}
+      QDB_ACL_JWT_HS256_SECRET: ${QDB_JWT_SECRET:?run docker/portal/setup.sh}
       QDB_ACL_GRANTS_FILE: /etc/qdb-acl/acl.conf
       QDB_HTTP_USER: admin
-      QDB_HTTP_PASSWORD: ${QDB_ADMIN_PASSWORD:?run portal/setup.sh}
+      QDB_HTTP_PASSWORD: ${QDB_ADMIN_PASSWORD:?run docker/portal/setup.sh}
       QDB_PG_USER: admin
-      QDB_PG_PASSWORD: ${QDB_ADMIN_PASSWORD:?run portal/setup.sh}
+      QDB_PG_PASSWORD: ${QDB_ADMIN_PASSWORD:?run docker/portal/setup.sh}
       QDB_PG_READONLY_USER_ENABLED: "false"
       QDB_LINE_TCP_ENABLED: "false"
       QDB_ACL_ILP_TCP_TRUSTED: "false"
@@ -31,11 +31,11 @@ services:
       - "127.0.0.1:9000:9000"
       - "127.0.0.1:9010:9010"
     volumes:
-      - ./portal/conf:/etc/qdb-acl:ro
+      - ./docker/portal/conf:/etc/qdb-acl:ro
 
   cryptofeed:
     environment:
-      QUESTDB_TOKEN: ${CRYPTOFEED_TOKEN:?run portal/setup.sh}
+      QUESTDB_TOKEN: ${CRYPTOFEED_TOKEN:?run docker/portal/setup.sh}
 
   deephaven:
     profiles: ["shared-dh"]
@@ -59,13 +59,13 @@ services:
 
   portal:
     container_name: portal
-    build: ./portal
+    build: ./docker/portal
     image: qdb-portal:latest
     environment:
       PORTAL_AUTH: proxy
-      PORTAL_PROXY_SECRET: ${PORTAL_PROXY_SECRET:?run portal/setup.sh}
-      PORTAL_SECRET: ${PORTAL_SECRET:?run portal/setup.sh}
-      QDB_JWT_SECRET: ${QDB_JWT_SECRET:?run portal/setup.sh}
+      PORTAL_PROXY_SECRET: ${PORTAL_PROXY_SECRET:?run docker/portal/setup.sh}
+      PORTAL_SECRET: ${PORTAL_SECRET:?run docker/portal/setup.sh}
+      QDB_JWT_SECRET: ${QDB_JWT_SECRET:?run docker/portal/setup.sh}
       PORTAL_GROUP_PREFIX: ${PORTAL_GROUP_PREFIX:-qdb-}
       # memory:cpus per QuestDB group; a user gets the largest of their groups (else the defaults)
       PORTAL_GROUP_LIMITS: ${PORTAL_GROUP_LIMITS:-admin=8g:2,quant=16g:4,research=8g:2}
@@ -112,6 +112,14 @@ services:
       - traefik.http.routers.qdb-portal.middlewares=qdb-portal-auth@docker
       - traefik.http.routers.qdb-portal.service=qdb-portal
       - traefik.http.services.qdb-portal.loadbalancer.server.port=8080
+      # Serve the version-pinned IDE toolbar integration on personal workspace origins.
+      # RPC, JS API, and plugin requests still go to each user's Deephaven server.
+      - traefik.http.routers.qdb-ide.rule=HostRegexp(`^[a-z][a-z0-9_.-]*\.${PORTAL_DOMAIN:-dh.localhost}$$`) && !HostRegexp(`^app-.*`) && PathPrefix(`/ide/`)
+      - traefik.http.routers.qdb-ide.entrypoints=${PORTAL_TRAEFIK_ENTRYPOINT:-web}
+      - traefik.http.routers.qdb-ide.priority=100
+      - traefik.http.routers.qdb-ide.middlewares=qdb-ide-auth@docker
+      - traefik.http.routers.qdb-ide.service=qdb-portal
+      - traefik.http.middlewares.qdb-ide-auth.chain.middlewares=qdb-strip,qdb-oidc,qdb-secret,qdb-owner
       # MCP + OAuth token endpoints: bearer tokens, no single sign-on in front (Claude's servers call it)
       - traefik.http.routers.qdb-mcp.rule=Host(`mcp.${PORTAL_DOMAIN:-dh.localhost}`)
       - traefik.http.routers.qdb-mcp.entrypoints=${PORTAL_TRAEFIK_ENTRYPOINT:-web}
@@ -137,7 +145,7 @@ services:
       OAUTH2_PROXY_PROVIDER: oidc
       OAUTH2_PROXY_PROVIDER_DISPLAY_NAME: Deephaven on QuestDB
       OAUTH2_PROXY_CLIENT_ID: ${QDB_OIDC_CLIENT_ID:-qdb-portal}
-      OAUTH2_PROXY_CLIENT_SECRET: ${QDB_OIDC_CLIENT_SECRET:?run portal/setup.sh}
+      OAUTH2_PROXY_CLIENT_SECRET: ${QDB_OIDC_CLIENT_SECRET:?run docker/portal/setup.sh}
       OAUTH2_PROXY_CODE_CHALLENGE_METHOD: S256
       OAUTH2_PROXY_SCOPE: ${QDB_OIDC_SCOPE:-openid profile email}
       # Keycloak defaults: the browser-facing issuer, with the token and key endpoints called on
@@ -157,7 +165,7 @@ services:
       OAUTH2_PROXY_UPSTREAMS: static://202
       OAUTH2_PROXY_SET_XAUTHREQUEST: "true"
       OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
-      OAUTH2_PROXY_COOKIE_SECRET: ${OAUTH2_PROXY_COOKIE_SECRET:?run portal/setup.sh}
+      OAUTH2_PROXY_COOKIE_SECRET: ${OAUTH2_PROXY_COOKIE_SECRET:?run docker/portal/setup.sh}
       OAUTH2_PROXY_COOKIE_NAME: _qdb_sso
       OAUTH2_PROXY_COOKIE_DOMAINS: .${PORTAL_DOMAIN:-dh.localhost}
       OAUTH2_PROXY_WHITELIST_DOMAINS: .${PORTAL_DOMAIN:-dh.localhost}:*,${PORTAL_DOMAIN:-dh.localhost}:*
@@ -182,7 +190,7 @@ services:
       - traefik.http.middlewares.qdb-oidc.forwardauth.trustForwardHeader=true
       - traefik.http.middlewares.qdb-oidc.forwardauth.authResponseHeaders=X-Auth-Request-User,X-Auth-Request-Preferred-Username,X-Auth-Request-Email,X-Auth-Request-Groups
       # 3. proof for the portal that the identity came through this chain
-      - traefik.http.middlewares.qdb-secret.headers.customrequestheaders.X-Qdb-Proxy-Secret=${PORTAL_PROXY_SECRET:?run portal/setup.sh}
+      - traefik.http.middlewares.qdb-secret.headers.customrequestheaders.X-Qdb-Proxy-Secret=${PORTAL_PROXY_SECRET:?run docker/portal/setup.sh}
       # 4. user servers: owner (or admin) only; the proof is not passed on to the server
       - traefik.http.middlewares.qdb-owner.forwardauth.address=http://portal:8080/authz
       - traefik.http.middlewares.qdb-unsecret.headers.customrequestheaders.X-Qdb-Proxy-Secret=
@@ -198,22 +206,22 @@ services:
     command: ["start", "--import-realm"]
     environment:
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
-      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?run portal/setup.sh}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:?run docker/portal/setup.sh}
       KC_DB: postgres
       KC_DB_URL: jdbc:postgresql://keycloak-db:5432/keycloak
       KC_DB_USERNAME: keycloak
-      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?run portal/setup.sh}
+      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?run docker/portal/setup.sh}
       KC_HOSTNAME: ${QDB_SSO_URL:-http://keycloak.dh.localhost:8000}
       KC_HTTP_ENABLED: "true"
       KC_PROXY_HEADERS: xforwarded
       KC_HEALTH_ENABLED: "true"
-      # placeholders in portal/keycloak/qdb-realm.json (imported once, on first start)
-      QDB_OIDC_CLIENT_SECRET: ${QDB_OIDC_CLIENT_SECRET:?run portal/setup.sh}
+      # placeholders in docker/portal/keycloak/qdb-realm.json (imported once, on first start)
+      QDB_OIDC_CLIENT_SECRET: ${QDB_OIDC_CLIENT_SECRET:?run docker/portal/setup.sh}
       QDB_AUTH_URL: ${QDB_AUTH_URL:-http://auth.dh.localhost:8000}
       QDB_PORTAL_URL: ${QDB_PORTAL_URL:-http://dh.localhost:8000}
       QDB_SSO_SSL_REQUIRED: ${QDB_SSO_SSL_REQUIRED:-none}   # "all" behind TLS
     volumes:
-      - ./portal/keycloak:/opt/keycloak/data/import:ro
+      - ./docker/portal/keycloak:/opt/keycloak/data/import:ro
     labels:
       - traefik.enable=true
       - traefik.http.routers.qdb-sso.rule=Host(`keycloak.${PORTAL_DOMAIN:-dh.localhost}`)
@@ -232,7 +240,7 @@ services:
     environment:
       POSTGRES_DB: keycloak
       POSTGRES_USER: keycloak
-      POSTGRES_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?run portal/setup.sh}
+      POSTGRES_PASSWORD: ${KEYCLOAK_DB_PASSWORD:?run docker/portal/setup.sh}
     volumes:
       - keycloak-db:/var/lib/postgresql/data
     healthcheck:

@@ -55,6 +55,8 @@ import dhexec  # noqa: E402
 import mcpserver  # noqa: E402
 import oauth as oauth_mod  # noqa: E402
 import tools  # noqa: E402
+import preview  # noqa: E402
+import publishing  # noqa: E402
 
 
 def _env(name, default=None):
@@ -147,7 +149,7 @@ class Config:
         if self.auth == "proxy" and len(self.proxy_secret) < 16:
             sys.exit("PORTAL_AUTH=proxy needs PORTAL_PROXY_SECRET (16+ characters, the same value Traefik sends)")
         if len(self.secret) < 16 or len(self.jwt_secret) < 16:
-            sys.exit("PORTAL_SECRET and QDB_JWT_SECRET must be set (16+ characters); run portal/setup.sh")
+            sys.exit("PORTAL_SECRET and QDB_JWT_SECRET must be set (16+ characters); run docker/portal/setup.sh")
 
 
 # ------------------------------------------------------------------------------- crypto
@@ -589,7 +591,7 @@ class Servers:
             self.docker.call("POST", f"/containers/create?name={self.name(u.name)}", body)
         except DockerError as e:
             if e.status == 404 and "image" in str(e).lower():
-                raise DockerError(404, f"image {self.cfg.image} not found: build it (portal/setup.sh)") from e
+                raise DockerError(404, f"image {self.cfg.image} not found: build it (docker/portal/setup.sh)") from e
             raise
         print(f"created server for {u.name} ({mem >> 20} MiB, {cpus:g} cpu)", flush=True)
 
@@ -732,12 +734,15 @@ class Handler(BaseHTTPRequestHandler):
     app = None  # set by main
 
     # -- helpers
-    def _send(self, code, body, ctype="text/html; charset=utf-8", headers=()):
+    def _send(self, code, body, ctype="text/html; charset=utf-8", headers=(), frame_origin=None):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Frame-Options", "DENY")
+        if frame_origin:
+            self.send_header("Content-Security-Policy", f"frame-ancestors 'self' {frame_origin}")
+        else:
+            self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         for k, v in headers:
             self.send_header(k, v)
@@ -829,6 +834,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._home(user)
         else:
             user = self._session_user()
+        if preview.get(self, path, user, login_page):
+            return
+        if publishing.get(self, path, user, login_page):
+            return
         if self._extra_get(path, user):
             return
         if path in ("/", "/login"):
@@ -867,7 +876,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(500, login_page(f"Could not start your server: {e}"))
             if self.app.apps is not None:
                 self.app.apps.unblock(user)
-            to = nxt if nxt.startswith("/oauth/authorize?") or nxt in ("/chat", "/connect", "/apps") else "/"
+            to = nxt if nxt.startswith("/oauth/authorize?") or nxt in ("/chat", "/connect", "/apps", "/preview/") else "/"
             return self._redirect(to, [("Set-Cookie", self.app.session_cookie(user))])
         user = self._session_user()
         if not user:
@@ -957,6 +966,10 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _extra_post(self, path, user):
+        if publishing.post(self, path, user):
+            return True
+        if preview.post(self, path, user):
+            return True
         if path == "/oauth/authorize":
             self._authorize_decision(user)
             return True
@@ -1098,18 +1111,19 @@ You can revoke it at any time on the <a href="/connect">Connect Claude</a> page.
         return self._redirect(oauth.issue_code(user, client, p))
 
     # -- published apps ------------------------------------------------------------------------------
-    def _apps_catalog(self, user, msg=""):
+    def _apps_catalog(self, user, msg="", publish_name=""):
         apps = self.app.apps
         sums = [apps.summary(user, n) for n in apps.visible(user)]
         u = self.app.users.get(user)
         can = u is not None and (not self.app.cfg.apps_groups or u.is_admin
                                  or bool(set(u.groups) & set(self.app.cfg.apps_groups)))
-        return self._send(200, apps_ui.catalog_page(user, sums, can, msg, chat=self.app.chat.enabled))
+        return self._send(200, apps_ui.catalog_page(user, sums, can, msg, chat=self.app.chat.enabled,
+                                                  publish_name=publish_name))
 
     def _apps_get(self, path, user):
         apps = self.app.apps
         if path == "/apps":
-            return self._apps_catalog(user, self._query().get("msg", ""))
+            return self._apps_catalog(user, self._query().get("msg", ""), self._query().get("publish", ""))
         parts = path.split("/")[2:]
         name = parts[0]
         if not apps.can_view(user, name):
@@ -1137,7 +1151,8 @@ You can revoke it at any time on the <a href="/connect">Connect Claude</a> page.
                "state": st["state"], "stateLabel": apps_ui._state_label(st), "fields": st.get("fields", []),
                "origin": origin, "psk": st.get("psk") if st["state"] == "running" else None, "message": msg,
                "error": st.get("error") if apps.can_manage(user, name) else None}
-        return self._send(200, apps_ui.viewer_page(cfg))
+        return self._send(200, apps_ui.viewer_page(cfg),
+                          frame_origin=self.app.servers.origin(user) if a.get("preview") else None)
 
     def _apps_post(self, path, user):
         apps = self.app.apps

@@ -1,4 +1,4 @@
-"""Unit tests for the Claude integration (no Docker, no network): python3 portal/test/test_claude.py"""
+"""Unit tests for the Claude integration (no Docker, no network): python3 docker/portal/test/test_claude.py"""
 
 import base64
 import hashlib
@@ -141,6 +141,27 @@ class ChatTest(unittest.TestCase):
 
 
 class AppsTest(unittest.TestCase):
+    def test_ready_receipt_waits_for_container_health(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as directory:
+            container = {"Id": "container-1", "Config": {"Labels": {}},
+                         "State": {"Running": True, "StartedAt": "now", "Health": {"Status": "starting"}}}
+            docker = SimpleNamespace(inspect=Mock(return_value=container))
+            registry = apps.Apps(SimpleNamespace(docker=docker), SimpleNamespace(apps_dir=directory), None)
+            registry.db["desk"] = {"owner": "alice"}
+            receipt = {"ok": True, "fields": [{"name": "chart", "kind": "figure"}]}
+            registry._status_cache["desk"] = (("container-1", "now"), receipt)
+            self.assertEqual(registry.status("desk")["state"], "starting")
+            container["State"]["Health"]["Status"] = "healthy"
+            self.assertEqual(registry.status("desk")["state"], "running")
+            container["State"]["Health"]["Status"] = "unhealthy"
+            self.assertEqual(registry.status("desk")["state"], "error")
+            # Surface real notebook failures even while health is still starting.
+            container["State"]["Health"]["Status"] = "starting"
+            receipt.update(ok=False, error="notebook failed")
+            self.assertEqual(registry.status("desk")["error"], "notebook failed")
+
     def test_viewer_change_stops_old_key_before_deploy(self):
         from types import SimpleNamespace
         from unittest.mock import Mock

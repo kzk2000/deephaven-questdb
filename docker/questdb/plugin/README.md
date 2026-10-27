@@ -98,7 +98,7 @@ QuestDB it runs in). Outside Docker:
    or it bypasses grants. Releases that add `isTableVisible` / `getSelectCacheScope` pick up the
    overrides in `AclSecurityContext` (enabled in QuestDB 10.1.0).
 5. Re-run the checks: exactness (`test/`, `docker/cryptofeed/tests/unit/test_hybrid_core.py`), and the access matrix from
-   `portal/README.md` (allowed, denied, revoke mid-stream, token expiry).
+   `docker/portal/README.md` (allowed, denied, revoke mid-stream, token expiry).
 
 ## Run
 

@@ -193,6 +193,8 @@ class Apps:
             return False
         if user == a["owner"] or u.is_admin:
             return True
+        if a.get("preview"):
+            return False
         for v in a.get("viewers", []):
             if v == "all" or v == f"user:{user}" or (v.startswith("group:") and v[6:] in u.groups):
                 return True
@@ -211,11 +213,11 @@ class Apps:
         return self.db[name]
 
     def visible(self, user):
-        return [n for n in sorted(self.db) if self.can_view(user, n)]
+        return [n for n in sorted(self.db) if not self.db[n].get("preview") and self.can_view(user, n)]
 
     # ---------------------------------------------------------------- publish & versions
     def publish(self, user, name, notebook, title=None, description=None, viewers=None, fields=None,
-                include=(), notes=None):
+                include=(), notes=None, *, _snapshot=None, _preview_for=None, expected_hash=None):
         if not APP_RE.match(name or ""):
             raise ToolError("app name: 3-32 characters, lower case letters, digits and '-', starting with a letter")
         u = self.app.users.get(user)
@@ -227,14 +229,16 @@ class Apps:
             a = self.db.get(name)
             if a is not None and not self.can_manage(user, name):
                 raise ToolError(f"the name {name} is taken (by {a['owner']}); pick another")
-            if a is None and sum(1 for x in self.db.values() if x["owner"] == user) >= self.cfg.apps_per_user:
+            if a is None and _preview_for is None and sum(1 for x in self.db.values() if x["owner"] == user and not x.get("preview")) >= self.cfg.apps_per_user:
                 raise ToolError(f"you already have {self.cfg.apps_per_user} apps; delete one first")
         store = self.app.notebooks
         nb = tools.norm_path(notebook, write=True)
-        src = store.read(user, nb)
+        src = _snapshot["source"] if _snapshot is not None else store.read(user, nb)
         if src is None:
             raise ToolError(f"no notebook {nb}")
-        libs = {}
+        if expected_hash and hashlib.sha256(src.encode()).hexdigest() != expected_hash:
+            raise ToolError("The saved source differs from the version you ran. Save and run the whole notebook again.")
+        libs = dict(_snapshot["libs"]) if _snapshot is not None else {}
         for p in include or []:
             rel = tools.norm_path(p, write=True)
             text = store.read(user, rel)
@@ -253,11 +257,16 @@ class Apps:
                 raise ToolError("you have no data access (no qdb-* group)")
             if a is not None and not self.can_manage(user, name):
                 raise ToolError(f"the name {name} is taken (by {a['owner']}); pick another")
-            if a is None and sum(1 for x in self.db.values() if x["owner"] == user) >= self.cfg.apps_per_user:
+            if a is None and _preview_for is None and sum(1 for x in self.db.values() if x["owner"] == user and not x.get("preview")) >= self.cfg.apps_per_user:
                 raise ToolError(f"you already have {self.cfg.apps_per_user} apps; delete one first")
             if a is None:
                 a = {"name": name, "owner": user, "created": time.time(), "viewers": [], "versions": [],
                      "title": name, "description": "", "desired": "running"}
+            if _preview_for is not None:
+                if sum(1 for x in self.db.values() if x["owner"] == user and x.get("preview")) >= 2:
+                    raise ToolError("Two previews are already active. Discard one before starting another.")
+                a["preview"] = _preview_for
+                a["expires"] = time.time() + 1800
             if viewers is not None:
                 a["viewers"] = parse_viewers(viewers)
             if title is not None:
@@ -507,6 +516,13 @@ class Apps:
             return {**out, "state": "starting"}
         if not rs.get("ok"):
             return {**out, "state": "error", "error": rs.get("error"), "fields": rs.get("fields", [])}
+        # Traefik excludes containers until their Docker health check passes.
+        # The notebook can finish before that, so its receipt alone is not readiness.
+        health = (st.get("Health") or {}).get("Status")
+        if health == "starting":
+            return {**out, "state": "starting"}
+        if health == "unhealthy":
+            return {**out, "state": "error", "error": "The app server failed its health check."}
         return {**out, "state": "running", "fields": rs.get("fields", [])}
 
     def logs(self, name, lines=200):
@@ -533,6 +549,9 @@ class Apps:
         now = time.time()
         for name, a in list(self.db.items()):
             try:
+                if a.get("preview") and now > a.get("expires", 0):
+                    self.delete(name)
+                    continue
                 if a.get("desired") != "running":
                     continue
                 u = self.app.users.get(a["owner"])

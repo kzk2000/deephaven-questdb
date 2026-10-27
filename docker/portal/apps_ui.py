@@ -42,10 +42,11 @@ def _ts(t):
     return time.strftime("%Y-%m-%d %H:%M", time.gmtime(t)) + " UTC" if t else ""
 
 
-def catalog_page(user, summaries, can_publish, msg="", chat=False):
+def catalog_page(user, summaries, can_publish, msg="", chat=False, publish_name=""):
     e = html.escape
     mine = [s for s in summaries if s["owner"] == user]
     shared = [s for s in summaries if s["owner"] != user]
+    selected = next((s for s in mine if s["name"] == publish_name), None) if can_publish else None
 
     def card(s):
         st = s["status"]
@@ -59,6 +60,8 @@ def catalog_page(user, summaries, can_publish, msg="", chat=False):
             out.append(f'<a class="btn primary" href="/apps/{e(s["name"])}">Open</a>')
         if s["can_manage"]:
             n = e(s["name"])
+            if can_publish and s["owner"] == user:
+                out.append(f'<a class="btn" href="/apps?publish={n}#publish">Publish update</a>')
             for action, label in (("restart", "Restart"), ("stop", "Stop")) if st["state"] not in ("stopped", "absent") \
                     else (("start", "Start"),):
                 out.append(f'<form method="post" action="/apps/{n}/{action}"><button class="btn">{label}</button></form>')
@@ -84,12 +87,21 @@ def catalog_page(user, summaries, can_publish, msg="", chat=False):
 
     publish = ""
     if can_publish:
-        publish = """<details><summary>Publish a notebook</summary><form method="post" action="/apps/publish" class="row">
-<input name="name" placeholder="name, e.g. btc-desk" required pattern="[a-z][a-z0-9-]{1,30}[a-z0-9]">
-<input name="notebook" placeholder="notebook, e.g. desk.py" required>
-<input name="title" placeholder="title (optional)">
-<input name="viewers" placeholder="viewers: group:quant, all">
+        values = selected or {}
+        name = e(values.get("name") or "")
+        notebook = e(values.get("notebook") or "")
+        title = e(values.get("title") or "")
+        viewers = e(", ".join(values.get("viewers") or []))
+        heading = "Publish an update" if selected else "Publish a notebook"
+        publish = f"""<details id="publish"{' open' if selected else ''}><summary>{heading}</summary>
+<form method="post" action="/apps/publish" class="row">
+<input name="name" aria-label="App name" value="{name}" placeholder="name, e.g. btc-desk" required pattern="[a-z][a-z0-9-]{{1,30}}[a-z0-9]">
+<input name="notebook" aria-label="Notebook file" value="{notebook}" placeholder="notebook, e.g. desk.py" required>
+<input name="title" aria-label="App title" value="{title}" placeholder="title (optional)">
+<input name="viewers" aria-label="Viewers" value="{viewers}" placeholder="viewers: group:quant, all">
 <button class="btn primary">Publish</button></form>
+""" + ('<p class="meta">Publishing creates a new version from your saved notebook. '
+       '<a href="/apps#publish">Publish a different notebook</a></p>' if selected else '') + """
 <div class="meta">The notebook runs in its own always-on server with your QuestDB access; viewers see its top-level
 tables, figures and ui components, and cannot run code.""" + (" Or ask Claude in the chat: \"publish my desk notebook "
                                                              "as btc-desk for group quant\"." if chat else "") + \

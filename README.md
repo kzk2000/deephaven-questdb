@@ -76,8 +76,8 @@ Java/Python initialization; use service logs and health status rather than a fix
 For a new tenant installation:
 
 ```bash
-portal/setup.sh                  # writes .env secrets, builds, starts, creates first admin
-portal/sso-user.sh add alice quant
+docker/portal/setup.sh                  # writes .env secrets, builds, starts, creates first admin
+docker/portal/sso-user.sh add alice quant
 ```
 
 Open **http://dh.localhost:8000/**, sign in, and select **Open Deephaven**. Personal
@@ -86,7 +86,7 @@ portal password: setup/user creation establishes the credentials.
 
 The tenant configuration enables QuestDB ACLs, disables anonymous TCP ILP, and
 binds database endpoints to localhost. `qdb-*` identity-provider groups map to
-[ACL grants](portal/conf/acl.conf). The shared anonymous Deephaven service is not
+[ACL grants](docker/portal/conf/acl.conf). The shared anonymous Deephaven service is not
 started in tenant mode unless the `shared-dh` profile is enabled.
 
 ```bash
@@ -94,7 +94,7 @@ make tenants-up
 make tenants-down               # same checkout-scoped shutdown as make down; keeps volumes
 ```
 
-See the [portal guide](portal/README.md) for OIDC, users, TLS, app publishing,
+See the [portal guide](docker/portal/README.md) for OIDC, users, TLS, app publishing,
 Claude chat and MCP. **For the already-running review installation on this
 machine**, use the separate project commands in
 [Current local deployment](docs/CURRENT_STATUS.md#current-local-deployment);
@@ -136,7 +136,7 @@ quotes = push_table('quotes', symbols=['BTC-USD'], capacity=200_000)
 | `make down`, `make tenants-down` | Stop all Compose projects from this checkout, including personal/app containers; retain data |
 | `make ps`, `make logs`, `make test` | Base status, logs and health/data checks |
 | `make pytest` | Pinned Python suite; some tests need a running QuestDB |
-| `python3 portal/test/test_claude.py` | Portal tools, OAuth, app and MCP unit tests |
+| `python3 docker/portal/test/test_claude.py` | Portal tools, OAuth, app and MCP unit tests |
 | `make cold-up`, `make cold-down` | Base stack with the optional cold-storage overlay |
 
 For a routine image update, use `make build && make up`. **`make rebuild` runs
@@ -161,7 +161,7 @@ blanket production-readiness claim.
 - [Documentation index](docs/README.md)
 - [Architecture, deployment and current validation](docs/CURRENT_STATUS.md)
 - [Ingestion and scaling](docker/cryptofeed/INGEST.md)
-- [Portal, published apps and Claude/MCP](portal/README.md)
+- [Portal, published apps and Claude/MCP](docker/portal/README.md)
 - [QuestDB pubsub / ACL plugin](docker/questdb/plugin/README.md)
 - [Deephaven Java plugin](docker/deephaven/plugin/README.md)
 - [Storage policies](docker/questdb/STORAGE_POLICY.md) and [cold storage](docker/questdb/COLD_STORAGE.md)

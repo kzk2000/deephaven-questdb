@@ -23,5 +23,11 @@ data/questdb/
 data/questdb/*
 !data/questdb/.gitkeep
 
-portal/users.conf
+docker/portal/users.conf
 .env
+
+# Portal frontend build and browser test output
+docker/portal/frontend/node_modules/
+docker/portal/frontend/dist/
+docker/portal/frontend/test-results/
+docker/portal/frontend/playwright-report/

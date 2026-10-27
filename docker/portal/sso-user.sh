@@ -1,14 +1,14 @@
 #!/bin/bash
 # Users in the bundled Keycloak (realm "qdb"); groups are QuestDB group names (quant -> qdb-quant).
-#   portal/sso-user.sh add <user> <group,group> [email]   create, or update password + groups
-#   portal/sso-user.sh disable <user>                      cannot sign in any more; Keycloak
+#   docker/portal/sso-user.sh add <user> <group,group> [email]   create, or update password + groups
+#   docker/portal/sso-user.sh disable <user>                      cannot sign in any more; Keycloak
 #                                                          sessions end, the server stops, an
 #                                                          open browser loses access within 5 min
-#   portal/sso-user.sh list
+#   docker/portal/sso-user.sh list
 # Password: asked for, or SSO_PASSWORD. The same works in the admin console:
 # ${QDB_SSO_URL:-http://keycloak.dh.localhost:8000}/admin  (user "admin", KEYCLOAK_ADMIN_PASSWORD in .env).
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/../.."
 set -a; . ./.env; set +a
 PREFIX=${PORTAL_GROUP_PREFIX:-qdb-}
 kc() { docker exec -i keycloak /opt/keycloak/bin/kcadm.sh "$@"; }

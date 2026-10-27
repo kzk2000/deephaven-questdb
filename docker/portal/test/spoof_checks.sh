@@ -1,5 +1,5 @@
 #!/bin/bash
-# Identity-header spoofing checks against a running tenants stack. Usage: portal/test/spoof_checks.sh alice
+# Identity-header spoofing checks against a running tenants stack. Usage: docker/portal/test/spoof_checks.sh alice
 set -u
 U=${1:-alice}; HERE=$(dirname "$0")
 CK=$(python3 "$HERE/sso_cookie.py" "$U" | tail -1)

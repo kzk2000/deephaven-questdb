@@ -2,7 +2,7 @@
 
 Needs the tenants stack with the bundled Keycloak and these users (password = name + "pw"):
   ops (admin), alice (quant), bob (research), eve (marketing), mallory (no qdb-* group; create
-  it in the Keycloak console). Usage: python3 portal/test/e2e_sso.py <screenshot dir>
+  it in the Keycloak console). Usage: python3 docker/portal/test/e2e_sso.py <screenshot dir>
 """
 import json, os, re, sys
 from playwright.sync_api import sync_playwright

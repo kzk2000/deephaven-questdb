@@ -1,8 +1,8 @@
 # Multi-tenant mode: single sign-on, a Deephaven server per user
 
 The current custom images are `questdb-pubsub:10.1.0` and `deephaven-qdb:42.7`.
-See [current architecture and validation](../docs/CURRENT_STATUS.md) for the complete
-stack and known gaps. The [local review deployment](../docs/CURRENT_STATUS.md#current-local-deployment)
+See [current architecture and validation](../../docs/CURRENT_STATUS.md) for the complete
+stack and known gaps. The [local review deployment](../../docs/CURRENT_STATUS.md#current-local-deployment)
 uses separate Compose overrides; the commands here describe a normal installation.
 
 ```
@@ -33,10 +33,10 @@ portal ─Docker API─▶ dh-<user> (Deephaven + qdb plugin) ─token─▶ Que
 ## Run
 
 ```bash
-portal/setup.sh                      # secrets in .env, images, start, first admin user
+docker/portal/setup.sh                      # secrets in .env, images, start, first admin user
 open http://dh.localhost:8000        # sign in -> your server at http://<you>.dh.localhost:8000
-portal/sso-user.sh add alice quant   # more users: <user> <group,group> [email]
-portal/sso-user.sh disable alice     # offboard
+docker/portal/sso-user.sh add alice quant   # more users: <user> <group,group> [email]
+docker/portal/sso-user.sh disable alice     # offboard
 make tenants-up                     # later start
 make tenants-down                   # stop all deployments from this checkout; retain volumes
 ```
@@ -148,7 +148,7 @@ in the portal. One tool registry (`tools.py`) serves both entry points:
 - Not exposed: other users' servers or files, admin actions, QuestDB writes. Code Claude runs has the same
   power as code the user types in the Code Studio (the user's own container and grants), and every tool call
   is logged (`tool <chat|mcp> <user> <tool> ...`).
-- Tests: `python3 portal/test/test_claude.py` (OAuth, MCP protocol, tools, chat; no Docker).
+- Tests: `python3 docker/portal/test/test_claude.py` (OAuth, MCP protocol, tools, chat; no Docker).
 
 ## Published apps (persistent queries for Community)
 
@@ -206,4 +206,85 @@ own server opens, others' 403, admin opens all, no-group user gets "no access"; 
 reads inside the servers (quant all, research `trades` only, marketing nothing); forged identity
 headers ignored from outside and refused from inside the Docker network; group added in
 Keycloak → new token in the running server; `disable` → sign-in refused, server stopped;
-sign-out ends access. Scripts: `portal/test/`.
+sign-out ends access. Scripts: `docker/portal/test/`.
+
+## Data Workspace preview
+
+The new React + TypeScript overview is available at `/preview/` behind the same
+sign-in as the existing portal. It includes real workspace status and start/open
+actions, an authorized app list, search, list/grid views, browser-local favorites
+and recents, and light/dark themes. The existing home remains at `/`.
+
+The portal image builds the frontend automatically. When running Python directly,
+build `docker/portal/frontend` first. See [frontend setup and scope](frontend/README.md).
+
+### Synthetic publishing walkthrough
+
+A self-contained example is in
+[`portal_publish_demo.py`](../../data/deephaven/notebooks/examples/portal_publish_demo.py).
+It produces 360 fabricated observations for ALPHA/BETA/GAMMA, a three-row summary,
+two charts, and a `deephaven.ui` dashboard that arranges them together. It does not
+connect to QuestDB or any external feed.
+
+1. Copy the example into your **personal** `notebooks/portal_publish_demo.py`.
+2. Run `exec(open('/data/storage/notebooks/portal_publish_demo.py').read())` in
+   Deephaven and open `demo_dashboard` to inspect it.
+3. In the portal, choose **Manage apps → Publish a notebook**.
+4. Enter a unique name such as `synthetic-market-demo`, notebook
+   `portal_publish_demo.py`, title `Synthetic Market Demo`, and viewers `all`
+   (all signed-in users with portal access) or a narrower group/user list.
+5. Publish, wait for the app to be ready, then open it from the app catalog or the
+   preview overview. Its default view is `demo_dashboard`; individual tables and
+   charts also have their own tabs.
+6. Save edits to the personal notebook and publish the same app name to create
+   a new version. The existing app remains frozen until that publish. Publishing
+   currently redeploys the app and can interrupt its viewers.
+
+In the local tenant review deployment this example is published by `ops` as
+`synthetic-market-demo`, shared with signed-in users, at
+`http://dh.localhost:8000/apps/synthetic-market-demo`. The source copy in `ops`'s
+workspace is `notebooks/portal_publish_demo.py`. The personal workspace URL
+`http://ops.dh.localhost:8000/iframe/widget/?name=demo_dashboard` is the editable
+workspace output; it is separate from the published app URL.
+
+End-to-end verification executed the notebook in the personal workspace, checked
+its table row counts, submitted the actual publishing form, and verified both
+Plotly charts and both populated tables in the published Deephaven iframe.
+A startup race found during this check was repaired: a successful notebook receipt
+no longer reports the app as running while Docker health is still starting,
+because Traefik has not yet made that container routable.
+
+For an app you own, **Publish update** opens the publishing form with its app name,
+current source notebook, title, and existing viewers prefilled. Review those values
+and click **Publish** to create the next version; opening the form does not publish.
+
+## Publish from the Deephaven IDE
+
+Save a Python notebook in your personal File Explorer, then use its **Run**
+button (the whole notebook). Open the resulting `deephaven.ui` dashboard tab and
+click **Publish** in the upper-right toolbar.
+
+The dialog attaches the notebook and dashboard automatically when the full run
+recorded their association. For older tabs or objects created from the console,
+choose the source notebook once in the dialog. Unsaved editor content and a
+saved-source/run hash mismatch block the automatic publishing path; save and run
+the notebook again. Existing app names, titles, and sharing are prefilled when
+the notebook matches one of your published apps.
+
+**Run preview** freezes the saved source and explicitly included helpers, and
+executes them in a private, separate app server. The current published app stays
+unchanged. When the preview is healthy and the requested dashboard exists, its
+rendered output appears in the dialog. **Publish version** deploys that exact
+frozen source with the chosen sharing settings. It briefly restarts the published
+app; this is not a zero-downtime deployment. A failed preview cannot be promoted,
+and a concurrent update to the destination app requires a new preview.
+
+Previews are absent from the app catalog, limited to two per user, and expire
+in 30 minutes. Use **Discard preview** to remove one immediately. Preview access
+is restricted to its owner and administrators. Personal workspace execution state
+and browser-only layout edits are not captured; the source must construct its
+own dashboard layout.
+
+The implementation lives under `docker/portal/`. See the
+[version-pinned IDE patch](ide-patch/README.md) for frontend build and upgrade
+requirements. The existing app catalog publishing form remains available.

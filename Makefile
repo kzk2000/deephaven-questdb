@@ -184,10 +184,10 @@ format:
 .PHONY: tenants-setup tenants-up tenants-down sso-user
 TENANTS = docker compose -f docker-compose.yml -f docker-compose.tenants.yml
 tenants-setup:
-	portal/setup.sh
+	docker/portal/setup.sh
 tenants-up:
 	$(TENANTS) up -d
 	@echo "portal: http://dh.localhost:8000"
 tenants-down: down  # same checkout-scoped shutdown, including user/app containers
 sso-user:  # make sso-user U=alice G=quant,research
-	portal/sso-user.sh add $(U) $(G)
+	docker/portal/sso-user.sh add $(U) $(G)
