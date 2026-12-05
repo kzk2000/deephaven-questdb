@@ -31,8 +31,18 @@ sees the table through Barrage, whose minimum update interval is 100 ms in compo
   quotes = push_table("quotes", symbols=["BTC-USD"], capacity=50_000)
   last = trades.last_by(["exchange", "symbol"])                  # updates arrive as new rows (qdb_op = 1)
   ```
-- One subscription per table (and snapshot/filter) per JVM. It reconnects by itself: it resubscribes
+- `blink` tables of one key (host, port, table, snapshot, filter) share one live subscription per JVM, so a
+  notebook re-run gets the same table back. `ring` and `appendOnly` start their own subscription on every
+  call (a re-run gets its snapshot rows instead of an empty table; the old one runs until Deephaven releases
+  its table). A subscription removes itself from the registry when it closes, so a closed one is never
+  handed out again. `QuestDb.close(table)` closes every subscription of a table, `closeAll()` every one.
+  It reconnects by itself: it resubscribes
   `SINCE max(ts) - 5 s` and drops re-sent rows it already delivered (row hashes), so the table is exact across reconnects.
+- **Schema check on every (re)subscribe.** The first batch of each connection (with or without rows) is
+  matched against the table's definition by column name and type: an added column is ignored and the rest
+  resumes exactly (a column added by ALTER used to shift the column indexes and misread the batch); a
+  dropped or retyped column fails with `schema of <t> changed (a column was dropped or retyped); recreate the
+  table` in `lastProblem` and the log.
 - **Stall watchdog.** A stream silent for `-Dqdb.stall.seconds` (default 30; 0 disables) is cancelled and
   resubscribed (hub stuck, half-open socket). Counters: `stalls`, `resubscribes`, `lastProblem`,
   `millisSinceLastBatch()`; `qdb_java.stats()` returns them per subscription.
@@ -104,8 +114,10 @@ QuestDB restart mid-stream (4 resubscribes; 1,501 re-sent rows dropped; 0 lost).
 
 `test/`: `run_dh.sh`, an app-mode Groovy script (`app.d/`), `trades_ingest.py`,
 `fresh.sh` (recreate the table and restart Deephaven), `measure.sh`, `matrix.sh`, `verify.py` and
-`resume.py` (ALTER mid-stream: the subscription must resubscribe and resume with exact rows; uses a
-throwaway `test_dh_resume` table against the running stack).
+`resume.py` (ALTER ADD COLUMN mid-stream: resubscribe and resume with exact rows and values; the registry
+rules above; ALTER DROP COLUMN is reported; uses throwaway `test_dh_resume*` tables; `DH_PORT` /
+`QDB_HTTP_PORT` / `QDB_ILP_PORT` point it at a disposable Deephaven + QuestDB, where Deephaven's host
+`questdb` is the disposable QuestDB).
 
 ## Which Deephaven read path
 

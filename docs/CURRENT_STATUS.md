@@ -43,14 +43,14 @@ Schema creation lives in `docker/cryptofeed/src/init_questdb_tables.py`:
 
 | Object | Contents | Partition / retention defaults |
 |---|---|---|
-| `trades` | Spot/perps trades, normalized size and notional | HOUR, WAL; no TTL; dedup on timestamp/exchange/symbol/trade_id |
+| `trades` | Spot/perps trades, normalized size and notional | HOUR, WAL; 3 DAYS (`QUESTDB_RETENTION`); dedup on timestamp/exchange/symbol/trade_id |
 | `quotes` | Bid/ask prices and sizes | HOUR, WAL; 3 DAYS, configurable with `QUESTDB_QUOTES_TTL` |
 | `orderbooks` | `bids` and `asks` as `DOUBLE[][]` | HOUR, WAL; 1 HOURS |
 | `perps_liquidity` | Spread, depth, slippage and book coverage | HOUR, WAL; 3 DAYS |
 | `ingest_stats` | Worker/channel counters and lag | DAY, WAL; 30 DAYS |
-| `orderbooks_1s` | One-second book snapshots | HOUR materialized view; no TTL |
+| `orderbooks_1s` | One-second book snapshots | HOUR materialized view; 3 DAYS |
 | `quotes_1s` | One-second quotes | HOUR materialized view; same TTL setting as quotes |
-| `perps_liquidity_1m` | Liquidity aggregates | Materialized view |
+| `perps_liquidity_1m` | Liquidity aggregates | HOUR materialized view; 3 DAYS |
 | `perps_trades_10s`, `spot_trades_10s` | Price/volume/flow aggregates | HOUR materialized views; 2 DAYS |
 | `ingest_health` | Latest metric row per worker/channel | SQL view over `ingest_stats` |
 
@@ -58,6 +58,13 @@ The designated market-data timestamp is receipt time; `exchange_timestamp` keeps
 venue time. Perps liquidity is computed from the in-memory book, not just the
 stored depth. Existing tables can differ from these creation defaults: inspect
 `SHOW CREATE TABLE` and `table_partitions()` before changing retention or schema.
+
+Retention: everything without a shorter policy of its own keeps 3 days (`trades`, `orderbooks_1s`,
+`perps_liquidity_1m`; `QUESTDB_RETENTION`, default `3 DAYS`); `init_questdb_tables.py` ALTERs a live table
+only when its TTL differs (each ALTER ends the push subscriptions on it once). Shorter policies stay:
+`orderbooks` 1 HOUR, `bbo` 1 DAY, the 10 s views 2 DAYS; `ingest_stats` keeps 30 DAYS.
+
+Containers: every compose service restarts `unless-stopped` and rotates its Docker log (`json-file`, 3 x 50 MB).
 
 ## How Deephaven reads the data
 

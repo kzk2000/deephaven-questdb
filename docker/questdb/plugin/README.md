@@ -41,7 +41,15 @@ A separate jar, loaded by `PubSubServerMain` (`-m qdb.pubsub/qdb.pubsub.PubSubSe
     newest timestamp. It seeds the hashes from the table at start-up, so dedup also holds
     across restarts.
 - **Snapshot, then WAL tail (MVCC).** A snapshot is an ordinary SQL read at a known `seqTxn`; live
-  rows start right after it, so there is no gap and no overlap. Only *applied* transactions are
+  rows start right after it, so there is no gap and no overlap. The `seqTxn` is that of the `TableReader`
+  the cursor is pinned to: `PinningContext` (an `SqlExecutionContextImpl` subclass) records the readers
+  `getCursor()` acquires and their `getSeqTxn()` is read while the cursor is open, so a snapshot is one scan
+  (it used to read the applied txn after streaming and rescan up to 5 times, because at ~30 commits/s it
+  always moved, blocking the single pub/sub thread and with it every subscriber: a `SNAPSHOT 15m` of
+  ~280k trade rows raised another subscriber's max gap from 65 ms to 0.97-1.4 s). QuestDB's own
+  `ResourcePoolSupervisor` hook cannot be used, `QueryProgress` replaces it while a cursor opens. If no reader
+  is identified the old compare-and-rescan is the fallback. The hub logs one line per snapshot
+  (`rows`, `seqTxn`, `pinned`, `scans`). Only *applied* transactions are
   pushed, so a row is never visible in the stream before it is visible to SQL. SYMBOL keys are
   resolved per transaction (`SymbolMapDiff`), not with WalReader's segment-cumulative map.
 - **Snapshot window.** `SNAPSHOT <n>s|m|h|d` is bounded from QuestDB's engine clock and applied like
@@ -125,7 +133,11 @@ QuestDB it runs in). Outside Docker:
 4. **Security review, every upgrade**: diff `io/questdb/cairo/SecurityContext.java` between the
    two versions. New `authorize*` methods inherit `AbstractReadOnlySecurityContext`'s defaults
    (writes denied, reads allowed): a new *read* path must be overridden in `AclSecurityContext`
-   or it bypasses grants. Releases that add `isTableVisible` / `getSelectCacheScope` pick up the
+   or it bypasses grants. The base class also *allows* the admin gates (`authorizeSystemAdmin()`,
+   `authorizeSqlEngineAdmin()`, `isSystemAdmin()` is true, `/settings` writable unless constructed read-only):
+   `AclSecurityContext` denies them unless the identity holds the `admin` grant (otherwise every token could
+   call `files()`, `glob()`, `reload_config()` and see every user's `query_activity()`); grep the new
+   `SecurityContext` for any other `authorize*` / `is*` method the read-only base allows. Releases that add `isTableVisible` / `getSelectCacheScope` pick up the
    overrides in `AclSecurityContext` (enabled in QuestDB 10.1.0). 10.1.0 -> 10.2.0: `SecurityContext.java`
    and `cairo/security/` unchanged, nothing to override.
 5. Re-run the checks against a disposable container (never the live stack; each script takes
@@ -212,7 +224,11 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
 - **One thread** runs the socket loop and every table hub. WAL decoding and dedup happen once
   per table, with one `WalReader` per WAL directory rebound incrementally (a single reader rebound
   across WALs re-walked the segment's whole event file per transaction under QuestDB's global
-  FdCache lock, fell behind under load and lost the segment to the purge). Each subscriber gets QuestDB's own `QwpResultBatchBuffer` encoding: its
+  FdCache lock, fell behind under load and lost the segment to the purge). The hub holds no `TableReader`
+  between polls (the one that resolves old symbol keys is released at the end of each `poll()`: pinned
+  across polls it kept the table's partitions open, so TTL-dropped partitions stayed on disk while anyone
+  was subscribed; check with `SELECT * FROM reader_pool()`: no row of the table with an `owner_thread_id`
+  while idle). Each subscriber gets QuestDB's own `QwpResultBatchBuffer` encoding: its
   connection-scoped symbol dictionary, Gorilla timestamps and credit flow control.
 - **Wire compatibility.** Frames are written by QuestDB's `QwpEgressFrameWriter` and
   `QwpResultBatchBuffer`. The handshake uses `QwpIngressHttpProcessor.writeResponse`, followed
@@ -230,8 +246,9 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
   arriving later than the overlap behind the newest timestamp are not recovered.
 - A stream ends on `ALTER` / `UPDATE` / `TRUNCATE` / `REPLACE_RANGE` (see Semantics); the repository's
   `init_questdb_tables.py` therefore only ALTERs when the state differs.
-- `SNAPSHOT` runs on the pub/sub thread, so a very large snapshot briefly delays other
-  subscribers.
+- `SNAPSHOT` runs on the pub/sub thread, so a very large snapshot still delays other subscribers for the
+  length of its one scan (a rescan loop made that several times longer, see Semantics); moving it to
+  its own thread would need a per-subscriber send path and is not done.
 - Very high-cardinality SYMBOL columns grow the per-connection dictionary without bound
   (no mid-stream cache reset).
 
@@ -242,8 +259,9 @@ All take `QDB_HTTP` / `QDB_PUBSUB` and create and drop throwaway tables; never p
 | Script | Covers |
 |---|---|
 | `test/pubsub_checks.py` | SUBSCRIBE (SNAPSHOT ALL / `<n>s` / `<n>m`, micro and TIMESTAMP_NS, SINCE), live rows, dedup, WHERE, HISTOGRAM vs SQL, stream-ending events |
+| `test/snapshot_race.py` | a SNAPSHOT under ~30 commits/s is one pinned scan: every row exactly once (snapshot + live, count equal to QuestDB), a bystander's gap, no reader of the table left in use (`QDB_CONTAINER=<name>` also checks the hub log) |
 | `test/hub_multiwal.py` | many concurrent WALs: exactly-once, in order, latency; ALTER ends the stream and `SINCE` resumes |
-| `test/acl_checks.py` | `qdb.acl`: REST, QWP, ILP/HTTP and pub/sub grants, column grants, revoke mid-stream, expired and forged tokens |
+| `test/acl_checks.py` | `qdb.acl`: REST, QWP, ILP/HTTP and pub/sub grants, column grants, revoke mid-stream, expired and forged tokens, system-admin functions (`files()`, `glob()`, `reload_config()`) denied to non-admins |
 | `test/e2e_live.py` | exactness of the hybrid table under live ingest |
 | `test/tier/` | cold storage (`tier/README.md`) |
 | `docker/cryptofeed/tests/unit/test_hybrid_core.py` | hybrid-table logic |
