@@ -136,7 +136,7 @@ def build_plan(cfg, cpu_count=None):
         if x not in LEGACY_SCRIPTS:
             raise ValueError(f"unknown legacy feed {x!r} (known: {', '.join(LEGACY_SCRIPTS)})")
     settings = {
-        "flush_ms": int(defaults.get("flush_ms", 100)),
+        "flush_ms": int(defaults.get("flush_ms", 50)),
         "stats_seconds": float(defaults.get("stats_seconds", 10)),
     }
     return Plan(workers, legacy, settings)

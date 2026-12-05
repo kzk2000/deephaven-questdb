@@ -6,7 +6,7 @@ services:
     # also the per-user server image in multi-tenant mode (docker-compose.tenants.yml)
     image: deephaven-qdb:42.7
     environment:
-      START_OPTS: -Xmx12g -Dio.deephaven.app.GcApplication.enabled=true -DAuthHandlers=io.deephaven.auth.AnonymousAuthenticationHandler -DPeriodicUpdateGraph.targetCycleDurationMillis=250
+      START_OPTS: -Xmx12g -Dio.deephaven.app.GcApplication.enabled=true -DAuthHandlers=io.deephaven.auth.AnonymousAuthenticationHandler -DPeriodicUpdateGraph.targetCycleDurationMillis=250 -Dbarrage.minUpdateInterval=100
     ports:
       - "10000:10000"
     volumes:
@@ -64,7 +64,7 @@ services:
       context: docker/cryptofeed
     environment:
       # ms a row may wait in the client buffer; each flush is one QuestDB WAL commit
-      QUESTDB_AUTO_FLUSH_MS: 100
+      QUESTDB_AUTO_FLUSH_MS: 50
     volumes:
       # what to subscribe to; edit, then `docker compose restart cryptofeed`
       - ./docker/cryptofeed/feeds.yaml:/cryptofeed/feeds.yaml:ro

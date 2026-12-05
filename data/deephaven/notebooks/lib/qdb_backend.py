@@ -49,7 +49,7 @@ DEFAULT_PAGE_SIZE = 64_000
 DEFAULT_TRANSPORT = "qwp"
 # How far the watermark trails min(max(timestamp), now). `timestamp` is the time cryptofeed
 # received the row (the exchange's own time is exchange_timestamp), so a row commits within
-# one client flush interval (QUESTDB_AUTO_FLUSH_MS, 100 ms) plus WAL apply of it: measured on
+# one client flush interval (QUESTDB_AUTO_FLUSH_MS, 50 ms) plus WAL apply of it: measured on
 # the live feeds the latest row was 0.096 s behind max(timestamp) (trades and orderbooks, 5 min,
 # 8.5k and 40k rows). Tables stamped with the exchange time instead need ~3 s (1-2 s tails).
 DEFAULT_SETTLE_SECONDS = 0.3
