@@ -76,9 +76,9 @@ public final class TierAgent implements Closeable {
     });
     private Sql sql; // agent thread only
     private final Set<String> reported = new HashSet<>();
+    private final Lease lease;
+    private final Gc gc;
 
-    private volatile boolean leader;
-    private long leaseUntil; // agent thread only: our lease is valid until then (local clock)
     private volatile long lastCycleAt;
     private volatile long lastCycleMillis;
     private volatile String lastError = "";
@@ -91,6 +91,8 @@ public final class TierAgent implements Closeable {
         this.cfg = cfg;
         this.engine = engine;
         this.s3 = cfg.s3();
+        this.lease = new Lease(cfg, s3, this::event);
+        this.gc = new Gc(cfg, s3, lease, this::event);
         this.dbRoot = Path.of(engine.getConfiguration().getDbRoot()).toAbsolutePath();
         this.root = dbRoot.getParent();
         this.stateDir = root.resolve(".tier");
@@ -159,7 +161,7 @@ public final class TierAgent implements Closeable {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("node", cfg.node);
         m.put("role", cfg.role);
-        m.put("leader", leader);
+        m.put("leader", lease.isLeader());
         m.put("bucket", cfg.bucket);
         m.put("prefix", cfg.prefix);
         m.put("mount", mount.toString());
@@ -215,9 +217,8 @@ public final class TierAgent implements Closeable {
         Map<String, Object> tables = new TreeMap<>();
         String err = "";
         try {
-            leader = !cfg.role.equals("follower") && tryLease();
+            lease.acquire();
         } catch (IOException e) {
-            leader = false;
             err = "lease: " + e.getMessage();
         }
         ObjHashSet<TableToken> tokens = new ObjHashSet<>();
@@ -247,15 +248,15 @@ public final class TierAgent implements Closeable {
         }
         Set<String> refs = localRefs();
         try {
-            heartbeat(refs);
-            if (stillLeader()) {
-                gc();
+            lease.heartbeat(refs);
+            if (lease.stillLeader()) {
+                gc.run();
             }
         } catch (IOException e) {
             err = "heartbeat/gc: " + e.getMessage();
         }
         summary.put("node", cfg.node);
-        summary.put("leader", leader);
+        summary.put("leader", lease.isLeader());
         summary.put("remoteObjectsInUse", refs.size());
         summary.put("tables", tables);
         lastSummary = summary;
@@ -268,7 +269,7 @@ public final class TierAgent implements Closeable {
     /** one table: leader work (convert, upload, drop), then adoption on every node */
     private Map<String, Object> table(TableToken tok, Policy p) throws Exception {
         final String name = tok.getTableName();
-        Manifest man = Manifest.load(s3, manifestKey(name));
+        Manifest man = Manifest.load(s3, Manifest.key(cfg, name));
         if (p == null && man.parts.isEmpty()) {
             return null;
         }
@@ -324,14 +325,14 @@ public final class TierAgent implements Closeable {
                     dropped++;
                     event(name, part, "drop", "DROP REMOTE reached");
                 }
-                if (man.parts.containsKey(part) && stillLeader()) {
+                if (man.parts.containsKey(part) && lease.stillLeader()) {
                     man = man.update(s3, m -> m.retire(part, nowMillis()));
                 }
             }
         }
 
         // ---- leader: convert and upload
-        if (leader && active && p.hasRemote()) {
+        if (lease.isLeader() && active && p.hasRemote()) {
             for (Map.Entry<String, Map<String, Object>> e : local.entrySet()) {
                 String part = e.getKey();
                 Map<String, Object> r = e.getValue();
@@ -376,7 +377,7 @@ public final class TierAgent implements Closeable {
                     }
                 }
                 long[] d = digest(name, range, null);
-                if (!stillLeader()) {
+                if (!lease.stillLeader()) {
                     break;
                 }
                 String sha = S3.sha256Hex(file);
@@ -397,7 +398,7 @@ public final class TierAgent implements Closeable {
                 ne.put("to", Partitions.iso(range[1]));
                 ne.put("by", cfg.node);
                 ne.put("at", Partitions.iso(nowMicros()));
-                if (!stillLeader()) {
+                if (!lease.stillLeader()) {
                     break; // uploaded but not published: an orphan, retired by the next leader's GC
                 }
                 man = man.update(s3, m -> m.put(part, ne, nowMillis()));
@@ -823,90 +824,6 @@ public final class TierAgent implements Closeable {
     // ===================================================================== lease, heartbeat, gc
 
     /**
-     * Fencing for leader-only writes: a cycle can run longer than the lease (large uploads), so
-     * every upload, manifest change and delete first checks that the lease still has at least half
-     * its length to run, renewing it otherwise. A leader that lost it stops leader work at once.
-     */
-    private boolean stillLeader() {
-        if (!leader) {
-            return false;
-        }
-        if (nowMillis() < leaseUntil - cfg.leaseSeconds * 500) {
-            return true;
-        }
-        try {
-            leader = tryLease();
-        } catch (Exception e) {
-            leader = false;
-        }
-        if (!leader) {
-            event(null, null, "lease", "lost during a cycle; leader work stopped");
-        }
-        return leader;
-    }
-
-    private boolean tryLease() throws IOException, InterruptedException {
-        String key = cfg.prefix + "_qdb/leader.json";
-        S3.Response cur = s3.get(key);
-        long now = nowMillis();
-        leaseUntil = 0;
-        Map<String, Object> l = new LinkedHashMap<>();
-        l.put("node", cfg.node);
-        l.put("until", now + cfg.leaseSeconds * 1000);
-        if (cur == null) {
-            l.put("since", now);
-            try {
-                s3.put(key, Json.write(l).getBytes(StandardCharsets.UTF_8), "application/json", null, true);
-            } catch (S3.S3Exception e) {
-                if (e.status == 412 || e.status == 409) {
-                    return false;
-                }
-                throw e;
-            }
-        } else {
-            Map<String, Object> m = Json.obj(cur.text());
-            String holder = Json.str(m.get("node"), "");
-            boolean mine = holder.equals(cfg.node);
-            if (!mine && Json.num(m.get("until"), 0) > now) {
-                return false;
-            }
-            l.put("since", mine ? Json.num(m.get("since"), now) : now);
-            try {
-                s3.put(key, Json.write(l).getBytes(StandardCharsets.UTF_8), "application/json", cur.etag, false);
-            } catch (S3.S3Exception e) {
-                if (e.status == 412 || e.status == 409) {
-                    return false;
-                }
-                throw e;
-            }
-            if (!mine) {
-                event(null, null, "lease", "took over from " + (holder.isEmpty() ? "nobody" : holder));
-            }
-        }
-        if (cur == null || !cfg.node.equals(Json.str(Json.obj(cur.text()).get("node"), ""))) {
-            // taking over: let a racing writer's PUT land too, then see who won. Stores that ignore
-            // conditional headers (rclone serve s3, some gateways) still settle on one leader this way.
-            Thread.sleep(2000);
-        }
-        S3.Response chk = s3.get(key);
-        boolean won = chk != null && cfg.node.equals(Json.str(Json.obj(chk.text()).get("node"), ""));
-        if (won) {
-            leaseUntil = now + cfg.leaseSeconds * 1000;
-        }
-        return won;
-    }
-
-    private void heartbeat(Set<String> refs) throws IOException {
-        Map<String, Object> h = new LinkedHashMap<>();
-        h.put("node", cfg.node);
-        h.put("at", nowMillis());
-        h.put("leader", leader);
-        h.put("refs", new ArrayList<>(refs));
-        s3.put(cfg.prefix + "_qdb/nodes/" + cfg.node + ".json", Json.write(h).getBytes(StandardCharsets.UTF_8),
-                "application/json", null, false);
-    }
-
-    /**
      * startup: every object this node's partitions read must still be in the bucket. One can be gone
      * when the node was away longer than QDB_TIER_NODE_TIMEOUT_SECONDS (GC no longer waited for it):
      * queries on that partition then fail with an error, and the node should be re-bootstrapped.
@@ -953,97 +870,6 @@ public final class TierAgent implements Closeable {
         }
         // backups and pins are local files; nothing else references the bucket
         return refs;
-    }
-
-    /** delete retired objects (and orphans) no live node reads, after the grace period */
-    private void gc() throws IOException {
-        long now = nowMillis();
-        Set<String> inUse = new HashSet<>();
-        for (String k : s3.list(cfg.prefix + "_qdb/nodes/")) {
-            S3.Response r = s3.get(k);
-            if (r == null) {
-                continue;
-            }
-            Map<String, Object> h = Json.obj(r.text());
-            if (now - Json.num(h.get("at"), 0) > cfg.nodeTimeoutSeconds * 1000) {
-                continue; // gone too long: on return it finds its missing objects (checkRefs) and must re-bootstrap
-            }
-            if (h.get("refs") instanceof List<?> l) {
-                for (Object o : l) {
-                    inUse.add(String.valueOf(o));
-                }
-            }
-        }
-        // the newest snapshot's partitions point at objects too: a node bootstrapped from it needs them
-        S3.Response snap = s3.get(cfg.prefix + "_qdb/snapshots/latest.json");
-        String latestTar = null;
-        if (snap != null) {
-            Map<String, Object> l = Json.obj(snap.text());
-            latestTar = Json.str(l.get("key"), null);
-            if (l.get("refs") instanceof List<?> refs) {
-                for (Object o : refs) {
-                    inUse.add(String.valueOf(o));
-                }
-            }
-        }
-        // older snapshot tars are superseded once the grace period is over
-        for (String k : s3.list(cfg.prefix + "_qdb/snapshots/")) {
-            String rel = k.substring(cfg.prefix.length());
-            if (rel.endsWith(".tar") && !rel.equals(latestTar) && snap != null
-                    && now - Json.num(Json.obj(snap.text()).get("atMillis"), now) >= cfg.gcGraceSeconds * 1000 && stillLeader()) {
-                s3.delete(k);
-                event(null, null, "gc", rel);
-            }
-        }
-        Set<String> tablesSeen = new HashSet<>();
-        for (String k : s3.list(cfg.prefix)) {
-            String rel = k.substring(cfg.prefix.length());
-            int slash = rel.indexOf('/');
-            if (slash < 0 || rel.startsWith("_qdb/")) {
-                continue;
-            }
-            tablesSeen.add(rel.substring(0, slash));
-        }
-        for (String table : tablesSeen) {
-            Manifest man = Manifest.load(s3, manifestKey(table));
-            Set<String> live = new HashSet<>();
-            for (Map<String, Object> e : man.parts.values()) {
-                live.add(Json.str(e.get("key"), ""));
-            }
-            Set<String> retired = new HashSet<>(man.retired.keySet());
-            List<String> orphans = new ArrayList<>();
-            for (String k : s3.list(cfg.prefix + table + "/")) {
-                String rel = k.substring(cfg.prefix.length());
-                if (rel.contains("/_qdb/") || live.contains(rel) || retired.contains(rel)) {
-                    continue;
-                }
-                orphans.add(rel);
-            }
-            List<String> delete = new ArrayList<>();
-            for (Map.Entry<String, Long> e : man.retired.entrySet()) {
-                if (now - e.getValue() >= cfg.gcGraceSeconds * 1000 && !inUse.contains(e.getKey()) && !live.contains(e.getKey())) {
-                    delete.add(e.getKey());
-                }
-            }
-            if (delete.isEmpty() && orphans.isEmpty()) {
-                continue;
-            }
-            if (!stillLeader()) {
-                return;
-            }
-            for (String k : delete) {
-                s3.delete(cfg.prefix + k);
-                event(table, null, "gc", k);
-            }
-            man.update(s3, m -> {
-                for (String k : delete) {
-                    m.retired.remove(k);
-                }
-                for (String k : orphans) {
-                    m.retired.putIfAbsent(k, now);
-                }
-            });
-        }
     }
 
     // ===================================================================== snapshots
@@ -1227,10 +1053,6 @@ public final class TierAgent implements Closeable {
         }
     }
 
-    private String manifestKey(String table) {
-        return cfg.prefix + table + "/_qdb/manifest.json";
-    }
-
     private Set<String> pins(String table) throws IOException {
         Object l = readState("pins.json").get(table);
         Set<String> s = new HashSet<>();
@@ -1296,75 +1118,5 @@ public final class TierAgent implements Closeable {
 
     private static long nowMicros() {
         return System.currentTimeMillis() * 1000;
-    }
-
-    // ===================================================================== manifest
-
-    /** a table's manifest with the ETag it was read at */
-    static final class Manifest {
-        final Map<String, Map<String, Object>> parts = new TreeMap<>();
-        final Map<String, Long> retired = new TreeMap<>();
-        private final String key;
-        private final String etag;
-
-        private Manifest(String key, String etag) {
-            this.key = key;
-            this.etag = etag;
-        }
-
-        @SuppressWarnings("unchecked")
-        static Manifest load(S3 s3, String key) throws IOException {
-            S3.Response r = s3.get(key);
-            Manifest m = new Manifest(key, r == null ? null : r.etag);
-            if (r != null) {
-                Map<String, Object> o = Json.obj(r.text());
-                if (o.get("partitions") instanceof Map<?, ?> p) {
-                    for (Map.Entry<?, ?> e : p.entrySet()) {
-                        m.parts.put((String) e.getKey(), (Map<String, Object>) e.getValue());
-                    }
-                }
-                if (o.get("retired") instanceof Map<?, ?> p) {
-                    for (Map.Entry<?, ?> e : p.entrySet()) {
-                        m.retired.put((String) e.getKey(), Json.num(e.getValue(), 0));
-                    }
-                }
-            }
-            return m;
-        }
-
-        void put(String part, Map<String, Object> entry, long now) {
-            Map<String, Object> old = parts.put(part, entry);
-            if (old != null && !Json.str(old.get("key"), "").equals(entry.get("key"))) {
-                retired.put(Json.str(old.get("key"), ""), now);
-            }
-        }
-
-        void retire(String part, long now) {
-            Map<String, Object> old = parts.remove(part);
-            if (old != null) {
-                retired.put(Json.str(old.get("key"), ""), now);
-            }
-        }
-
-        /** apply a change and write it conditionally; on a race reload and re-apply */
-        Manifest update(S3 s3, Consumer<Manifest> change) throws IOException {
-            Manifest cur = this;
-            for (int attempt = 0; ; attempt++) {
-                change.accept(cur);
-                Map<String, Object> o = new LinkedHashMap<>();
-                o.put("format", 1);
-                o.put("partitions", cur.parts);
-                o.put("retired", cur.retired);
-                try {
-                    s3.put(key, Json.write(o).getBytes(StandardCharsets.UTF_8), "application/json", cur.etag, cur.etag == null);
-                    return load(s3, key);
-                } catch (S3.S3Exception e) {
-                    if ((e.status != 412 && e.status != 409) || attempt > 8) {
-                        throw e;
-                    }
-                    cur = load(s3, key);
-                }
-            }
-        }
     }
 }
