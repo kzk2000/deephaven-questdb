@@ -26,14 +26,13 @@ from qdb_hybrid_core import (  # noqa: E402
     start_live,
 )
 
-
 # ---- list-backed row storage (the glue uses Arrow) -------------------------------------
 
 
 class ListOps:
     num_rows = staticmethod(len)
     concat = staticmethod(lambda parts: [r for p in parts for r in p])
-    slice = staticmethod(lambda rows, lo, n: rows[lo:lo + n])
+    slice = staticmethod(lambda rows, lo, n: rows[lo : lo + n])
 
     @staticmethod
     def split_ts(rows, w):
@@ -77,7 +76,9 @@ class ListOps:
         return rows[:n] + [None] * missing, extra, missing
 
     as_history = staticmethod(lambda rows: rows)
-    max_seq = staticmethod(lambda rows: max((r["seq"] for r in rows if r.get("seq") is not None), default=None))
+    max_seq = staticmethod(
+        lambda rows: max((r["seq"] for r in rows if r.get("seq") is not None), default=None)
+    )
     live_ts = staticmethod(lambda rows, k: [r["ts"] for r in rows if r["op"] == OP_INSERT][:k])
 
 
@@ -108,7 +109,11 @@ class FakeTable:
         return out
 
     def snapshot(self, since):
-        return [dict(r, seq=self.txn, op=OP_SNAPSHOT) for r in ListOps.sort(self.rows.values()) if r["ts"] >= since]
+        return [
+            dict(r, seq=self.txn, op=OP_SNAPSHOT)
+            for r in ListOps.sort(self.rows.values())
+            if r["ts"] >= since
+        ]
 
     def fetch_range(self, lo, hi):
         with self.mu:
@@ -116,7 +121,11 @@ class FakeTable:
 
     def _fetch(self, lo, hi):
         self.queries += 1
-        return [dict(r, seq=None, op=OP_HISTORY) for r in ListOps.sort(self.rows.values()) if lo <= r["ts"] < hi]
+        return [
+            dict(r, seq=None, op=OP_HISTORY)
+            for r in ListOps.sort(self.rows.values())
+            if lo <= r["ts"] < hi
+        ]
 
     def history(self, w0):
         """(bounds, cum) like qdb_prefix: 10-tick buckets below w0."""
@@ -132,8 +141,17 @@ class FakeTable:
 
 def new_index(table, w0, f0, settle=5, hot_budget=10**9, history=True):
     bounds, cum = table.history(w0) if history else ([w0], [0])
-    return LiveIndex(ListOps, w0, f0, bounds, cum, settle_ticks=settle, align_ticks=1,
-                     segment_ticks=20, hot_budget_rows=hot_budget)
+    return LiveIndex(
+        ListOps,
+        w0,
+        f0,
+        bounds,
+        cum,
+        settle_ticks=settle,
+        align_ticks=1,
+        segment_ticks=20,
+        hot_budget_rows=hot_budget,
+    )
 
 
 def view(index, table):
@@ -173,8 +191,8 @@ def test_late_rows_kept_and_never_displace():
     for k, ts in enumerate([5, 17, 60, 88, 90, 90]):
         idx.push(t.commit([(ts, f"late{k}", 0)]), 200)
     after = ids(view(idx, t))
-    assert after[:len(before)] == before  # nothing moved
-    assert after[len(before):] == [f"late{k}" for k in range(6)]  # appended, visible at once
+    assert after[: len(before)] == before  # nothing moved
+    assert after[len(before) :] == [f"late{k}" for k in range(6)]  # appended, visible at once
     assert sorted(after) == sorted(t.rows) and len(after) == len(set(after))
     assert idx.late_rows == 6 and idx.extra_rows == 0 and idx.missing_rows == 0
 
@@ -247,7 +265,9 @@ def test_history_from_buckets():
 def test_freeze_retries_until_still():
     txns = iter([5, 6, 6, 6])
     calls = []
-    bounds, cum, f = freeze_history(lambda: next(txns), lambda: (calls.append(1), ([0], [0]))[1], pause=lambda: None)
+    bounds, cum, f = freeze_history(
+        lambda: next(txns), lambda: (calls.append(1), ([0], [0]))[1], pause=lambda: None
+    )
     assert f == 6 and len(calls) == 2
 
 
@@ -274,15 +294,28 @@ def test_live_feed_threads_end_to_end():
                 cursor += 1
 
     sizes = []
-    feed = LiveFeed(subscribe, lambda: clock[0], sizes.append, tick_seconds=0.001, log=lambda *_: None,
-                    applied_txn=lambda: t.txn)
-    start_live(feed, 100, lambda: (*t.history(100), t.txn),
-               lambda b, c, f: LiveIndex(ListOps, 100, f, b, c, 3, 1, 20, 10**9),
-               lambda fn: threading.Thread(target=fn, daemon=True).start(), timeout=5)
+    feed = LiveFeed(
+        subscribe,
+        lambda: clock[0],
+        sizes.append,
+        tick_seconds=0.001,
+        log=lambda *_: None,
+        applied_txn=lambda: t.txn,
+    )
+    start_live(
+        feed,
+        100,
+        lambda: (*t.history(100), t.txn),
+        lambda b, c, f: LiveIndex(ListOps, 100, f, b, c, 3, 1, 20, 10**9),
+        lambda fn: threading.Thread(target=fn, daemon=True).start(),
+        timeout=5,
+    )
     seen = []
     for now in range(101, 400):
         with lock:
-            batch = t.commit([(now - 1, f"r{now}", 0)] + ([(now - 30, f"late{now}", 0)] if now % 17 == 0 else []))
+            batch = t.commit(
+                [(now - 1, f"r{now}", 0)] + ([(now - 30, f"late{now}", 0)] if now % 17 == 0 else [])
+            )
         with cond:
             pushes.append(batch)
             cond.notify_all()
@@ -297,15 +330,27 @@ def test_live_feed_threads_end_to_end():
         cond.notify_all()
     final = ids(feed.read(0, 10**9, t.fetch_range))
     for snap in seen:
-        assert final[:len(snap)] == snap  # never moved
+        assert final[: len(snap)] == snap  # never moved
     assert sizes == sorted(sizes)
     assert sorted(final) == sorted(t.rows) and len(final) == len(set(final))
 
 
 def test_adaptive_settle_follows_arrival_lag():
     t = FakeTable()
-    idx = LiveIndex(ListOps, 0, 0, [0], [0], settle_ticks=5, align_ticks=1, segment_ticks=20,
-                    hot_budget_rows=10**9, adaptive=True, min_settle=5, max_settle=500)
+    idx = LiveIndex(
+        ListOps,
+        0,
+        0,
+        [0],
+        [0],
+        settle_ticks=5,
+        align_ticks=1,
+        segment_ticks=20,
+        hot_budget_rows=10**9,
+        adaptive=True,
+        min_settle=5,
+        max_settle=500,
+    )
     for now in range(100, 3000):
         idx.push(t.commit([(now - 40, f"r{now}", 0)]), now)  # every row arrives 40 ticks late
     assert 40 <= idx.settle <= 60  # adapted: rows now fold in place instead of going LATE
@@ -327,6 +372,7 @@ if __name__ == "__main__":
             except Exception as e:  # noqa: BLE001
                 failed += 1
                 import traceback
+
                 traceback.print_exc()
                 print(f"FAIL {name}: {type(e).__name__}: {e}")
     sys.exit(1 if failed else 0)

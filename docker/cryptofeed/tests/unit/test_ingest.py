@@ -50,8 +50,13 @@ class PlanTest(unittest.TestCase):
     CFG = {
         "defaults": {"max_symbols_per_connection": 3, "books": {"depth": 10, "interval_ms": 50}},
         "venues": [
-            {"exchange": "BINANCE", "symbols": [f"S{i}-USDT" for i in range(10)], "trades": True,
-             "quotes": {"conflate_ms": 20}, "books": {"symbols": ["S0-USDT"], "options": {"max_depth": 50}}},
+            {
+                "exchange": "BINANCE",
+                "symbols": [f"S{i}-USDT" for i in range(10)],
+                "trades": True,
+                "quotes": {"conflate_ms": 20},
+                "books": {"symbols": ["S0-USDT"], "options": {"max_depth": 50}},
+            },
             {"exchange": "KRAKEN", "symbols": ["BTC-USD"], "trades": True},
         ],
         "legacy": ["perps"],
@@ -76,7 +81,9 @@ class PlanTest(unittest.TestCase):
     def test_json_round_trip(self):
         p = build_plan(self.CFG, cpu_count=8)
         q = Plan.from_json(p.to_json())
-        self.assertEqual([[s.name for s in w] for w in p.workers], [[s.name for s in w] for w in q.workers])
+        self.assertEqual(
+            [[s.name for s in w] for w in p.workers], [[s.name for s in w] for w in q.workers]
+        )
 
     def test_bad_config(self):
         with self.assertRaises(ValueError):
@@ -88,9 +95,16 @@ class PlanTest(unittest.TestCase):
 class QuoteTest(unittest.TestCase):
     def test_ticker_sizes_by_venue(self):
         cache = {}
-        self.assertEqual(ticker_sizes({"b": "1", "B": "2", "a": "3", "A": "4"}, cache, "BINANCE"), (2.0, 4.0))
-        self.assertEqual(ticker_sizes({"best_bid_size": "5", "best_ask_size": "6"}, cache, "COINBASE"), (5.0, 6.0))
-        self.assertEqual(ticker_sizes({"bid_qty": 0.5, "ask_qty": 0.25}, cache, "KRAKEN"), (0.5, 0.25))
+        self.assertEqual(
+            ticker_sizes({"b": "1", "B": "2", "a": "3", "A": "4"}, cache, "BINANCE"), (2.0, 4.0)
+        )
+        self.assertEqual(
+            ticker_sizes({"best_bid_size": "5", "best_ask_size": "6"}, cache, "COINBASE"),
+            (5.0, 6.0),
+        )
+        self.assertEqual(
+            ticker_sizes({"bid_qty": 0.5, "ask_qty": 0.25}, cache, "KRAKEN"), (0.5, 0.25)
+        )
         self.assertEqual(ticker_sizes({"bidSz": "7", "askSz": ""}, cache, "OKX"), (7.0, None))
         self.assertEqual(ticker_sizes({"price": "1"}, cache, "OTHER"), (None, None))
         self.assertEqual(ticker_sizes({"bidSz": "8"}, cache, "OKX"), (None, None))
@@ -99,20 +113,49 @@ class QuoteTest(unittest.TestCase):
     def test_skip_unchanged_and_l1(self):
         w, st = FakeWriter(), stats()
         h = QuoteHandler(w, st)
-        t = NS(exchange="BINANCE", symbol="BTC-USDT", bid=100, ask=101, timestamp=1.0, raw={"B": "1", "A": "2"})
+        t = NS(
+            exchange="BINANCE",
+            symbol="BTC-USDT",
+            bid=100,
+            ask=101,
+            timestamp=1.0,
+            raw={"B": "1", "A": "2"},
+        )
         run(h(t, 1.01))
         run(h(t, 1.02))  # unchanged
-        run(h(NS(exchange="DERIBIT", symbol="BTC-PERP", bid_price=99, bid_size=3, ask_price=100,
-                 ask_size=4, timestamp=None), 1.03))
-        self.assertEqual(w.quotes, [("BINANCE", "BTC-USDT", 100.0, 1.0, 101.0, 2.0, 1.0, 1.01),
-                                    ("DERIBIT", "BTC-PERP", 99.0, 3.0, 100.0, 4.0, None, 1.03)])
+        run(
+            h(
+                NS(
+                    exchange="DERIBIT",
+                    symbol="BTC-PERP",
+                    bid_price=99,
+                    bid_size=3,
+                    ask_price=100,
+                    ask_size=4,
+                    timestamp=None,
+                ),
+                1.03,
+            )
+        )
+        self.assertEqual(
+            w.quotes,
+            [
+                ("BINANCE", "BTC-USDT", 100.0, 1.0, 101.0, 2.0, 1.0, 1.01),
+                ("DERIBIT", "BTC-PERP", 99.0, 3.0, 100.0, 4.0, None, 1.03),
+            ],
+        )
         c = st.channel("quotes")
         self.assertEqual((c.msgs, c.rows, c.skipped), (3, 2, 1))
 
     def test_conflation_keeps_latest(self):
         w, st = FakeWriter(), stats()
         h = QuoteHandler(w, st, conflate_ms=100)
-        q = lambda bid, r: run(h(NS(exchange="X", symbol="A", bid=bid, ask=bid + 1, timestamp=None, raw={}), r))
+
+        def q(bid, r):
+            return run(
+                h(NS(exchange="X", symbol="A", bid=bid, ask=bid + 1, timestamp=None, raw={}), r)
+            )
+
         q(1, 10.000)  # written (first)
         q(2, 10.020)  # pending
         q(3, 10.050)  # replaces pending
@@ -137,7 +180,9 @@ class BookTest(unittest.TestCase):
         h.tick(now=0.099)
         self.assertEqual(len(w.books), 1)
         h.tick(now=0.100)
-        self.assertEqual([b[1] for b in w.books], [0, 3])  # latest state, receipt of the last update
+        self.assertEqual(
+            [b[1] for b in w.books], [0, 3]
+        )  # latest state, receipt of the last update
         self.assertEqual(w.books[-1][2], 0.090)
         book.state = 4
         run(h(book, 0.195))  # less than 100 ms since the actual flush at 0.100
@@ -151,7 +196,15 @@ class TradeTest(unittest.TestCase):
     def test_fields_and_replays(self):
         w, st = FakeWriter(), stats()
         h = TradeHandler(w, st)
-        t = NS(exchange="KRAKEN", symbol="BTC-USD", side="buy", price="100.5", amount="0.25", id="7", timestamp=5.0)
+        t = NS(
+            exchange="KRAKEN",
+            symbol="BTC-USD",
+            side="buy",
+            price="100.5",
+            amount="0.25",
+            id="7",
+            timestamp=5.0,
+        )
         run(h(t, 5.2))
         run(h(t, 5.3))  # replay
         self.assertEqual(w.trades, [("KRAKEN", "BTC-USD", "buy", 100.5, 0.25, "7", 5.0, 5.2)])
@@ -170,7 +223,9 @@ class StatsTest(unittest.TestCase):
         s._lags = [0.001, 0.002, 0.050]
         s.report(10.0)
         table, symbols, cols = w.rows[0]
-        self.assertEqual((table, symbols), ("ingest_stats", {"worker": "host-w0", "channel": "trades"}))
+        self.assertEqual(
+            (table, symbols), ("ingest_stats", {"worker": "host-w0", "channel": "trades"})
+        )
         self.assertAlmostEqual(cols["msgs_per_s"], 50.0)
         self.assertAlmostEqual(cols["delay_p50_ms"], 50.0, delta=1.0)
         self.assertAlmostEqual(cols["delay_p99_ms"], 98.0, delta=1.0)

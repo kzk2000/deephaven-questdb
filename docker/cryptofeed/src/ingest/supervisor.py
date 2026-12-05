@@ -49,7 +49,9 @@ class Child:
 
 
 def init_tables():
-    host = os.environ.get("QUESTDB_HOST") or ("questdb" if os.environ.get("IS_DOCKER") else "127.0.0.1")
+    host = os.environ.get("QUESTDB_HOST") or (
+        "questdb" if os.environ.get("IS_DOCKER") else "127.0.0.1"
+    )
     subprocess.run([sys.executable, "src/init_questdb_tables.py", host], check=False)
 
 
@@ -62,7 +64,10 @@ def main():
     if os.environ.get("INGEST_SKIP_INIT") != "1":
         init_tables()
     children = [
-        Child(f"worker {i}", [sys.executable, "-m", "src.ingest.worker", "--plan", PLAN_PATH, "--worker", str(i)])
+        Child(
+            f"worker {i}",
+            [sys.executable, "-m", "src.ingest.worker", "--plan", PLAN_PATH, "--worker", str(i)],
+        )
         for i in range(len(plan.workers))
     ] + [Child(f"legacy {x}", [sys.executable, LEGACY_SCRIPTS[x]]) for x in plan.legacy]
 

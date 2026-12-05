@@ -55,8 +55,12 @@ def build_feeds(shards, writer, stats):
                 tickers.append(h.tick)
             ch, cb = quote_channel(cls), h
         elif s.channel == "books":
-            h = BookConflator(writer, stats, depth=s.params.get("depth", 20),
-                              interval_ms=s.params.get("interval_ms", 250))
+            h = BookConflator(
+                writer,
+                stats,
+                depth=s.params.get("depth", 20),
+                interval_ms=s.params.get("interval_ms", 250),
+            )
             tickers.append(h.tick)
             ch, cb = L2_BOOK, h
         else:
@@ -72,12 +76,22 @@ async def amain(plan, index):
 
     shards = plan.workers[index]
     name = f"{os.environ.get('INGEST_NAME') or socket.gethostname()}-w{index}"
-    host = os.environ.get("QUESTDB_HOST") or ("questdb" if os.environ.get("IS_DOCKER") else "127.0.0.1")
-    writer = QuestDBWriter(host=host, auto_flush_interval_ms=plan.settings.get("flush_ms"),
-                           sender_id=f"ingest-w{index}")
-    trade_venues = sorted({s.exchange.split(":")[-1].upper() for s in shards if s.channel == "trades"})
+    host = os.environ.get("QUESTDB_HOST") or (
+        "questdb" if os.environ.get("IS_DOCKER") else "127.0.0.1"
+    )
+    writer = QuestDBWriter(
+        host=host,
+        auto_flush_interval_ms=plan.settings.get("flush_ms"),
+        sender_id=f"ingest-w{index}",
+    )
+    trade_venues = sorted(
+        {s.exchange.split(":")[-1].upper() for s in shards if s.channel == "trades"}
+    )
     if trade_venues:
-        print(f"[{name}] seeded {writer.seed_seen_trades(exchanges=trade_venues)} recent trade ids", flush=True)
+        print(
+            f"[{name}] seeded {writer.seed_seen_trades(exchanges=trade_venues)} recent trade ids",
+            flush=True,
+        )
     venues = ",".join(sorted({s.name for s in shards}))
     nsym = sum(len(s.symbols) for s in shards)
     stats = Stats(name, venues, nsym, writer, interval=plan.settings.get("stats_seconds", 10))

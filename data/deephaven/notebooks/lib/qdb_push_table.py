@@ -12,8 +12,8 @@ QuestDB (qdb_op: 0 insert, 1 update, 3 snapshot) and keep their arrival order.
 import threading
 
 import pyarrow as pa
-import qdb_qwp
 import qdb_auth
+import qdb_qwp
 import questdb
 from deephaven import arrow as dharrow
 from deephaven.execution_context import get_exec_ctx

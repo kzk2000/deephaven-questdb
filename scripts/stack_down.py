@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Stop Compose deployments owned by this checkout, retaining data volumes."""
+
 import argparse
 import json
-from pathlib import Path
 import shlex
 import subprocess
+from pathlib import Path
 
 PREFIX = "com.docker.compose."
 PORTAL = "io.qdb.portal."
@@ -40,19 +41,26 @@ def shutdown_commands(containers, networks, root):
     commands = []
     for project, compose in sorted(projects.items()):
         owned_networks = {
-            network["Name"] for network in networks
+            network["Name"]
+            for network in networks
             if (network.get("Labels") or {}).get(PREFIX + "project") == project
         }
         # Stop the portal first so its sweeper cannot recreate app containers.
-        portals = [c["Id"] for c in containers
-                   if labels(c).get(PREFIX + "project") == project
-                   and labels(c).get(PREFIX + "service") == "portal"
-                   and c.get("State", {}).get("Running")]
+        portals = [
+            c["Id"]
+            for c in containers
+            if labels(c).get(PREFIX + "project") == project
+            and labels(c).get(PREFIX + "service") == "portal"
+            and c.get("State", {}).get("Running")
+        ]
         if portals:
             commands.append(["docker", "stop", *portals])
-        dynamic = [c["Id"] for c in containers
-                   if (PORTAL + "user" in labels(c) or PORTAL + "app" in labels(c))
-                   and owned_networks.intersection(c.get("NetworkSettings", {}).get("Networks", {}))]
+        dynamic = [
+            c["Id"]
+            for c in containers
+            if (PORTAL + "user" in labels(c) or PORTAL + "app" in labels(c))
+            and owned_networks.intersection(c.get("NetworkSettings", {}).get("Networks", {}))
+        ]
         if dynamic:
             commands += [["docker", "stop", *dynamic], ["docker", "rm", *dynamic]]
         commands.append([*compose, "down"])
@@ -60,7 +68,9 @@ def shutdown_commands(containers, networks, root):
 
 
 def inspect(kind):
-    ids = subprocess.check_output(["docker", kind, "ls", "-q", *(["-a"] if kind == "container" else [])], text=True).split()
+    ids = subprocess.check_output(
+        ["docker", kind, "ls", "-q", *(["-a"] if kind == "container" else [])], text=True
+    ).split()
     if not ids:
         return []
     return json.loads(subprocess.check_output(["docker", kind, "inspect", *ids], text=True))
@@ -68,7 +78,9 @@ def inspect(kind):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dry-run", action="store_true", help="show the shutdown commands without running them")
+    parser.add_argument(
+        "--dry-run", action="store_true", help="show the shutdown commands without running them"
+    )
     args = parser.parse_args()
     root = Path(__file__).resolve().parent.parent
     commands = shutdown_commands(inspect("container"), inspect("network"), root)

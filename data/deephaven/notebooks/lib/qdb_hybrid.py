@@ -24,9 +24,9 @@ import time
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
+import qdb_auth
 import qdb_prefix
 import qdb_qwp
-import qdb_auth
 import questdb
 from deephaven.experimental.table_data_service import TableDataService, TableDataServiceBackend
 from deephaven.liveness_scope import LivenessScope
