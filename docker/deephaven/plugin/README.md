@@ -1,6 +1,8 @@
 # qdb-deephaven
 
-QuestDB push subscriptions (the `qdb.pubsub` QuestDB plugin) as Deephaven tables, ingested in Java.
+QuestDB push subscriptions (the `qdb.pubsub` QuestDB plugin, see
+[../../questdb/plugin/README.md](../../questdb/plugin/README.md)) as Deephaven tables, ingested in Java.
+This is the Deephaven extension `qdb-deephaven.jar`: it replaces polling with a push, and no Python is on the data path.
 
 ```
 QuestDB applies a txn -> qdb.pubsub pushes a QWP RESULT_BATCH -> QuestDbSubscription (Java thread)
@@ -8,8 +10,34 @@ QuestDB applies a txn -> qdb.pubsub pushes a QWP RESULT_BATCH -> QuestDbSubscrip
   -> updateGraph.requestRefresh(): the next cycle starts now, not at the next 250 ms tick
 ```
 
-- `QuestDb.blink / ring / appendOnly(host, 9010, table, snapshot[, capacity])` (Groovy/Java), or `python/qdb_java.py` (`push_table`).
-- One subscription per table per JVM. It reconnects by itself: it resubscribes `SINCE max(ts) - 5 s` and drops re-sent rows it already delivered.
+How it works: the QuestDB Java client (`QwpQueryClient`) subscribes on :9010 and hands each
+`RESULT_BATCH` to `QuestDbSubscription`'s handler thread, which copies the columns (`QwpColumns`)
+into Deephaven chunks of a `StreamPublisher`. A `StreamToBlinkTableAdapter` turns them into a blink
+table, and `UpdateGraph.requestRefresh()` after each batch starts an update cycle immediately, so
+`-DPeriodicUpdateGraph.targetCycleDurationMillis` (250 in compose) does not bound latency. The browser
+sees the table through Barrage, whose minimum update interval is 100 ms in compose
+(`-Dbarrage.minUpdateInterval=100`).
+
+- `QuestDb.blink / ring / appendOnly(host, 9010, table, snapshot[, capacity][, where])` (Groovy/Java);
+  `where` is a symbol filter from `QuestDb.symbolFilter(column, values...)`, applied in QuestDB.
+  `snapshot` is `"15m"` (s|m|h|d), `"ALL"`, `"SINCE <ticks>"` or null (live only).
+  - blink: only the rows of the current cycle; ring: the last `capacity` rows; append-only: every row (grows).
+- Python: `data/deephaven/notebooks/lib/qdb_java.py`, `push_table(table, snapshot="15m", capacity=200_000, symbols=None)`:
+  `capacity=0` is a blink table, `N` a ring table, `None` append-only.
+
+  ```python
+  from qdb_java import push_table
+  trades = push_table("trades")                                  # ring, last 200k rows
+  quotes = push_table("quotes", symbols=["BTC-USD"], capacity=50_000)
+  last = trades.last_by(["exchange", "symbol"])                  # updates arrive as new rows (qdb_op = 1)
+  ```
+- One subscription per table (and snapshot/filter) per JVM. It reconnects by itself: it resubscribes
+  `SINCE max(ts) - 5 s` and drops re-sent rows it already delivered (row hashes), so the table is exact across reconnects.
+- **Stall watchdog.** A stream silent for `-Dqdb.stall.seconds` (default 30; 0 disables) is cancelled and
+  resubscribed (hub stuck, half-open socket). Counters: `stalls`, `resubscribes`, `lastProblem`,
+  `millisSinceLastBatch()`; `qdb_java.stats()` returns them per subscription.
+- **Retries** back off 1, 2, 4, 8 s and stay at 8 s (`QuestDbSubscription.java`); the log gets an error line
+  every 2^n consecutive failures from 16 (16, 32, 64, ...), otherwise a warning per failure.
 - Types: numeric, bool, char, timestamps (as Instant), symbol and varchar (as String), DOUBLE[] / DOUBLE[][] (as double[] / double[][]). Other types arrive as text.
 
 ## Credentials
@@ -17,7 +45,7 @@ QuestDB applies a txn -> qdb.pubsub pushes a QWP RESULT_BATCH -> QuestDbSubscrip
 With QuestDB access control on (qdb.acl), every (re)connect sends `Authorization: Bearer <token>`
 from `QDB_TOKEN_FILE` (re-read each time, so a file refreshed before expiry keeps long-lived
 subscriptions going) or `QDB_TOKEN` (`-Dqdb.token.file` / `-Dqdb.token` also work). A rejected
-token fails `start` at once; a revoked grant ends the stream, which retries every second and
+token fails `start` at once; a revoked grant ends the stream, which retries (1, 2, 4, 8 s, then every 8 s) and
 resumes exactly (SINCE + row-hash dedup) when access returns.
 
 ## Build
@@ -29,12 +57,15 @@ of the base image's server plus QuestDB's Java client from Maven Central). Outsi
 ./build.sh <server-jetty-<v>/lib> questdb-client-<v>.jar     # -> target/qdb-deephaven.jar
 ```
 
+The Docker build runs `javac --release 25` (Deephaven 43.1 is Java 25; questdb-client 1.3.12) and the image sets
+`EXTRA_CLASSPATH=/opt/qdb/qdb-deephaven.jar:/opt/qdb/questdb-client.jar`.
+
 Run Deephaven with `EXTRA_CLASSPATH=qdb-deephaven.jar:questdb-client-<v>.jar`.
 
 ## Upgrading Deephaven or the QuestDB client
 
 1. Bump `DEEPHAVEN_IMAGE` and/or `QDB_CLIENT_VERSION` in `docker/deephaven/Dockerfile`
-   (`JDK_IMAGE` must be at least the Java of the Deephaven image, and `javac --release` in the
+   (Current: Deephaven 43.1, Java 25, questdb-client 1.3.12. `JDK_IMAGE` must be at least the Java of the Deephaven image, and `javac --release` in the
    Dockerfile / `build.sh` the same: 25 since Deephaven 43.0, which moved to a Java 25 base).
 2. `docker compose build deephaven`. Compile errors point at moved APIs; the plugin uses:
    - **Deephaven**: `StreamPublisher` / `StreamConsumer`, `StreamToBlinkTableAdapter`,
@@ -50,7 +81,7 @@ Run Deephaven with `EXTRA_CLASSPATH=qdb-deephaven.jar:questdb-client-<v>.jar`.
 
 ## Measured
 
-Setup: Deephaven 42.6 (server-jetty, JDK 25) and QuestDB 10.0.1 + qdb.pubsub in Docker, 2 vCPU.
+Historical setup (the first table; 2026-10): Deephaven 42.6 (server-jetty, JDK 25) and QuestDB 10.0.1 + qdb.pubsub in Docker, 2 vCPU.
 Latency is the age of each row (now minus its timestamp) when a Deephaven listener sees it;
 the timestamp is set when the row is created. The table has 300 rows/s, trades schema,
 DEDUP keys, and 1 % exact re-sends.
@@ -63,7 +94,7 @@ DEDUP keys, and 1 % exact re-sends.
 | cycle-paced, 250 ms | 100 ms | 55 / 104 ms | 182 / 335 ms |
 | cycle-paced, 100 ms | 100 ms | 54 / 105 ms | 111 / 190 ms |
 
-On 43.1 (QuestDB 10.1.0, 300 rows/s, p50 / p99 seen in Deephaven, 43.1 vs 42.7 side by side): 58 / 108 ms vs 59 / 109 ms at a 100 ms flush, 10.4 / 31 ms vs 10.7 / 32 ms at a 10 ms flush.
+On 43.1 (QuestDB 10.1.0, a later run on the same harness, 300 rows/s, p50 / p99 seen in Deephaven, 43.1 vs 42.7 side by side): 58 / 108 ms vs 59 / 109 ms at a 100 ms flush, 10.4 / 31 ms vs 10.7 / 32 ms at a 10 ms flush.
 
 Deephaven adds about 0.3–3 ms on top of the push.
 
@@ -72,4 +103,17 @@ the same keys, no duplicates and the same values. That includes 100k rows at 5k 
 QuestDB restart mid-stream (4 resubscribes; 1,501 re-sent rows dropped; 0 lost).
 
 `test/`: `run_dh.sh`, an app-mode Groovy script (`app.d/`), `trades_ingest.py`,
-`measure.sh`, `matrix.sh` and `verify.py`.
+`fresh.sh` (recreate the table and restart Deephaven), `measure.sh`, `matrix.sh`, `verify.py` and
+`resume.py` (ALTER mid-stream: the subscription must resubscribe and resume with exact rows; uses a
+throwaway `test_dh_resume` table against the running stack).
+
+## Which Deephaven read path
+
+| Path | Use it for | Latency |
+|---|---|---|
+| `qdb_java.push_table` (this plugin) | recent rows of one table, ticking tables, filtered symbols | a few ms to tens of ms (table above) |
+| `qdb_backend.create_live_table` (TableDataService) | the whole table of any size, paged from QuestDB, exact | median ~0.4-0.6 s (polls every 50 ms, 0.3 s settle) |
+| `qdb_hybrid.create_hybrid_table` | larger-than-RAM history plus a pushed tail | push for the tail |
+| `qdb_feed.feed_query` / `feed_table` | views, `LATEST ON`, aggregates, dashboards (small state tables) | ~0.25 s, polls |
+
+Push needs the `qdb.pubsub` port (9010) and cannot read materialized views (they rewrite rows).

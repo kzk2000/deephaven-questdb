@@ -10,21 +10,30 @@ tests/
 ├── README.md             # This file
 ├── conftest.py           # Shared pytest fixtures
 ├── unit/                 # Unit tests
+│   ├── test_binance_ws.py, test_bybit_ws.py   # venue WebSocket subclasses
+│   ├── test_crossarb_lib.py, test_perps_dash_lib.py  # dashboard libraries
+│   ├── test_hybrid_core.py, test_pagecache.py, test_prefix.py  # live-table logic
+│   ├── test_ingest.py, test_init_tables.py, test_pins.py       # ingest, schema, version pins
+│   ├── test_liquidity.py, test_perps.py, test_perps_script.py  # perps
+│   ├── test_qdb_feed.py, test_qwp_normalize.py, test_synthetic_feed.py
 │   ├── test_writer.py    # QuestDB writer unit tests
 │   └── test_imports.py   # Import verification tests
 ├── integration/          # Integration tests
 │   ├── test_orderbooks.py  # Orderbook writing tests
 │   ├── test_trades.py      # Trade writing tests
 │   └── test_queries.py     # SQL query tests
-└── simulation/           # Simulation tests
-    └── test_live_feed.py   # Live feed simulation
+├── simulation/           # Simulation tests
+│   └── test_live_feed.py   # Live feed simulation
+└── utils/                # Manual scripts and helpers
+    ├── check_trades.py, verify_data.py, system_status.py
+    └── synthetic_feed.py
 ```
 
 ## Running Tests
 
 ### All tests
 ```bash
-pytest docker/cryptofeed/tests/
+make pytest          # pinned tool versions (uvx); the supported way
 ```
 
 ### Specific test category
@@ -48,7 +57,7 @@ pytest -v docker/cryptofeed/tests/
 
 1. **QuestDB running**: `docker-compose up -d questdb`
 2. **Tables initialized**: Tables are created automatically by tests
-3. **Python dependencies**: Install from root `requirements.txt`
+3. **Python dependencies**: there is no root `requirements.txt`; `make pytest` runs with the pinned versions (see the `pytest` target in the Makefile)
 
 ## Test Categories
 
@@ -107,7 +116,9 @@ def test_write_orderbook():
 
 ## Manual Test Scripts
 
-For quick manual testing, use the scripts in the project root:
+For quick manual testing, use the scripts in `tests/utils/`:
 - `check_trades.py` - Check trades table data
 - `verify_data.py` - Verify all tables
-- `final_status.py` - Full system status check
+- `system_status.py` - Full system status check (formerly `final_status.py`)
+
+The cryptofeed image does not contain the tests; run them from the checkout.

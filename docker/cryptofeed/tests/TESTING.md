@@ -213,10 +213,8 @@ Shows slowest 10 tests.
 
 ## Running Tests in Docker
 
-```bash
-# Run tests inside cryptofeed container
-docker exec cryptofeed pytest /cryptofeed/tests/ -v
-```
+The cryptofeed image does not contain the tests, so `docker exec cryptofeed pytest` does not
+work. Run `make pytest` from the checkout (it needs a running QuestDB for the integration tests).
 
 ## Debugging
 

@@ -27,7 +27,7 @@ flowchart LR
 - **Ingestion:** cryptofeed 3.0.1, sharded workers, trade deduplication, top-of-book
   quotes, conflated order books, and perps depth/slippage metrics. Configure venues,
   symbols and channels in [feeds.yaml](docker/cryptofeed/feeds.yaml). The checked-in
-  configuration uses a **100 ms** flush interval and retains unacknowledged writes
+  configuration uses a **50 ms** flush interval and retains unacknowledged writes
   in a persistent client spool.
 - **Storage:** WAL tables and materialized views. The `qdb.pubsub` plugin tails
   applied WAL transactions; `qdb.acl` enforces optional table/view/column grants.
@@ -95,10 +95,9 @@ make tenants-down               # same checkout-scoped shutdown as make down; ke
 ```
 
 See the [portal guide](docker/portal/README.md) for OIDC, users, TLS, app publishing,
-Claude chat and MCP. **For the already-running review installation on this
-machine**, use the separate project commands in
-[Current local deployment](docs/CURRENT_STATUS.md#current-local-deployment);
-ordinary `make up` targets a different Compose deployment.
+Claude chat and MCP. `make up` starts the base deployment; a tenant
+deployment is started with `make tenants-up`
+(see [Base stack and tenant mode](docs/CURRENT_STATUS.md#current-base-stack)).
 
 ## Shared notebooks
 
@@ -112,9 +111,10 @@ stack, these files are directly under `notebooks/`.
 | `trades_live_java.py` | Recent live trades from the Java push client |
 | `orderbooks_live_via_questdb_wal.py` | Live paged order books |
 | `trades_chart_live.py` | Interactive TradingView candles and tick charts |
+| `crossarb_dashboard.py` | Cross-exchange arbitrage board (gross/net edge, size, profit) |
 
-`examples/` holds six static/alternative demos. `lib/` holds fourteen support
-modules; imports remain unchanged. Shared files are read-only in personal servers;
+`examples/` holds seven static/alternative demos (including `portal_publish_demo.py`).
+`lib/` holds fifteen support modules; imports remain unchanged. Shared files are read-only in personal servers;
 save your own notebooks outside `shared/`.
 
 ```python
@@ -128,6 +128,52 @@ from qdb_java import push_table
 quotes = push_table('quotes', symbols=['BTC-USD'], capacity=200_000)
 ```
 
+## Extensions: how the pieces fit
+
+Three pieces of custom code sit between the exchanges and the browser. Each has one
+authoritative document.
+
+```
+ exchanges --WebSocket--> cryptofeed workers --QWP/WebSocket :9000--> QuestDB WAL tables
+                                                                         |
+   polling paths (QWP/PG :9000/:8812)                                    | applied WAL txns
+     qdb.get_*, qdb_backend (TableDataService), qdb_feed  <--- SQL ------+
+                                                                         v
+                                                  qdb.pubsub  :9010 (QWP egress, SUBSCRIBE)
+                                                                         |
+                                                       questdb-client (Java, in Deephaven)
+                                                         qdb-deephaven.jar: QWP batch -> chunks
+                                                                         |
+                                           StreamToBlinkTableAdapter + requestRefresh()
+                                                                         |
+                                                    blink / ring / append-only table
+                                                                         |
+                                           Barrage (-Dbarrage.minUpdateInterval=100) --> browser
+```
+
+| Extension | What it is | Document |
+|---|---|---|
+| `qdb.pubsub` | Push subscriptions on :9010 over QuestDB's QWP egress protocol: applied, de-duplicated WAL rows instead of polling | [QuestDB plugin](docker/questdb/plugin/README.md) |
+| `qdb.acl` | Optional JWT authentication and table/column grants for REST, QWP, ILP/HTTP and :9010 | [QuestDB plugin](docker/questdb/plugin/README.md#access-control-optional) |
+| Storage policies + `qdb.tier` | `TO PARQUET` / `TO REMOTE` / `DROP REMOTE` for ageing partitions; **off by default** | [Storage policies](docker/questdb/STORAGE_POLICY.md), [cold storage](docker/questdb/COLD_STORAGE.md) |
+| `qdb-deephaven.jar` | Deephaven-side client of `qdb.pubsub`: a subscription becomes a blink, ring or append-only table | [Deephaven plugin](docker/deephaven/plugin/README.md) |
+
+Which Deephaven read path to use:
+
+| Need | Use |
+|---|---|
+| Recent rows, lowest latency (a few ms to Deephaven) | `qdb_java.push_table` (`qdb-deephaven.jar`) |
+| A whole table of any size, exact, paged from storage | `qdb_backend.create_live_table` (TableDataService, polls, ~0.4-0.6 s) |
+| Results of a view, `LATEST ON` or aggregate (dashboards) | `qdb_feed.feed_query` (polls, small state tables) |
+| Larger-than-RAM history plus a pushed tail | `qdb_hybrid.create_hybrid_table` |
+| One-off analysis | `qdb.get_trades` / `qdb.run_query` (static Arrow) |
+
+Storage policies and cold storage are **off by default**: no table has a policy and
+`QDB_TIER_ENABLED` is unset in `docker-compose.yml` (`SELECT tier_status()` answers
+"cold storage is not enabled"). Local Parquet conversion is enabled per table with
+`ALTER TABLE t SET STORAGE POLICY(TO PARQUET 1 DAY)`; the cold tier needs `make cold-up`
+(see the two guides above).
+
 ## Operations and tests
 
 | Command | Purpose |
@@ -136,7 +182,7 @@ quotes = push_table('quotes', symbols=['BTC-USD'], capacity=200_000)
 | `make down`, `make tenants-down` | Stop all Compose projects from this checkout, including personal/app containers; retain data |
 | `make ps`, `make logs`, `make test` | Base status, logs and health/data checks |
 | `make pytest` | Pinned Python suite; some tests need a running QuestDB |
-| `python3 docker/portal/test/test_claude.py` | Portal tools, OAuth, app and MCP unit tests |
+| `python -m unittest discover -s docker/portal/test` | Portal tests (37: rotation, preview, publishing, claude) |
 | `make cold-up`, `make cold-down` | Base stack with the optional cold-storage overlay |
 
 For a routine image update, use `make build && make up`. **`make rebuild` runs
@@ -151,12 +197,13 @@ project/override arguments to restart a custom deployment.
 
 ## Verification and documentation
 
-The October 26 review validated image builds, live read paths, dashboards, SSO,
+The October 26 review (QuestDB 10.1.0, Deephaven 42.7) validated image builds, live read paths, dashboards, SSO,
 ACL/data-loss regressions, and cold-storage recovery/stress tests. After script
-consolidation, the host suite passed **213 tests with 5 skips**, and a fresh
+consolidation, the host suite passed **213 tests with 5 skips** (2026-10-26 snapshot), and a fresh
 Deephaven server passed the runtime smoke checks. Snapshot/reconnect races and
 parts of app/MCP runtime behavior remain outside that assurance; this is not a
-blanket production-readiness claim.
+blanket production-readiness claim. The 2026-12-05 upgrade to QuestDB 10.2.0 and
+Deephaven 43.1 is recorded in [CURRENT_STATUS.md](docs/CURRENT_STATUS.md#2026-12-05-questdb-1020--deephaven-431).
 
 - [Documentation index](docs/README.md)
 - [Architecture, deployment and current validation](docs/CURRENT_STATUS.md)

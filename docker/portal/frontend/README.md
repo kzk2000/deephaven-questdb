@@ -82,11 +82,11 @@ failures, user preference isolation, disabled services, themes, and responsive
 layout. They do not replace live SSO/backend checks. Screenshots under
 `test-results/` are fixtures for visual review, not claims of live app availability.
 
-### Initial implementation verification
+### Initial implementation verification (historical, 2026-10)
 
 - TypeScript checking and the Vite production build passed; the portal Docker
   image also built successfully with the compiled frontend.
-- 18 Python tests passed (existing suite plus 6 preview HTTP contract tests).
+- 18 Python tests passed at that time (existing suite plus 6 preview HTTP contract tests); the portal suite now has 37 (`python -m unittest discover -s docker/portal/test`).
 - 6 Chromium browser tests passed, with desktop light/dark and mobile captures.
 - The local tenant review deployment was started and checked through real
   Keycloak sign-in as Alice. `/api/preview/overview` returned 200; starting her

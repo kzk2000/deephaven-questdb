@@ -11,7 +11,20 @@ with db.query("SUBSCRIBE trades SNAPSHOT 15m") as result:
         ...
 ```
 
-A separate jar. Pub/sub and access control don't modify QuestDB's source. Cold storage
+**Why.** QuestDB has no way to wait for new rows: a client that wants a live view must poll with
+`count()` / range queries (the repository's TableDataService backend and `qdb_feed` do, at 50 ms to
+seconds). This plugin instead tails the WAL behind QuestDB's apply job and pushes each applied row
+once, a few ms after it becomes visible to SQL. The consumer in this repository is
+[`qdb-deephaven.jar`](../../deephaven/plugin/README.md) (Deephaven tables); any QWP client works.
+
+**Port and framing.** `:9010` (`pubsub.port`), HTTP upgrade to WebSocket, then QuestDB's QWP egress
+frames written by QuestDB's own encoder: `SERVER_INFO` right after the 101, `QUERY_REQUEST` /
+`CREDIT` / `CANCEL` from the client, `RESULT_BATCH` / `CACHE_RESET` / `QUERY_ERROR` back
+(connection-scoped symbol dictionary, Gorilla timestamps, credit flow control). The query text is
+the only thing that differs from `/read/v1`; one subscription per connection.
+
+A separate jar, loaded by `PubSubServerMain` (`-m qdb.pubsub/qdb.pubsub.PubSubServerMain`, the image's
+`CMD`) instead of `ServerMain`. Pub/sub and access control don't modify QuestDB's source. Cold storage
 (`qdb.tier`, see below) needs the QuestDB built from `../questdb-patches` (the image's default).
 
 ## Semantics
@@ -27,8 +40,25 @@ A separate jar. Pub/sub and access control don't modify QuestDB's source. Cold s
     keeps that as a 64-bit hash per key, for keys within `pubsub.dedup.window.seconds` of the
     newest timestamp. It seeds the hashes from the table at start-up, so dedup also holds
     across restarts.
-- **Data events only.** `UPDATE`, `TRUNCATE`, `ALTER`, `REPLACE_RANGE` and schema changes end
-  the stream with a `QUERY_ERROR` that says so. Clients resnapshot and resubscribe.
+- **Snapshot, then WAL tail (MVCC).** A snapshot is an ordinary SQL read at a known `seqTxn`; live
+  rows start right after it, so there is no gap and no overlap. Only *applied* transactions are
+  pushed, so a row is never visible in the stream before it is visible to SQL. SYMBOL keys are
+  resolved per transaction (`SymbolMapDiff`), not with WalReader's segment-cumulative map.
+- **Snapshot window.** `SNAPSHOT <n>s|m|h|d` is bounded from QuestDB's engine clock and applied like
+  `SINCE` (micro or nanosecond ticks per the designated column). It used to use SQL `now()`, which
+  is epoch 0 in the plugin's execution context, so every windowed snapshot streamed the whole table
+  (on a 4M-row table that hit the 2,000,000 pending-row limit). `pubsub.max.snapshot.rows` caps a snapshot.
+- **Events that end a stream.** Only data transactions are streamed. The stream ends with a
+  `QUERY_ERROR` naming the cause for: `UPDATE` / `ALTER` (SQL transactions, so every `ALTER`, even
+  a no-op `SET TTL`), `TRUNCATE`, materialized-view invalidation or refresh state, `REPLACE_RANGE`
+  (a materialized-view refresh rewriting its range), a table schema change, "subscriber too slow"
+  (more than `pubsub.max.pending.rows`, 2,000,000, queued for one subscriber), and "hub fell behind
+  the WAL purge" (QuestDB purged a WAL segment before the hub read it). Most messages end in
+  `resnapshot and resubscribe`.
+- **Client recovery.** Resubscribe. A client that kept state resumes with `SUBSCRIBE <t> SINCE
+  <max ts seen minus an overlap>` and drops rows it already has (the Deephaven client hashes every
+  row); a stateless one takes a fresh `SNAPSHOT`. Materialized views rewrite their open bucket, so
+  they cannot be subscribed to as an append stream; poll them (`qdb_feed.feed_query`).
 - **Two extra columns** on every row:
   - `qdb_op`: 0 insert, 1 update, 2 upsert (key older than the dedup window), 3 snapshot
   - `qdb_seq_txn`: the WAL transaction the row came from
@@ -42,7 +72,7 @@ SUBSCRIBE <table> SNAPSHOT ALL       -- whole table, then live
 ```
 
 ```
-SUBSCRIBE <table> SINCE <ticks>      -- rows with ts >= ticks (table units), then live
+SUBSCRIBE <table> SINCE <ticks>      -- rows with ts >= ticks (table units, micro or nano), then live
 HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width>   -- finite: exact counts per bucket
 ```
 
@@ -51,9 +81,9 @@ search on the designated timestamp. Its result is exact *as of* the transaction 
 `seq_txn`, which SQL cannot give under concurrent commits. The last row (bucket NULL) carries
 the total and that transaction.
 
-The snapshot and the live rows that follow it are seamless. The snapshot is taken at a
-known `seqTxn`, and live rows start right after it.
-
+`SINCE` is how a client that pages older history itself, or reconnects, attaches the stream at a
+fixed watermark. Each `SUBSCRIBE` may end with the optional symbol filter below. Keywords are
+case-insensitive and a trailing `;` is allowed.
 
 **Symbol filter** (per subscriber): `SUBSCRIBE quotes SNAPSHOT 15m WHERE symbol IN ('BTC-USDT', 'ETH-USDT')`
 or `WHERE symbol = 'BTC-USDT'`. The column must be a SYMBOL column; values are single-quoted (`''`
@@ -180,7 +210,9 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
 ## Design notes
 
 - **One thread** runs the socket loop and every table hub. WAL decoding and dedup happen once
-  per table. Each subscriber gets QuestDB's own `QwpResultBatchBuffer` encoding: its
+  per table, with one `WalReader` per WAL directory rebound incrementally (a single reader rebound
+  across WALs re-walked the segment's whole event file per transaction under QuestDB's global
+  FdCache lock, fell behind under load and lost the segment to the purge). Each subscriber gets QuestDB's own `QwpResultBatchBuffer` encoding: its
   connection-scoped symbol dictionary, Gorilla timestamps and credit flow control.
 - **Wire compatibility.** Frames are written by QuestDB's `QwpEgressFrameWriter` and
   `QwpResultBatchBuffer`. The handshake uses `QwpIngressHttpProcessor.writeResponse`, followed
@@ -193,12 +225,28 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
 ## Limits (v1)
 
 - One subscription per connection. Open more connections for more tables.
-- No resume from an arbitrary offset. Reconnecting clients resnapshot. The Deephaven backend
-  in `data/deephaven/notebooks/` covers the gap with a short snapshot and drops rows it already has.
+- Resume is by timestamp, not by transaction offset: `SINCE <ticks>` re-sends every row with
+  `ts >= ticks`, so a client needs its own dedup (the Deephaven client keeps row hashes). Rows
+  arriving later than the overlap behind the newest timestamp are not recovered.
+- A stream ends on `ALTER` / `UPDATE` / `TRUNCATE` / `REPLACE_RANGE` (see Semantics); the repository's
+  `init_questdb_tables.py` therefore only ALTERs when the state differs.
 - `SNAPSHOT` runs on the pub/sub thread, so a very large snapshot briefly delays other
   subscribers.
 - Very high-cardinality SYMBOL columns grow the per-connection dictionary without bound
   (no mid-stream cache reset).
+
+## Tests
+
+All take `QDB_HTTP` / `QDB_PUBSUB` and create and drop throwaway tables; never point them at the live stack.
+
+| Script | Covers |
+|---|---|
+| `test/pubsub_checks.py` | SUBSCRIBE (SNAPSHOT ALL / `<n>s` / `<n>m`, micro and TIMESTAMP_NS, SINCE), live rows, dedup, WHERE, HISTOGRAM vs SQL, stream-ending events |
+| `test/hub_multiwal.py` | many concurrent WALs: exactly-once, in order, latency; ALTER ends the stream and `SINCE` resumes |
+| `test/acl_checks.py` | `qdb.acl`: REST, QWP, ILP/HTTP and pub/sub grants, column grants, revoke mid-stream, expired and forged tokens |
+| `test/e2e_live.py` | exactness of the hybrid table under live ingest |
+| `test/tier/` | cold storage (`tier/README.md`) |
+| `docker/cryptofeed/tests/unit/test_hybrid_core.py` | hybrid-table logic |
 
 ## Deephaven
 

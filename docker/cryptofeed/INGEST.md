@@ -43,11 +43,12 @@ QuestDB side: `quotes` is HOUR-partitioned with a 3-day TTL (`QUESTDB_QUOTES_TTL
 (timestamp, exchange, symbol), plus `quotes_1s` (SAMPLE BY 1s: last bid/ask/sizes, mean spread in
 bps, updates). Symbol columns get capacity 16384 (`QUESTDB_SYMBOL_CAPACITY`); existing tables are
 raised at startup. Each worker flush is one WAL commit per table: keep `flush_ms` ≥ 50 with many workers.
+Current config: `flush_ms: 50` and spot `books.interval_ms: 50` in `feeds.yaml` (`QUESTDB_AUTO_FLUSH_MS=50` in compose; 25 ms measured worse under host load).
 
-## Tested (2026-10-17, synthetic feeds into a real QuestDB)
+## Tested (2026-10-17, synthetic feeds into a real QuestDB; historical)
 
 3 workers, 320 symbols, ~2.6k msg/s, 20 s: trades 32,320 sent = 32,320 stored (replays dropped, no
 duplicate ids), quote changes 8,320 = 8,320, books 618 = 618, stats and health rows present, the
 `quotes_1s` view complete. Workers survived a QuestDB restart. A Deephaven subscription filtered to
 3 of 320 symbols stayed equal to QuestDB (210 = 210) across that restart. Unit tests:
-`tests/unit/test_ingest.py`. Not run here: cryptofeed against live venues (no exchange access).
+`tests/unit/test_ingest.py`. Not run in that session (historical): cryptofeed against live venues; the live stack has run it against Coinbase, Kraken, Bitstamp and the perps venues since.

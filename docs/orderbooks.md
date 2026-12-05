@@ -17,7 +17,9 @@ asks: [[50001.0, 50002.0, 50003.0], [1.2, 0.8, 2.5]]
 
 Rows are written by `QuestDBWriter.write_orderbook` (official SDK, QWP over WebSocket, numpy
 arrays, top 20 levels by default). Spot books are BTC-USD from Coinbase, Bitstamp and Kraken;
-perp books (BTC/ETH, see `perps.py`) have their sizes converted to base coin. The perps liquidity
+perp books (BTC/ETH/SOL, see `perps.py`) have their sizes converted to base coin. Hyperliquid's
+l2Book channel pushes only a few snapshots a minute, so it also writes 1-level BBO rows (from its
+`bbo` channel) at most every 0.1 s per symbol (`bbo_interval` in `perps.py`). The perps liquidity
 metrics (`perps_liquidity`) are computed at ingest from the full in-memory book, not from these
 20 stored levels.
 

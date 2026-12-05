@@ -5,6 +5,13 @@ its custom QuestDB 10.2.0 build. Once a partition is old enough, one node upload
 node serves it from that bucket, so a two- or three-node setup keeps one copy of its history
 instead of one per node. Each node keeps about 1 KB on local disk per remote partition.
 
+**Off by default.** The base stack has no storage policy and `QDB_TIER_ENABLED` is unset, so
+`SELECT tier_status()` answers "cold storage is not enabled". Local Parquet needs only a policy
+(`ALTER TABLE t SET STORAGE POLICY(TO PARQUET 1 DAY)`, see [STORAGE_POLICY.md](STORAGE_POLICY.md));
+the remote stages need `make cold-up` first (below). Code: `docker/questdb/plugin/src/main/java/qdb/tier/`
+plus the patch's `RemotePartitions`. In 10.2.0 the WAL-table `TO PARQUET` step goes through
+QuestDB's own compaction job (`tryRequestParquetConversion`); the remote stages are unchanged.
+
 ```sql
 ALTER TABLE trades SET STORAGE POLICY(TO PARQUET 1 DAY, TO REMOTE 7 DAYS, DROP REMOTE 1 YEAR);
 
@@ -185,8 +192,9 @@ through a read-only rclone mount. `e2e.py` passed 61 of 61 checks in 3 consecuti
 table was suspended, and the 13 remote partitions converged on both. The storage-policy checks
 (`questdb-patches/test/storage_policy.sh`) pass 31 of 31 on the same build.
 
-**Not run:** the Docker build and `docker-compose.cold.yml` (no registry or Maven access here),
-real AWS/MinIO, and cold storage with `qdb.acl` on.
+**Not run in that 10.0.1-era session (historical):** the Docker build and `docker-compose.cold.yml`
+(no registry or Maven access there; the image and the in-image tests ran later, see "Current
+validation"), real AWS/MinIO, and cold storage with `qdb.acl` on.
 
 ## Differences from Enterprise and limits
 

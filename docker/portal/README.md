@@ -61,13 +61,16 @@ make tenants-down                   # stop all deployments from this checkout; r
 ## Shared notebooks
 
 The File Explorer's `notebooks/shared/` directory is a read-only mount of the
-repository scripts. It contains five main entry points:
+repository scripts. It contains six main entry points:
 
 - `perps_dashboard.py`: liquidity, prices, basis and flow.
 - `ingest_dashboard.py`: worker health and ingestion metrics.
 - `trades_live_java.py`: recent trades through Java push.
 - `orderbooks_live_via_questdb_wal.py`: paged live order books.
 - `trades_chart_live.py`: TradingView charts.
+- `crossarb_dashboard.py`: cross-exchange arbitrage board.
+
+`examples/portal_publish_demo.py` is the synthetic dashboard used for the publishing walkthrough below.
 
 `examples/` contains static snapshots and alternate trade-table demos. `lib/`
 contains support modules, available by their existing import names (`qdb`,
@@ -148,7 +151,7 @@ in the portal. One tool registry (`tools.py`) serves both entry points:
 - Not exposed: other users' servers or files, admin actions, QuestDB writes. Code Claude runs has the same
   power as code the user types in the Code Studio (the user's own container and grants), and every tool call
   is logged (`tool <chat|mcp> <user> <tool> ...`).
-- Tests: `python3 docker/portal/test/test_claude.py` (OAuth, MCP protocol, tools, chat; no Docker).
+- Tests: the full portal suite is `python -m unittest discover -s docker/portal/test` (37 tests: rotation, preview, publishing, claude; no Docker). `test_claude.py` alone covers OAuth, MCP protocol, tools and chat. Bad input to the portal's JSON endpoints returns 400. App keys rotate only when a user loses access, asynchronously, and the sweep retries (`rotate_pending`).
 
 ## Published apps (persistent queries for Community)
 

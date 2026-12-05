@@ -1,5 +1,9 @@
 # Test Organization Complete ✅
 
+> **Historical** record of the original test reorganisation. For the current layout and commands
+> see [README.md](README.md) (scripts live in `tests/utils/`; `final_status.py` is now
+> `system_status.py`; run `make pytest`).
+
 ## Overview
 
 Organized all test files into a proper test directory structure under `docker/cryptofeed/tests/` for better maintainability and future development.

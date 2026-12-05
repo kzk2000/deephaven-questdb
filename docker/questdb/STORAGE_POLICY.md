@@ -8,6 +8,23 @@ late (O3) rows, DEDUP and the pub/sub plugin keep working on converted partition
 storage turned on, the same policy also moves partitions to an object store and drops them there
 (`TO REMOTE`, `DROP REMOTE`); see [COLD_STORAGE.md](COLD_STORAGE.md).
 
+## Status: off by default
+
+No table in the base stack has a storage policy (`SHOW CREATE TABLE trades` has no
+`STORAGE POLICY` clause; `SELECT * FROM storage_policies()` is empty), and the cold tier
+is off (`QDB_TIER_ENABLED` is unset in `docker-compose.yml`; `SELECT tier_status()` fails with
+"cold storage is not enabled on this node"). The syntax is compiled in; the job runs but has
+nothing to do until a policy is set.
+
+- **Local Parquet:** run `ALTER TABLE trades SET STORAGE POLICY(TO PARQUET 1 DAY);` (admin
+  when `qdb.acl` is on). It converts everything already older than a day right away.
+  Materialized views and views cannot have a policy; the hourly `trades` partitions are small, so
+  choose the threshold with `table_partitions('trades')` in view.
+- **Cold tier (`TO REMOTE` / `DROP REMOTE`):** `make cold-up` (`docker-compose.cold.yml`
+  sets `QDB_TIER_ENABLED=true`, a local S3 stand-in and the rclone mount; real buckets use
+  `QDB_TIER_S3_*`), then add the remote stages. See [COLD_STORAGE.md](COLD_STORAGE.md).
+- **Undo:** `ALTER TABLE trades DROP STORAGE POLICY` (converted partitions stay Parquet).
+
 ```sql
 -- at creation (after PARTITION BY / TTL, before or after WAL)
 CREATE TABLE trades_archive (ts TIMESTAMP, sym SYMBOL, px DOUBLE)
@@ -38,8 +55,8 @@ SHOW CREATE TABLE trades;                    -- includes STORAGE POLICY(...)
 ## How it runs
 
 - One thread (`questdb-storage-policy`) checks every table with a policy every
-  `storage.policy.check.interval` (default 5 min; `QDB_STORAGE_POLICY_CHECK_INTERVAL=60000` in the
-  compose environment for 1 min) and right after a `SET` / `CREATE` / `ENABLE`. Failed tables are
+  `storage.policy.check.interval` (default 5 min; `QDB_STORAGE_POLICY_CHECK_INTERVAL=60000` is set only
+  in `docker-compose.cold.yml`, for 1 min) and right after a `SET` / `CREATE` / `ENABLE`. Failed tables are
   retried after `storage.policy.retry.interval` (10 s). `storage.policy.worker.count=0` turns it off.
 - WAL tables (since 10.2.0): the job hands each aged partition to QuestDB's own partition
   compaction job (`PartitionCompactionRequestQueue.tryRequestParquetConversion`, the hook the
@@ -61,7 +78,8 @@ identical before and after conversion for every column type (checksums, incl. de
 binary, uuid, long256); 40 s of ILP ingest at ~9k rows/s with 20 % O3 rows into the partitions being
 converted: 356,500 rows sent = stored, no duplicates, no WAL apply stall; `kill -9` during an encode
 recovers on restart; the pub/sub plugin starts and runs alongside. The Docker build itself (Maven
-inside `docker compose build`) was not run here: no Maven Central access.
+inside `docker compose build`) was not run in that session (no Maven Central access); the image
+has been built since, see "Current validation".
 
 ## Limits
 

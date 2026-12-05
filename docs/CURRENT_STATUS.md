@@ -1,6 +1,6 @@
 # Current stack: architecture and operations
 
-Documentation snapshot: **October 26, 2026**. Source configuration defines defaults;
+Documentation snapshot: **October 26, 2026**, updated for the **December 5, 2026** QuestDB 10.2.0 / Deephaven 43.1 upgrade (see the validation entry below). Source configuration defines defaults;
 the review logs record what was tested. Neither is a continuous health guarantee.
 
 ## Components and versions
@@ -11,7 +11,7 @@ the review logs record what was tested. Neither is a continuous health guarantee
 | Deephaven | `deephaven-qdb:43.1` | `ghcr.io/deephaven/server-ui:43.1` plus the Java push plugin and notebook dependencies |
 | Ingest | cryptofeed 3.0.1; Python 3.13.16 | Supervised market-data workers |
 | Python QuestDB SDK | 6.1.0 | Ingest and Arrow query client |
-| Java QuestDB client | 1.3.9 | Deephaven plugin QWP client |
+| Java QuestDB client | 1.3.12 | Deephaven plugin QWP client |
 | Portal | repository Python service; pydeephaven 43.1.0 | User/container lifecycle, notebook tools, apps, chat/MCP |
 | Traefik | `traefik:v3.6` | Browser routing and forward-auth chain |
 | oauth2-proxy | `v7.12.0` | OIDC browser sessions |
@@ -33,9 +33,9 @@ venue connectivity and configured symbols. Coinbase uses the repository's public
 Exchange WebSocket adapter.
 
 Trades and quotes are written through the QuestDB SDK. The default configuration
-uses QWP on port 9000 with a **100 ms flush interval**. `QUESTDB_PROTOCOL=http`
+uses QWP on port 9000 with a **50 ms flush interval**. `QUESTDB_PROTOCOL=http`
 selects ILP/HTTP. Unacknowledged rows use the `cryptofeed-spool` volume. Quotes skip
-unchanged values; spot book snapshots default to 20 levels and a 100 ms conflation
+unchanged values; spot book snapshots default to 20 levels and a 50 ms conflation
 interval. Worker metrics are emitted every 10 seconds. See the
 [ingestion guide](../docker/cryptofeed/INGEST.md) for controls and scaling.
 
@@ -82,10 +82,11 @@ hybrid/push variants when those late rows must remain visible. An in-memory log
 with no capacity is not bounded storage. Reconnect behavior has the limitations
 listed under validation below.
 
-Five scripts remain at the notebook root: `perps_dashboard.py`,
+Six scripts remain at the notebook root: `perps_dashboard.py`,
 `ingest_dashboard.py`, `trades_live_java.py`,
-`orderbooks_live_via_questdb_wal.py` and `trades_chart_live.py`. Six alternative
-scripts are in `examples/`; fourteen support modules are in `lib/`. See the
+`orderbooks_live_via_questdb_wal.py`, `trades_chart_live.py` and
+`crossarb_dashboard.py`. Seven alternative scripts are in `examples/`
+(including `portal_publish_demo.py`); fifteen support modules are in `lib/`. See the
 [notebook guide](../data/deephaven/notebooks/README.txt).
 
 ## Base and tenant modes
@@ -173,48 +174,29 @@ development stand-in, not a separate durable backup service. Follow the
 [storage-policy](../docker/questdb/STORAGE_POLICY.md) and
 [cold-storage](../docker/questdb/COLD_STORAGE.md) guides for operational details.
 
-## Current local deployment
+## Current base stack
 
-The review session intentionally used isolated projects and data. The base review stack and tenant stack use **different QuestDB databases**.
-Both were stopped while validating the repaired `make down` command; their data
-volumes remain. The later Data Workspace preview validation restarted the tenant
-portal, QuestDB, Traefik, OAuth proxy, and Keycloak/PostgreSQL, plus Alice's personal
-workspace. The base review stack and ingestion were not restarted. The portal is
-at `http://dh.localhost:8000/`; its new overview is at
-`http://dh.localhost:8000/preview/`. Check live container status before relying on
-this snapshot.
+The base stack is the Compose project of this checkout: `make build && make up` starts
+`questdb`, `cryptofeed` and `deephaven` on network `quest_ntw`; check it with `make ps`
+and `make test`. Tenant mode is `make tenants-up` (portal, Traefik, oauth2-proxy,
+optional Keycloak) and `make cold-up` adds the cold-storage overlay. `make down`
+discovers every Compose project created from this checkout (preview:
+`python3 -B scripts/stack_down.py --dry-run`). Check live container status before
+relying on any snapshot in this document.
 
-| Project | Containers / endpoints | Database data |
-|---|---|---|
-| `dq-review` | `dq-review-*`; Deephaven :10000, QuestDB :9000/:8812/:9010 | `/tmp/dq-review/data/questdb` |
-| `dq-tenant-review` | `dq-tenant-*`; portal :8000, QuestDB loopback :39000/:39010 | `/tmp/dq-review/tenant-data` |
+### Historical note (2026-10-26): isolated review deployment
 
-The tenant test credentials are session-specific; they are not defaults for a
-new installation. Secrets are in `/tmp/dq-review/tenants.env` and are not committed.
-This directory also holds override files. Run these from the repository root:
-
-```bash
-# Base review stack status (use the same prefix with logs/up/down).
-docker compose -p dq-review \
-  -f docker-compose.yml -f /tmp/dq-review/compose.yml ps
-
-# Tenant review stack status.
-docker compose --env-file /tmp/dq-review/tenants.env -p dq-tenant-review \
-  -f docker-compose.yml -f docker-compose.tenants.yml \
-  -f /tmp/dq-review/tenants.yml ps
-```
-
-Use the matching project/overrides when operating these services. `make down` now discovers and stops both review projects. Other default Make
-commands, including `make up`, target the normal deployment; use the matching
-project/override arguments with `up -d` to restart these review services. `/tmp` data and
-configuration are temporary: preserve/migrate them deliberately before treating
-this machine as a durable deployment. Cold-storage, ACL-probe and app-probe test
-containers were removed after testing; cold storage is not currently enabled in
-these two review stacks.
+The October review used two isolated projects, `dq-review` (base stack, data under
+`/tmp/dq-review/data/questdb`) and `dq-tenant-review` (tenant stack, data under
+`/tmp/dq-review/tenant-data`, secrets in `/tmp/dq-review/tenants.env`). They used
+different QuestDB databases and temporary override files in `/tmp`. That directory
+and those projects no longer exist; the commands that targeted them are not kept.
 
 ## Validation and remaining work
 
-| Recorded check | Result |
+Recorded October 26, 2026 (QuestDB 10.1.0, Deephaven 42.7):
+
+| Recorded check (2026-10-26) | Result |
 |---|---|
 | QuestDB, Deephaven, cryptofeed, portal builds | Passed |
 | Host Python suite after consolidation | 213 passed, 5 cryptofeed-dependent skips |
@@ -225,10 +207,10 @@ these two review stacks.
 | Cold-storage functional suite | 61 checks passed, including recovery and bootstrap |
 | Cold-storage stress | 3,263 inserts, 1,087 late writes; both nodes ended with 28,343 identical rows |
 | Fresh-server smoke after consolidation | Static, Java/Python push, hybrid and both dashboards passed |
-| Browser SSO on Deephaven 42.7 | Own-server access, cross-user denial, admin access, no-group denial and logout passed |
+| Browser SSO on Deephaven 42.7 (2026-10-26) | Own-server access, cross-user denial, admin access, no-group denial and logout passed |
 
 Reproduce the base checks with `make test` and `make pytest`; run portal unit tests
-with `python3 docker/portal/test/test_claude.py`. The storage-policy harness is
+with `python -m unittest discover -s docker/portal/test`. The storage-policy harness is
 `docker/questdb/questdb-patches/test/storage_policy.sh`; it requires the short
 check/retry intervals documented in its header. The opt-in ACL/cold regressions
 in `tests/stack/test_runtime.py` need dedicated configured endpoints. Cold-tier
@@ -267,3 +249,34 @@ version 4. Personal workspaces were not restarted. See
 The published v4 server is healthy. Browser inspection verified two charts, each
 with three 120-point series; Alice can view the shared app, Alice receives 403
 for Ops's IDE, and an administrator opening Alice's IDE cannot publish from it.
+
+## 2026-12-05: QuestDB 10.2.0 / Deephaven 43.1
+
+Upgrade of the custom builds (`f3c4070`, `aeace01`, `a85ca51`, `cd59b97`, `5ad74dc`) with
+these recorded results:
+
+- **Plugins:** both Java plugins compile unchanged against QuestDB 10.2.0 and Deephaven 43.1
+  (`javac --release 25`, Java client 1.3.12). `SecurityContext.java` and `cairo/security/`
+  are unchanged, so `AclSecurityContext` needs no new override. The `/docker-entrypoint.sh` JVM
+  flags equal 10.1.0's.
+- **Storage-policy patch:** rebased onto 10.2.0. WAL-table Parquet conversion now goes through
+  QuestDB's compaction job (`tryRequestParquetConversion`). All 31 checks of
+  `questdb-patches/test/storage_policy.sh` pass on the `questdb-pubsub:10.2.0-test` image.
+- **Cold storage:** `plugin/test/tier/e2e.py` ALL PASSED (302 s); `stress.py` passed
+  (2,284 inserts, 761 late into old partitions, 27,364 rows exact on both nodes).
+- **Pub/sub fixes found on the way:** `SNAPSHOT <n>s|m|h|d` streamed the whole table because
+  SQL `now()` is epoch 0 in the plugin's context (bound now from the engine clock); one
+  `WalReader` per WAL directory (the shared reader fell behind and QuestDB purged the segment).
+  Checked by `test/pubsub_checks.py`, `test/hub_multiwal.py`, `test/acl_checks.py`.
+- **Deephaven plugin:** stall watchdog, 1-8 s backoff, loud failure logging; `test/resume.py`
+  (ALTER mid-stream, exact rows). 43.1 vs 42.7 at 300 rows/s, seen in Deephaven p50 / p99:
+  58 / 108 ms vs 59 / 109 ms (100 ms flush), 10.4 / 31 ms vs 10.7 / 32 ms (10 ms flush).
+- **Python client 6.1.0:** no code change. The IDE publish patch applies to web-client-ui
+  v1.34.2 unchanged (offsets only); `npm run types` passes.
+- **Latency tuning (`80052fa`):** 50 ms client flush and spot books, Barrage minimum update
+  interval 100 ms. `init_questdb_tables.py` only ALTERs when state differs, because every ALTER
+  ends all push subscriptions.
+- **New:** cross-exchange arbitrage dashboard (`crossarb_dashboard.py`).
+
+The October 26 results above (10.1.0 / 42.7) were not re-run in full; this entry lists
+only what was re-run on 2026-12-05.
