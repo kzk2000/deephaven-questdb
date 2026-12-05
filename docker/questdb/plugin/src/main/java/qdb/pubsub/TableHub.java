@@ -55,7 +55,13 @@ final class TableHub {
     private final List<Subscriber> subs = new ArrayList<>();
     private final RowHasher hasher = new RowHasher();
     private final MappedRecord mrec = new MappedRecord();
-    private final WalReader walReader;
+    // One WalReader per WAL directory. A WalReader rebound to the same (wal, segment) folds only the
+    // symbol events appended since its last bind; alternating between WALs on one shared reader
+    // re-walks the segment's whole event file (one mremap per event, under QuestDB's global
+    // FdCache lock) for every transaction, which made the hub fall behind the WAL purge.
+    private static final int MAX_WAL_READERS = 64;
+    private final java.util.HashMap<Integer, WalSlot> walSlots = new java.util.HashMap<>();
+    private WalReader walReader;
     private final WalEventReader eventReader;
     private final Path path = new Path();
     private final LongLongMap txnKeys = new LongLongMap(1 << 12);
@@ -67,10 +73,6 @@ final class TableHub {
     private DedupIndex index;
     private long published;                   // highest seqTxn fully processed
     private long idleSince;
-    // WAL column map cache
-    private int mapWalId = -1;
-    private int mapSegmentId = -1;
-    private int[] walMap;
     // slow-path scratch
     private long[] kh = new long[1024];
     private long[] vh = new long[1024];
@@ -83,7 +85,6 @@ final class TableHub {
         this.token = token;
         this.cfg = cfg;
         this.sqlCtx = sqlCtx;
-        this.walReader = new WalReader(engine.getConfiguration());
         this.eventReader = new WalEventReader(engine.getConfiguration());
         try {
             init();
@@ -134,7 +135,7 @@ final class TableHub {
         for (int i = 0; i < identityMap.length; i++) {
             identityMap[i] = i;
         }
-        mapWalId = -1;
+        closeWalSlots();
         index = null;
         long seeded = 0;
         if (schema.hasDedup) {
@@ -172,7 +173,15 @@ final class TableHub {
      * The subscriber then receives only rows of later transactions.
      */
     long snapshot(long seconds, Subscriber sink, SnapshotBuffer buf, String and) {
-        return snapshotWhere(seconds < 0 ? "" : " WHERE " + schema.tsColumn() + " >= dateadd('s', -" + seconds + ", now())", sink, buf, and);
+        if (seconds < 0) {
+            return snapshotWhere("", sink, buf, and);
+        }
+        // The bound is computed here, not with SQL now(): this execution context never runs
+        // initNow() (QuestDB's HTTP/PG processors do, per query), so now() was ~epoch 0 and every
+        // SNAPSHOT <n>s|m|h|d returned the whole table.
+        long nowMicros = engine.getConfiguration().getMicrosecondClock().getTicks();
+        long fromMicros = nowMicros - Math.min(seconds, nowMicros / 1_000_000L) * 1_000_000L;
+        return snapshotSince(schema.nanos ? fromMicros * 1_000L : fromMicros, sink, buf, and);
     }
 
     /** Snapshot of rows with {@code ts >= ticks} (designated timestamp units). */
@@ -270,7 +279,8 @@ final class TableHub {
                 WalEventCursor ec = WalTxnDetails.openWalEFile(path, eventReader, cur.getSegmentTxn(), txn);
                 final byte type = ec.getType();
                 if (!WalTxnType.isDataType(type)) {
-                    String what = type == WalTxnType.TRUNCATE ? "TRUNCATE" : type == WalTxnType.SQL ? "UPDATE/ALTER" : "non-data change";
+                    String what = type == WalTxnType.TRUNCATE ? "TRUNCATE" : type == WalTxnType.SQL ? "UPDATE/ALTER"
+                            : type == WalTxnType.MAT_VIEW_INVALIDATE ? "materialized view invalidation/refresh state" : "non-data change (WAL txn type " + type + ")";
                     reset(QwpConstants.STATUS_SCHEMA_MISMATCH, what + " at seqTxn " + txn + "; resnapshot and resubscribe");
                     return true;
                 }
@@ -291,7 +301,13 @@ final class TableHub {
         } catch (Throwable t) {
             LOG.error().$("pubsub hub failed reading WAL [table=").$(token.getTableName())
                     .$(", publishedSeqTxn=").$(published).$(", error=").$(t).I$();
-            reset(QwpConstants.STATUS_INTERNAL_ERROR, "stream interrupted at seqTxn " + published + " (" + t.getMessage() + "); resnapshot and resubscribe");
+            // A WAL segment QuestDB already purged (the hub fell behind the apply/purge jobs) cannot be
+            // read any more: end the streams with a plain reason; subscribers resubscribe with a
+            // snapshot that covers the gap (the hub itself re-seeds from the table in reset()).
+            final String msg = String.valueOf(t.getMessage());
+            final boolean purged = msg.contains("does not exist") || msg.contains("could not open");
+            reset(QwpConstants.STATUS_INTERNAL_ERROR, (purged ? "hub fell behind the WAL purge" : "stream interrupted")
+                    + " at seqTxn " + published + " (" + msg + "); resnapshot and resubscribe");
         }
         return true;
     }
@@ -306,27 +322,62 @@ final class TableHub {
         return trackedFrom != Numbers.LONG_NULL && from + 1 >= trackedFrom && divergence <= from;
     }
 
-    private int[] walMap(int walId, int segmentId) {
-        if (walId == mapWalId && segmentId == mapSegmentId) {
-            return walMap;
+    /** a reader and its column map for one WAL directory; the map is rebuilt when its segment changes */
+    private static final class WalSlot {
+        final WalReader reader;
+        int segmentId = -1;
+        int[] map;
+
+        WalSlot(WalReader reader) {
+            this.reader = reader;
         }
-        RecordMetadata m = walReader.getMetadata();
+    }
+
+    private void closeWalSlots() {
+        for (WalSlot s : walSlots.values()) {
+            Misc.free(s.reader);
+        }
+        walSlots.clear();
+        walReader = null;
+    }
+
+    private int[] walMap(WalSlot sl, int segmentId) {
+        if (sl.map != null && sl.segmentId == segmentId) {
+            return sl.map;
+        }
+        RecordMetadata m = sl.reader.getMetadata();
         int n = schema.columnCount();
         int[] map = new int[n];
         for (int i = 0; i < n; i++) {
             int c = m.getColumnIndexQuiet(schema.names[i]);
             map[i] = c >= 0 && m.getColumnType(c) == schema.types[i] ? c : -1;
         }
-        mapWalId = walId;
-        mapSegmentId = segmentId;
-        walMap = map;
+        sl.segmentId = segmentId;
+        sl.map = map;
         return map;
     }
 
     private void processRows(long txn, int walId, int segmentId, long lo, long hi, boolean clean) {
-        walReader.of(token, WalUtils.WAL_NAME_BASE + walId, segmentId, hi);
+        WalSlot sl = walSlots.get(walId);
+        if (sl == null) {
+            if (walSlots.size() >= MAX_WAL_READERS) {
+                closeWalSlots();
+            }
+            sl = new WalSlot(new WalReader(engine.getConfiguration()));
+            walSlots.put(walId, sl);
+        }
+        if (sl.segmentId != segmentId) {
+            sl.map = null;
+        }
+        walReader = sl.reader;
+        try {
+            sl.reader.of(token, WalUtils.WAL_NAME_BASE + walId, segmentId, hi);
+        } catch (Throwable t) {
+            sl.map = null;
+            throw t;
+        }
         final WalDataRecord rec = (WalDataRecord) walReader.getDataCursor().getRecord();
-        final int[] map = walMap(walId, segmentId);
+        final int[] map = walMap(sl, segmentId);
         final int n = schema.columnCount();
         txnSymbols.bind(map);
         mrec.of(rec, map, n, txnSymbols);
@@ -528,7 +579,7 @@ final class TableHub {
     void close() {
         Misc.free(symReader);
         symReader = null;
-        Misc.free(walReader);
+        closeWalSlots();
         Misc.free(eventReader);
         Misc.free(path);
     }
