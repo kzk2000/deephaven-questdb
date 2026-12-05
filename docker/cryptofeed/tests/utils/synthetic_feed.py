@@ -10,7 +10,7 @@ drop them, but only where no real rows share the hour:
     ALTER TABLE trades DROP PARTITION LIST '2026-10-24T17';   -- and the same for orderbooks
 
 Run from the repo root with the stack up (the writer needs numpy and the questdb SDK):
-    uv run --no-project --with numpy==2.5.3 --with questdb==5.0.0 \\
+    uv run --no-project --with numpy==2.5.3 --with questdb==6.1.0 \\
         python3 -I docker/cryptofeed/tests/utils/synthetic_feed.py --seconds 120 --rate 40
 """
 

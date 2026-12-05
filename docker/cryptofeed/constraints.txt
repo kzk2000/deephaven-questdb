@@ -19,7 +19,7 @@ propcache==0.5.4
 pycares==5.1.0
 pycparser==3.11
 PyYAML==6.0.3
-questdb==5.0.0
+questdb==6.1.0
 setuptools==84.0.0  # build backend for `pip install .` (build isolation)
 uvloop==0.23.0
 websockets==17.2

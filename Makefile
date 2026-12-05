@@ -150,7 +150,7 @@ test:
 # Python tests (unit + integration + simulation; needs the stack running for the latter two).
 # Tool and library versions are pinned so the result does not depend on what is latest today.
 pytest:
-	uvx --with numpy==2.5.3 --with questdb==5.0.0 --with pyarrow==26.0.0 pytest@9.1.1 docker/cryptofeed/tests -q
+	uvx --with numpy==2.5.3 --with questdb==6.1.0 --with pyarrow==26.0.0 pytest@9.1.1 docker/cryptofeed/tests -q
 
 # Regenerate the pinned dependency sets. Deliberate upgrades only: review the diff, rebuild, run tests.
 lock-cryptofeed:

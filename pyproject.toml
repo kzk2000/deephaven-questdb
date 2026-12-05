@@ -15,12 +15,12 @@ authors = [
 # docker/cryptofeed/requirements.txt
 cryptofeed = [
     "cryptofeed==3.0.1",
-    "questdb==5.0.0",
+    "questdb==6.1.0",
 ]
 
 # keep in sync with docker/deephaven/Dockerfile (pyarrow etc. come with the Deephaven base image)
 deephaven = [
-    "questdb==5.0.0",
+    "questdb==6.1.0",
     "pyarrow",
     "connectorx==0.4.6",
     "SQLAlchemy==2.1.4",
