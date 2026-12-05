@@ -158,24 +158,14 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
         consumeIn(end);
         String wsKey = h.get("sec-websocket-key");
         if (!lines[0].startsWith("GET ") || wsKey == null || !"websocket".equalsIgnoreCase(h.get("upgrade"))) {
-            byte[] r = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1);
-            for (int i = 0; i < r.length; i++) {
-                Unsafe.putByte(out.addr + outEnd + i, r[i]);
-            }
-            outEnd += r.length;
-            closeAfterFlush = true;
+            rejectHttp("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         }
         identity = server.auth.identify(h.get("authorization"));
         securityContext = server.auth.required && identity == null ? null : server.auth.reauthorize(identity);
         if (securityContext == null) {
-            byte[] r = ("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"questdb-pubsub\"\r\n"
-                    + "Content-Length: 0\r\nConnection: close\r\n\r\n").getBytes(StandardCharsets.ISO_8859_1);
-            for (int i = 0; i < r.length; i++) {
-                Unsafe.putByte(out.addr + outEnd + i, r[i]);
-            }
-            outEnd += r.length;
-            closeAfterFlush = true;
+            rejectHttp("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"questdb-pubsub\"\r\n"
+                    + "Content-Length: 0\r\nConnection: close\r\n\r\n");
             LOG.info().$("pubsub client rejected: authentication failed [remote=").$(remote()).I$();
             return;
         }
@@ -198,6 +188,16 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
         upgraded = true;
         LOG.info().$("pubsub client connected [remote=").$(remote()).$(", principal=").$(securityContext.getPrincipal())
                 .$(", qwpVersion=").$(version).I$();
+    }
+
+    /** answer the upgrade request with a plain HTTP error and close once it is written */
+    private void rejectHttp(String response) {
+        byte[] r = response.getBytes(StandardCharsets.ISO_8859_1);
+        for (int i = 0; i < r.length; i++) {
+            Unsafe.putByte(out.addr + outEnd + i, r[i]);
+        }
+        outEnd += r.length;
+        closeAfterFlush = true;
     }
 
     private static int parseInt(String s, int def) {

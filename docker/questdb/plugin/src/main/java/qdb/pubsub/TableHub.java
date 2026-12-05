@@ -17,7 +17,6 @@ import io.questdb.cairo.wal.WalUtils;
 import io.questdb.cairo.wal.seq.SeqTxnTracker;
 import io.questdb.cairo.wal.seq.TransactionLogCursor;
 import io.questdb.cutlass.qwp.protocol.QwpConstants;
-import io.questdb.griffin.SqlExecutionContext;
 import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.Misc;
@@ -66,8 +65,7 @@ final class TableHub {
     private final Path path = new Path();
     private final LongLongMap txnKeys = new LongLongMap(1 << 12);
     // per-transaction symbol resolution (see MappedRecord.SymbolOverlay)
-    private final TxnSymbols txnSymbols = new TxnSymbols();
-    private TableReader symReader;
+    private final TxnSymbols txnSymbols;
     private TableSchema schema;
     private int[] identityMap;
     private DedupIndex index;
@@ -85,6 +83,7 @@ final class TableHub {
         this.token = token;
         this.cfg = cfg;
         this.sqlCtx = sqlCtx;
+        this.txnSymbols = new TxnSymbols(engine, token);
         this.eventReader = new WalEventReader(engine.getConfiguration());
         try {
             init();
@@ -289,14 +288,7 @@ final class TableHub {
             // Never keep a TableReader pinned between polls: its snapshot of the table holds
             // partitions open, so QuestDB cannot purge TTL-dropped / replaced partitions while
             // anyone is subscribed (disk kept growing, `reader_pool()` showed a reader hours old).
-            releaseSymReader();
-        }
-    }
-
-    private void releaseSymReader() {
-        if (symReader != null) {
-            Misc.free(symReader);
-            symReader = null;
+            txnSymbols.release();
         }
     }
 
@@ -437,7 +429,7 @@ final class TableHub {
         final WalDataRecord rec = (WalDataRecord) walReader.getDataCursor().getRecord();
         final int[] map = walMap(sl, segmentId);
         final int n = schema.columnCount();
-        txnSymbols.bind(map);
+        txnSymbols.bind(schema, map);
         mrec.of(rec, map, n, txnSymbols);
         final int rows = (int) (hi - lo);
         rowsIn += rows;
@@ -549,9 +541,7 @@ final class TableHub {
         for (Subscriber s : copy) {
             s.onFailure(status, message);
         }
-        Misc.free(symReader);
-        symReader = null;
-        txnSymbols.isSym = null;
+        txnSymbols.reset();
         try {
             init();
         } catch (Throwable t) {
@@ -560,83 +550,8 @@ final class TableHub {
         }
     }
 
-    /** Symbol values of one WAL transaction: keys below its clean count come from the table's
-     * dictionary (stable once assigned), the rest from the transaction's own diff. */
-    private final class TxnSymbols implements MappedRecord.SymbolOverlay {
-        private final java.util.HashMap<Integer, Integer> cleanByWalCol = new java.util.HashMap<>();
-        private final java.util.HashMap<Integer, java.util.HashMap<Integer, String>> diffByWalCol = new java.util.HashMap<>();
-        private int[] walMapOfSchema;
-        private boolean[] isSym;
-        private int[] readerCol;
-
-        void load(WalEventCursor.DataInfo di) {
-            cleanByWalCol.clear();
-            diffByWalCol.clear();
-            io.questdb.cairo.wal.SymbolMapDiff d = di.nextSymbolMapDiff();
-            while (d != null) {
-                int col = d.getColumnIndex();
-                cleanByWalCol.put(col, d.getCleanSymbolCount());
-                java.util.HashMap<Integer, String> m = new java.util.HashMap<>();
-                io.questdb.cairo.wal.SymbolMapDiffEntry e = d.nextEntry();
-                while (e != null) {
-                    m.put(e.getKey(), e.getSymbol().toString());
-                    e = d.nextEntry();
-                }
-                diffByWalCol.put(col, m);
-                d = di.nextSymbolMapDiff();
-            }
-        }
-
-        void bind(int[] walMapOfSchema) {
-            this.walMapOfSchema = walMapOfSchema;
-            if (isSym == null) {
-                isSym = new boolean[schema.columnCount()];
-                readerCol = new int[schema.columnCount()];
-                for (int i = 0; i < isSym.length; i++) {
-                    isSym[i] = io.questdb.cairo.ColumnType.tagOf(schema.types[i]) == io.questdb.cairo.ColumnType.SYMBOL;
-                    readerCol[i] = -1;
-                }
-            }
-        }
-
-        @Override
-        public boolean isSymbol(int col) {
-            return isSym[col];
-        }
-
-        @Override
-        public CharSequence value(int col, int key) {
-            final int walCol = walMapOfSchema[col];
-            final Integer clean = cleanByWalCol.get(walCol);
-            if (clean != null && key >= clean) {
-                String v = diffByWalCol.get(walCol).get(key);
-                if (v != null) {
-                    return v;
-                }
-            }
-            return tableSymbol(col, key);
-        }
-
-        private CharSequence tableSymbol(int col, int key) {
-            if (symReader == null) {
-                symReader = engine.getReader(token);
-            }
-            int rc = readerCol[col];
-            if (rc < 0) {
-                rc = readerCol[col] = symReader.getMetadata().getColumnIndexQuiet(schema.names[col]);
-            }
-            io.questdb.cairo.SymbolMapReader smr = symReader.getSymbolMapReader(rc);
-            if (key >= smr.getSymbolCount()) {
-                symReader.reload(); // committed after the reader was opened
-                smr = symReader.getSymbolMapReader(rc);
-            }
-            return smr.valueOf(key);
-        }
-    }
-
     void close() {
-        Misc.free(symReader);
-        symReader = null;
+        txnSymbols.close();
         closeWalSlots();
         Misc.free(eventReader);
         Misc.free(path);
