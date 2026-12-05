@@ -183,26 +183,27 @@ class PubSubBackend(TableDataServiceBackend):
     # ---- stream -------------------------------------------------------------------------
 
     def _run(self):
-        for rb in subscribe_batches(
+        for _ in subscribe_batches(
             self.conf,
             self._sql_for,
             stop=self._stop,
+            process=self._process,
             on_connect=self._set_db,
             on_error=self._on_stream_error,
         ):
-            try:
-                self._on_batch(rb, self._dedup)
-            except Exception as e:  # a batch that cannot be applied is dropped, not fatal
-                print(f"[PubSub] '{self.table_name}' batch dropped: {type(e).__name__}: {e}")
-            self._last_batch_time = time.time()
-            self._gap_from = None
-            if (
-                self._dedup is not None
-                and rb.num_rows
-                and rb.column(OP_COLUMN)[rb.num_rows - 1].as_py() != 3
-            ):
-                self._dedup = None  # snapshot part is over
-            self._first = False
+            pass
+
+    def _process(self, rb):
+        self._on_batch(rb, self._dedup)
+        self._last_batch_time = time.time()
+        self._gap_from = None
+        if (
+            self._dedup is not None
+            and rb.num_rows
+            and rb.column(OP_COLUMN)[rb.num_rows - 1].as_py() != 3
+        ):
+            self._dedup = None  # snapshot part is over
+        self._first = False
 
     def _set_db(self, db):
         self._db = db

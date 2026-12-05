@@ -86,3 +86,33 @@ def test_stop_ends_quietly_after_error():
 
     assert list(subscribe_batches("c", lambda f: "q", stop=stop, connect=connect)) == []
     assert errors == []
+
+
+def test_failing_process_resubscribes_without_losing_the_batch():
+    sqls, applied, errors = [], [], []
+    # the first stream delivers a, b; applying b fails once; the resubscribed stream replays b, c
+    script = [(["a", "b"], None), (["b", "c"], None)]
+    stop = threading.Event()
+    failed = []
+
+    def process(rb):
+        if rb == "b" and not failed:
+            failed.append(rb)
+            raise ValueError("apply failed")
+        applied.append(rb)
+        if rb == "c":
+            stop.set()
+
+    list(
+        subscribe_batches(
+            "c",
+            lambda failures: f"sql{failures}",
+            stop=stop,
+            process=process,
+            connect=lambda conf: FakeDb(script, sqls),
+            on_error=errors.append,
+            wait=lambda s: None,
+        )
+    )
+    assert applied == ["a", "b", "c"]
+    assert sqls == ["sql0", "sql1"] and [str(e) for e in errors] == ["apply failed"]

@@ -44,18 +44,19 @@ def push_table(
     def sql_for(failures):  # after a failure bridge the gap (may repeat a few rows)
         return subscribe_sql(table_name, snapshot if failures == 0 else "10s", where)
 
-    def run():
-        for rb in subscribe_batches(
+    def publish(rb):
+        t = qdb_qwp.normalize(pa.Table.from_batches([rb]), False)
+        with ctx:
+            publisher.add(dharrow.to_table(t.select(schema.names).cast(schema)))
+
+    def run():  # a failing publish resubscribes (sql_for bridges the gap), like a network error
+        for _ in subscribe_batches(
             conf,
             sql_for,
+            process=publish,
             on_error=lambda e: print(f"[push:{table_name}] {type(e).__name__}: {e}; resubscribing"),
         ):
-            try:
-                t = qdb_qwp.normalize(pa.Table.from_batches([rb]), False)
-                with ctx:
-                    publisher.add(dharrow.to_table(t.select(schema.names).cast(schema)))
-            except Exception as e:  # a batch that cannot be published is dropped, not fatal
-                print(f"[push:{table_name}] {type(e).__name__}: {e}; batch dropped")
+            pass
 
     threading.Thread(target=run, daemon=True, name=f"push-{table_name}").start()
     return ring_table(blink, capacity)  # bounded: the last `capacity` rows
