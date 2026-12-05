@@ -1,6 +1,7 @@
 """
-Initialize QuestDB tables with proper TTL settings at startup.
-This script should be run before starting cryptofeed to ensure tables exist with correct configuration.
+Create or bring up to date every QuestDB table and view the stack uses (trades, orderbooks, bbo,
+perps_liquidity, ingest_stats and the materialized views), with TTLs. Idempotent; run by the
+supervisor (src/ingest/supervisor.py) before the feeds start:  python src/init_questdb_tables.py [host]
 """
 
 import os
@@ -10,9 +11,9 @@ import time
 
 import perps
 
-# Retention: every table and materialized view without a shorter policy of its own keeps 3 days
-# (hourly partitions older than that are dropped by QuestDB). orderbooks (1 HOUR; orderbooks_1s keeps
-# the downsampled history), bbo (1 DAY) and ingest_stats (30 DAYS) have their own.
+# Retention: every table and materialized view without a policy of its own keeps 3 days (QuestDB
+# drops older hourly partitions). Own policies: orderbooks 1 HOURS (orderbooks_1s keeps the
+# downsampled history), bbo 1 DAYS, perps_trades_10s / spot_trades_10s 2 DAYS, ingest_stats 30 DAYS.
 RETENTION = os.environ.get("QUESTDB_RETENTION", "3 DAYS")
 
 # Idempotent trades: a replayed trade (Coinbase re-sends its last match on every subscribe, a
@@ -414,14 +415,11 @@ def execute_sql(host, port, sql):
     import urllib.parse
     import urllib.request
 
-    # Use HTTP REST API
     url = f"http://{host}:{port}/exec"
     params = urllib.parse.urlencode({"query": sql})
     full_url = f"{url}?{params}"
 
     # QUESTDB_TOKEN: bearer token when QuestDB runs with access control (multi-tenant mode)
-    import os
-
     headers = (
         {"Authorization": f"Bearer {os.environ['QUESTDB_TOKEN']}"}
         if os.environ.get("QUESTDB_TOKEN")
@@ -445,7 +443,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
     Initialize QuestDB tables with proper schema, TTL settings, and materialized views
 
     Args:
-        host: QuestDB hostname (default: 'questdb' for Docker)
+        host: QuestDB hostname (default: 'localhost'; the command line defaults to 'questdb')
         http_port: HTTP port for REST API (default: 9000)
         wait_for_db: Wait for database to be ready (default: True)
         max_retries: Maximum connection retry attempts (default: 30)
@@ -470,8 +468,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
     print("  Creating table: trades")
     ensure_trades_table(host, http_port)
 
-    # Create orderbooks table with QuestDB double arrays for efficient storage
-    # SDK v3.0.0+ supports 2D numpy arrays natively for DOUBLE[][] columns
+    # orderbooks: bids/asks as DOUBLE[][]; receipt_timestamp is added by ensure_columns below
     print("  Creating table: orderbooks")
     orderbooks_sql = """
         CREATE TABLE IF NOT EXISTS orderbooks (
@@ -596,16 +593,13 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
     print(f"  {'ingest_stats':<25} {'worker health':<25} {'DAY':<10} {'30 DAYS':<15}")
     print()
     print("📊 Ready for crypto data ingestion!")
-    print("   - Trades table will store individual trade events")
-    print("   - Orderbooks table uses efficient double arrays for bid/ask data")
-    print("   - Materialized view provides 1-second sampled orderbook snapshots")
+    print("   - trades: individual trade events (DEDUP on timestamp, exchange, symbol, trade_id)")
+    print("   - orderbooks: DOUBLE[][] bid/ask levels, server-assigned timestamps")
+    print("   - orderbooks_1s: 1-second sampled orderbook snapshots")
     print()
 
 
 if __name__ == "__main__":
-    # Parse command line arguments
-    import sys
-
     host = sys.argv[1] if len(sys.argv) > 1 else "questdb"
 
     init_tables(host=host, wait_for_db=True)

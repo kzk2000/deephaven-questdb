@@ -8,8 +8,13 @@ import time
 
 # raw ticker payload key pairs holding bid/ask sizes, by venue: Binance bookTicker, Coinbase
 # ticker, Kraken v2 ticker, OKX tickers, Bybit tickers
-_SIZE_KEYS = (("B", "A"), ("best_bid_size", "best_ask_size"), ("bid_qty", "ask_qty"),
-              ("bidSz", "askSz"), ("bid1Size", "ask1Size"))
+_SIZE_KEYS = (
+    ("B", "A"),
+    ("best_bid_size", "best_ask_size"),
+    ("bid_qty", "ask_qty"),
+    ("bidSz", "askSz"),
+    ("bid1Size", "ask1Size"),
+)
 
 
 def _f(v):
@@ -46,16 +51,18 @@ class TradeHandler:
         ts = t.timestamp
         if ts:
             st.delay(receipt - ts)
-        if self.writer.write_trade_fields(t.exchange, t.symbol, t.side, float(t.price), float(t.amount),
-                                          t.id, ts, receipt):
+        if self.writer.write_trade_fields(
+            t.exchange, t.symbol, t.side, float(t.price), float(t.amount), t.id, ts, receipt
+        ):
             st.rows += 1
         else:
             st.skipped += 1
 
 
 class QuoteHandler:
-    """Ticker or L1Book -> top-of-book rows (writer.write_quote -> the bbo table). Unchanged quotes are skipped; conflate_ms > 0 writes at most
-    one row per symbol per interval (the latest state; flushed by tick())."""
+    """Ticker or L1Book -> top-of-book rows (writer.write_quote -> the bbo table). Unchanged
+    quotes are skipped; conflate_ms > 0 writes at most one row per symbol per interval (the
+    latest state; flushed by tick())."""
 
     def __init__(self, writer, stats, conflate_ms=0):
         self.writer, self.stats = writer, stats.channel("quotes")
@@ -99,7 +106,11 @@ class QuoteHandler:
         if not self._pending:
             return
         now = now or time.time()
-        due = [k for k, (_, _, r) in self._pending.items() if now - self._last_write.get(k, float("-inf")) >= self.interval]
+        due = [
+            k
+            for k, (_, _, r) in self._pending.items()
+            if now - self._last_write.get(k, float("-inf")) >= self.interval
+        ]
         for k in due:
             (bid, bsz, ask, asz), ts, receipt = self._pending.pop(k)
             self._last_write[k] = now
@@ -145,7 +156,9 @@ class BookConflator:
         if not self._dirty:
             return
         now = now or time.time()
-        due = [k for k in self._dirty if now - self._last_write.get(k, float("-inf")) >= self.interval]
+        due = [
+            k for k in self._dirty if now - self._last_write.get(k, float("-inf")) >= self.interval
+        ]
         for k in due:
             book, receipt = self._dirty.pop(k)
             self._write(k, book, receipt)

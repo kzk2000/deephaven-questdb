@@ -1,14 +1,15 @@
 """
 QuestDB writer using the official py-questdb-client SDK
 
-Unified writer supporting both trades and orderbooks using the official QuestDB Python client.
-Rows are sent one tick at a time; arrays are supported natively (requires QuestDB >= 9.0.0).
+One writer for trades, orderbooks, bbo and derived rows, using the official QuestDB Python client
+(pinned in constraints.txt; QWP needs QuestDB >= 10). Rows are sent one tick at a time; numpy
+arrays go out natively as DOUBLE[][].
 
 Protocols (``protocol`` argument or the QUESTDB_PROTOCOL environment variable):
     ws / wss   QWP over WebSocket (default). row() only appends to a buffer and a background
-               sender publishes it every ``auto_flush_interval_ms`` (25 ms), so calls never
-               block the asyncio event loop and rows are visible ~15-30 ms after the tick.
-               Measured against ILP/HTTP with defaults: newest-row age 561 ms -> ~20 ms.
+               sender publishes it every ``auto_flush_interval_ms`` (default 25; compose and
+               feeds.yaml set 50), so calls never block the asyncio event loop and rows are
+               visible ~20-150 ms after the tick. ILP/HTTP with its defaults: ~560 ms median.
     http       ILP over HTTP. The SDK buffers for 1 s by default; flushing per tick instead
                blocks the calling thread on an HTTP round trip (and for seconds on an outage).
     tcp        ILP over TCP.
@@ -16,7 +17,8 @@ Protocols (``protocol`` argument or the QUESTDB_PROTOCOL environment variable):
 Usage:
     writer = QuestDBWriter(host='localhost')
     writer.write_trade(trade_data)
-    writer.write_orderbook(book, timestamp)     # numpy 2D arrays
+    writer.write_orderbook(book, timestamp)     # cryptofeed book -> 2D numpy arrays
+    writer.write_bbo(...)                       # top of book (bbo table)
     writer.execute_sql("SELECT * FROM trades")  # REST API
 """
 
@@ -50,8 +52,8 @@ def _rejection_handler(counter):
 
 DEFAULT_PROTOCOL = "ws"
 # Short enough for near-real-time rows, long enough that a server outage of several seconds is
-# buffered and replayed instead of back-pressuring row() (see docs: 10 ms stalled ~2.4 s in a
-# 5 s outage, 25 ms did not).
+# buffered and replayed instead of back-pressuring row() (10 ms stalled ~2.4 s in a 5 s outage,
+# 25 ms did not). The ingest sets 50 through QUESTDB_AUTO_FLUSH_MS / feeds.yaml.
 DEFAULT_AUTO_FLUSH_INTERVAL_MS = 25
 # Recently written trade ids kept to drop replays (see QuestDBWriter.write_trade)
 SEEN_TRADES_CAPACITY = 500_000
@@ -91,7 +93,7 @@ class QuestDBWriter:
             auto_flush_interval_ms: how long a row may sit in the client buffer (ws only).
                 Every flush is one WAL commit, so a larger value means fewer, bigger commits
                 and less QuestDB CPU at the price of freshness. Defaults to the
-                QUESTDB_AUTO_FLUSH_MS environment variable, then 25
+                QUESTDB_AUTO_FLUSH_MS environment variable, then 25 (compose sets 50)
             verbose: Print initialization messages (default: True)
             http_port: HTTP port for SQL queries via REST (default: 9000)
             trades_table: Destination table for trades (default: 'trades')
@@ -265,8 +267,8 @@ class QuestDBWriter:
         timestamp,
         receipt_timestamp,
     ):
-        """Spot top of book (the ingest `quotes` channel) into the bbo table, like write_bbo:
-        server timestamp + receipt_timestamp. Sizes may be None (a ticker without sizes)."""
+        """Spot top of book (the ingest `quotes` channel) into the bbo table: same as write_bbo.
+        Sizes may be None (a ticker without sizes)."""
         self.write_bbo(
             exchange, symbol, bid_price, bid_size, ask_price, ask_size, timestamp, receipt_timestamp
         )
@@ -372,8 +374,10 @@ class QuestDBWriter:
         timestamp,
         receipt_timestamp,
     ):
-        """One 1-level top-of-book row into the bbo table (venues whose full book updates
-        rarely, e.g. Hyperliquid). Sizes in base coin; timestamps are epoch seconds."""
+        """One 1-level top-of-book row into the bbo table (spot `quotes` channel and venues whose
+        full book updates rarely, e.g. Hyperliquid). Designated timestamp: server-assigned unless
+        server_timestamps is off; the receipt time goes to receipt_timestamp. Sizes in base coin,
+        None = NULL; timestamps are epoch seconds."""
         receipt = receipt_timestamp or timestamp or time.time()
         columns = {
             "bid": float(bid_price),
@@ -402,8 +406,7 @@ class QuestDBWriter:
         - bids: 2D array [[prices...], [volumes...]]
         - asks: 2D array [[prices...], [volumes...]]
 
-        This maintains compatibility with existing DOUBLE[][] schema.
-        Requires QuestDB >= 9.0.0 and SDK >= 3.0.0 for array support.
+        This maps to the DOUBLE[][] columns of the orderbooks table.
 
         Args:
             book: Order book object from cryptofeed with book.book.bids and book.book.asks
@@ -470,7 +473,7 @@ class QuestDBWriter:
                 ask_volumes = [float(v) for _, v in items]
 
             # Create 2D numpy arrays: [[prices...], [volumes...]]
-            # SDK v3.0.0+ supports n-dimensional arrays which creates DOUBLE[][] columns in QuestDB
+            # n-dimensional arrays create DOUBLE[][] columns in QuestDB
             if size_fn is not None:
                 bid_volumes = size_fn(np.array(bid_prices), np.array(bid_volumes))
                 ask_volumes = size_fn(np.array(ask_prices), np.array(ask_volumes))

@@ -1,3 +1,10 @@
+"""Legacy single-process spot trades feed (Coinbase, Bitstamp, Kraken -> trades).
+
+Superseded by the sharded ingest (feeds.yaml, src/ingest/); runs only when listed under `legacy:`
+in feeds.yaml as `trades`. Needs a feeds.yaml without the same venues' `trades:` to avoid
+duplicates.
+"""
+
 import os
 
 import src.cryptofeed_tools as cft
@@ -6,7 +13,6 @@ from cryptofeed.defines import TRADES
 from cryptofeed.exchanges import Bitstamp, Coinbase, Kraken
 from src.questdb_writer import QuestDBWriter
 
-# Initialize QuestDB writer
 questdb_host = "questdb" if os.environ.get("IS_DOCKER") else "127.0.0.1"
 questdb_writer = QuestDBWriter(host=questdb_host)
 # drop replays (Coinbase re-sends its last match on subscribe) of trades already stored
@@ -15,7 +21,6 @@ print(f"seeded {questdb_writer.seed_seen_trades()} recent trade ids")
 
 async def write_to_questdb(data, receipt_timestamp):
     """Callback to write trade data to QuestDB"""
-    # Convert trade object to dict if needed
     if hasattr(data, "to_dict"):
         trade_data = data.to_dict(numeric_type=float, none_to=None)
     else:
@@ -27,7 +32,6 @@ async def write_to_questdb(data, receipt_timestamp):
     if not trade_data.get("timestamp"):
         trade_data["timestamp"] = receipt_timestamp
 
-    # Write to QuestDB
     questdb_writer.write_trade(trade_data)
 
 

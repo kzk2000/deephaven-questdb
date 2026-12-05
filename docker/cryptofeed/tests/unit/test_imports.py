@@ -1,5 +1,5 @@
 """
-Test that all imports work correctly after unification
+Smoke tests: the writer imports and initializes (SDK sender mocked, see conftest.py)
 """
 
 import sys
@@ -36,7 +36,7 @@ def test_writer_initialization():
     # Default initialization
     writer1 = QuestDBWriter(host="localhost", verbose=False)
     assert writer1.host == "localhost"
-    assert writer1.ilp_port == 9000  # HTTP ILP shares the REST port
+    assert writer1.ilp_port == 9000  # QWP / ILP-HTTP share the REST port
     assert writer1.http_port == 9000
     assert writer1.protocol == "ws"  # QWP is the default; http/tcp via argument or QUESTDB_PROTOCOL
     writer1.close()

@@ -1,6 +1,6 @@
 """
-BTC / ETH / SOL perpetual futures (SOL linear only): which venues and symbols to stream, and how to make their trade
-and book sizes comparable.
+BTC / ETH / SOL perpetual futures (SOL linear only): which venues and symbols to stream, and how
+to make their trade and book sizes comparable.
 
 Venues report size in different units:
 
@@ -30,8 +30,8 @@ from typing import Callable, Dict, Iterable, Optional
 
 import numpy as np
 
-# Coin-per-contract / USD-per-contract values rarely change, but venues do re-list; they are read
-# from the venue's public instrument endpoint at start-up.
+# Sent with the instrument-list request (OKX is the only venue whose contract sizes are fetched;
+# they rarely change but venues do re-list, so they are read at start-up).
 USER_AGENT = "deephaven-questdb/1.0 (market data research)"
 
 

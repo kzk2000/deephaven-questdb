@@ -9,7 +9,7 @@ instruments when the feed is created, and to fetch a snapshot to anchor the incr
   - the BTC, ETH and SOL USDT perpetuals are listed statically;
   - the order book comes from the partial book stream `<symbol>@depth20@100ms`, a complete
     top-20 snapshot every 100 ms (no snapshot call, no update-id bookkeeping), the same shape
-    Hyperliquid serves. Twenty levels reach only ~0.25 bps from mid for BTC, so every depth
+    Hyperliquid serves. Twenty levels reach only ~0.35 bps from mid for BTC (~0.8 for ETH), so every depth
     bucket from 1 bp upward is a lower bound, and `bid/ask_reach_bps` says so.
 
 Trades use the `aggTrade` stream unchanged. Written against cryptofeed 3.0.1

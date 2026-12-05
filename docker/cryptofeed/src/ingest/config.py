@@ -15,6 +15,7 @@
         max_symbols_per_connection: 50
     legacy: [perps]                 # src/script/cryptofeed_3_perps.py, supervised as-is
 
+Channels: trades -> trades table, quotes -> bbo table (top of book), books -> orderbooks table.
 A shard is one (venue, channel, symbol chunk): one websocket connection. Shards are packed onto
 workers by estimated message rate (`weight` per symbol: trades 1, quotes 4, books 6 by default;
 override per venue channel with `weight:`), heaviest first onto the least loaded worker.
@@ -116,11 +117,16 @@ def build_plan(cfg, cpu_count=None):
             if not symbols:
                 raise ValueError(f"{exchange} {channel}: no symbols")
             per_symbol = float(params.pop("weight", DEFAULT_WEIGHT[channel]))
-            ch_options = {**options, **(params.pop("options", None) or {})}  # e.g. books: {options: {max_depth: 2000}}
+            ch_options = {
+                **options,
+                **(params.pop("options", None) or {}),
+            }  # e.g. books: {options: {max_depth: 2000}}
             ch_per_conn = int(params.pop("max_symbols_per_connection", per_conn))
             for i in range(0, len(symbols), ch_per_conn):
                 chunk = symbols[i : i + ch_per_conn]
-                shards.append(Shard(exchange, channel, chunk, ch_options, params, per_symbol * len(chunk)))
+                shards.append(
+                    Shard(exchange, channel, chunk, ch_options, params, per_symbol * len(chunk))
+                )
     n = defaults.get("workers", "auto")
     if n in (None, "auto"):
         n = max(1, (cpu_count or os.cpu_count() or 2) - 1)

@@ -57,7 +57,7 @@ def wait_for_rows():
 def writer(questdb_host):
     """QuestDB writer that targets throwaway tables, never the live trades/orderbooks.
 
-    Tables are auto-created by ILP on first write and dropped on teardown.
+    Tables are auto-created by the first write and dropped on teardown.
     """
     suffix = uuid.uuid4().hex[:8]
     w = QuestDBWriter(

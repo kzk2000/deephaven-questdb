@@ -1,6 +1,6 @@
 """
-Cryptofeed configuration and utilities
-Centralized configuration for symbols and debug callbacks
+Symbols and debug callbacks for the legacy single-process scripts (src/script/cryptofeed_[12]_*.py);
+the sharded ingest reads its symbols from feeds.yaml
 """
 
 # Symbols to subscribe to across all exchanges

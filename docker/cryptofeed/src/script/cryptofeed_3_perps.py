@@ -2,7 +2,8 @@
 BTC / ETH / SOL perpetual futures (linear and inverse) from Binance, Bybit, Deribit, Hyperliquid
 and OKX.
 
-Trades and L2 books go to the same `trades` / `orderbooks` tables as the spot feeds.
+Trades and L2 books go to the same `trades` / `orderbooks` tables as the spot feeds; Hyperliquid
+(whose book channel is slow) also writes its best bid / ask to `bbo`.
 `exchange` is BINANCE_FUTURES (USDT-M only), BYBIT, DERIBIT, HYPERLIQUID or OKX; `symbol` is
 BTC-USD-PERP (inverse, coin margined) or BTC-USDT-PERP / BTC-USDC-PERP (linear).
 
@@ -16,9 +17,9 @@ mid, slippage for $10k..$5m market orders) computed from the full in-memory book
 QuestDB turns into the 1-minute view perps_liquidity_1m.
 
 Bybit and Binance are streamed over WebSocket only (bybit_ws.py, binance_ws.py; their REST APIs
-answer 403 / 451 in some regions). Venues that cannot be reached are
-skipped and re-probed every PERP_REPROBE_SECONDS; the process restarts itself when one becomes
-reachable so it is picked up without operator action.
+answer 403 / 451 in some regions). Venues that cannot be reached are skipped and re-probed every
+PERP_REPROBE_SECONDS; the process exits when one becomes reachable and the supervisor restarts it,
+so the venue is picked up without operator action.
 
 Environment:
     PERP_VENUES            comma list from deribit,okx,binance_futures,bybit,hyperliquid
@@ -34,7 +35,7 @@ import sys
 import threading
 import time
 
-# Add parent directory to path for imports
+# make src/ modules (perps, questdb_writer) importable when run as a script
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import numpy as np
