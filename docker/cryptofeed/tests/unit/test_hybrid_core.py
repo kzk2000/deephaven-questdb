@@ -376,3 +376,11 @@ if __name__ == "__main__":
                 traceback.print_exc()
                 print(f"FAIL {name}: {type(e).__name__}: {e}")
     sys.exit(1 if failed else 0)
+
+
+def test_hashable_nested_lists():
+    from qdb_hybrid_core import hashable
+
+    assert hashable([[1.0, 2.0], [3.0]]) == ((1.0, 2.0), (3.0,))
+    assert hashable(5) == 5
+    hash(hashable([[1], [2, [3]]]))

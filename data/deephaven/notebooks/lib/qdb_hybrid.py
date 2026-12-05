@@ -39,6 +39,7 @@ from qdb_hybrid_core import (
     LiveFeed,
     LiveIndex,
     freeze_history,
+    hashable,
     history_from_buckets,
     start_live,
 )
@@ -60,10 +61,6 @@ TICKS = {"ns": 1_000_000_000, "us": 1_000_000}
 if "_HYBRID_BACKENDS" not in globals():
     _HYBRID_BACKENDS = {}
     _HYBRID_LOCK = threading.Lock()
-
-
-def _hashable(v):
-    return tuple(_hashable(x) for x in v) if isinstance(v, list) else v
 
 
 class ArrowOps:
@@ -103,7 +100,7 @@ class ArrowOps:
 
     def keys(self, t):
         cols = [t.column(c).to_pylist() for c in self.key_cols]
-        return [tuple(_hashable(v) for v in row) for row in zip(*cols)]
+        return [tuple(hashable(v) for v in row) for row in zip(*cols)]
 
     def new_keys(self, t):
         ins = t.filter(pc.is_in(t.column(OP_COLUMN), pa.array([0, OP_SNAPSHOT], pa.int8())))

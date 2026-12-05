@@ -38,6 +38,11 @@ OP_INSERT, OP_UPDATE, OP_UPSERT, OP_SNAPSHOT, OP_HISTORY = 0, 1, 2, 3, 4
 RANGE, LATE = "range", "late"
 
 
+def hashable(v):
+    """A row value as a hashable (Arrow lists, also nested, become tuples), for dedup sets."""
+    return tuple(hashable(x) for x in v) if isinstance(v, list) else v
+
+
 class Segment:
     __slots__ = ("kind", "pos", "count", "lo", "hi", "excl", "rows", "hot")
 

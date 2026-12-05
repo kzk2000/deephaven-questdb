@@ -45,6 +45,7 @@ import questdb
 from deephaven.experimental.table_data_service import TableDataService, TableDataServiceBackend
 from deephaven.liveness_scope import LivenessScope
 from qdb_backend import SINGLE_LOCATION_KEY, QuestDBTableKey
+from qdb_hybrid_core import hashable
 
 PUBSUB_CONF = "ws::addr=questdb:9010;"
 DEFAULT_PAGE_SIZE = 64_000
@@ -121,14 +122,8 @@ class _ArrowLog:
                 break
             recent = chunk.filter(pc.greater_equal(ts, pa.scalar(cutoff, ts.type)))
             for row in recent.select(data_cols).to_pylist():
-                seen.add(tuple(_hashable(v) for v in row.values()))
+                seen.add(tuple(hashable(v) for v in row.values()))
         return seen
-
-
-def _hashable(v):
-    if isinstance(v, list):
-        return tuple(_hashable(x) for x in v)
-    return v
 
 
 class PubSubBackend(TableDataServiceBackend):
@@ -258,7 +253,7 @@ class PubSubBackend(TableDataServiceBackend):
         if dedup:
             data_cols = [c for c in self.schema.names if c not in (OP_COLUMN, SEQ_COLUMN)]
             keep = [
-                tuple(_hashable(v) for v in row.values()) not in dedup
+                tuple(hashable(v) for v in row.values()) not in dedup
                 for row in table.select(data_cols).to_pylist()
             ]
             kept = table.filter(pa.array(keep))
