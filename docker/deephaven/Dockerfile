@@ -6,8 +6,11 @@
 # `docker compose build deephaven`. A compile error means an engine API the plugin uses has
 # moved: plugin/README.md "Upgrading" lists them.
 ARG DEEPHAVEN_IMAGE=ghcr.io/deephaven/server-ui:43.1
-ARG JDK_IMAGE=eclipse-temurin:25-jdk
+ARG JDK_IMAGE=eclipse-temurin:25.0.5.1_2-jdk@sha256:eb239215d8ac266fa3bee3a79b24274dcfb53ce7e762d24d2147685435b1aaec
 ARG QDB_CLIENT_VERSION=1.3.12
+# sha256 of questdb-client-<QDB_CLIENT_VERSION>.jar on Maven Central: update with the version
+# (curl -sL <jar url>.sha256); base images are pinned as exact tag@sha256 digest
+ARG QDB_CLIENT_SHA256=bf0ed955b7024c8dd0c1454ecd3e7a2654e5c32609a2113d5ac57c0e8f7991f7
 
 FROM ${DEEPHAVEN_IMAGE} AS deephaven
 # the server's jar directory (its path differs between images and versions)
@@ -16,8 +19,9 @@ RUN set -e; lib=$(dirname "$(find / -xdev -name 'deephaven-engine-table-*.jar' -
 
 FROM ${JDK_IMAGE} AS build
 ARG QDB_CLIENT_VERSION
+ARG QDB_CLIENT_SHA256
 # official build: bundles native libs for every platform
-ADD https://repo1.maven.org/maven2/org/questdb/questdb-client/${QDB_CLIENT_VERSION}/questdb-client-${QDB_CLIENT_VERSION}.jar /qdb/questdb-client.jar
+ADD --checksum=sha256:${QDB_CLIENT_SHA256} https://repo1.maven.org/maven2/org/questdb/questdb-client/${QDB_CLIENT_VERSION}/questdb-client-${QDB_CLIENT_VERSION}.jar /qdb/questdb-client.jar
 COPY --from=deephaven /dhlib /dhlib
 COPY plugin/src /src
 RUN javac --release 25 -nowarn -cp "/dhlib/*:/qdb/questdb-client.jar" -d /classes $(find /src/main/java -name '*.java') \
