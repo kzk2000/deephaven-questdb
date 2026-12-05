@@ -14,6 +14,15 @@
 # "qdb-" prefix (qdb-quant -> group:quant). *.localhost needs no DNS on this machine; a real
 # domain needs a wildcard DNS record pointing at this host, and TLS (docker/portal/README.md).
 
+# same restart / log rotation policy as docker-compose.yml, for the services added here
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "50m"
+      max-file: "3"
+
 services:
   questdb:
     environment:
@@ -42,6 +51,7 @@ services:
 
   # ------------------------------------------------------------------ entry point, routing
   traefik:
+    <<: *service-defaults
     container_name: traefik
     # v3.6+: older releases cannot talk to Docker Engine 29 (API 1.40 minimum)
     image: traefik:v3.6
@@ -58,6 +68,7 @@ services:
       - quest_ntw
 
   portal:
+    <<: *service-defaults
     container_name: portal
     build: ./docker/portal
     image: qdb-portal:latest
@@ -137,6 +148,7 @@ services:
 
   # ------------------------------------------------------------------ single sign-on
   oauth2-proxy:
+    <<: *service-defaults
     container_name: oauth2-proxy
     image: quay.io/oauth2-proxy/oauth2-proxy:v7.12.0
     environment:
@@ -200,6 +212,7 @@ services:
       - quest_ntw
 
   keycloak:
+    <<: *service-defaults
     container_name: keycloak
     profiles: ["keycloak"]
     image: quay.io/keycloak/keycloak:26.4
@@ -234,6 +247,7 @@ services:
       - quest_ntw
 
   keycloak-db:
+    <<: *service-defaults
     container_name: keycloak-db
     profiles: ["keycloak"]
     image: postgres:17

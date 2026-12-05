@@ -672,6 +672,7 @@ class Servers:
                 "Memory": mem,
                 "NanoCpus": int(cpus * 1e9),
                 "RestartPolicy": {"Name": "unless-stopped"},
+                "LogConfig": {"Type": "json-file", "Config": {"max-size": "50m", "max-file": "3"}},
                 "NetworkMode": self.cfg.network,
                 "Init": True,
             },

@@ -1,12 +1,25 @@
+# every service restarts after a crash or reboot (unless stopped by hand) and keeps at most 3 x 50 MB of
+# container log (Docker's default json-file driver never rotates)
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "50m"
+      max-file: "3"
+
 services:
   deephaven:
+    <<: *service-defaults
     container_name: deephaven
     build:
       context: docker/deephaven
     # also the per-user server image in multi-tenant mode (docker-compose.tenants.yml)
     image: deephaven-qdb:43.1
     environment:
-      START_OPTS: -Xmx12g -Dio.deephaven.app.GcApplication.enabled=true -DAuthHandlers=io.deephaven.auth.AnonymousAuthenticationHandler -DPeriodicUpdateGraph.targetCycleDurationMillis=250 -Dbarrage.minUpdateInterval=100 -Ddeephaven.application.dir=/app.d
+      # UpdateGraph.minimumCycleDurationToLogMillis: the update graph logged one INFO line per cycle of 25 ms or
+      # more (~500 lines/min); now only cycles of 1 s or more
+      START_OPTS: -Xmx12g -Dio.deephaven.app.GcApplication.enabled=true -DAuthHandlers=io.deephaven.auth.AnonymousAuthenticationHandler -DPeriodicUpdateGraph.targetCycleDurationMillis=250 -Dbarrage.minUpdateInterval=100 -Ddeephaven.application.dir=/app.d -DUpdateGraph.minimumCycleDurationToLogMillis=1000
     ports:
       - "10000:10000"
     volumes:
@@ -20,6 +33,7 @@ services:
       - quest_ntw
 
   questdb:
+    <<: *service-defaults
     container_name: questdb
     # QuestDB 10.2.0 (source build + storage-policy patch) + the qdb.pubsub plugin (push subscriptions on 9010, see docker/questdb)
     build: ./docker/questdb
@@ -60,6 +74,7 @@ services:
       - quest_ntw
 
   cryptofeed:
+    <<: *service-defaults
     container_name: cryptofeed
     build:
       context: docker/cryptofeed

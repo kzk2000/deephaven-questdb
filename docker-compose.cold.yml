@@ -7,8 +7,17 @@
 # The s3 service is a local stand-in (rclone's S3 server on a volume). For production point
 # QDB_TIER_S3_* at AWS S3 / MinIO / R2 / GCS and drop it. Every QuestDB node of one cluster uses the
 # same bucket + prefix; give each node its own QDB_TIER_NODE.
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "50m"
+      max-file: "3"
+
 services:
   s3:
+    <<: *service-defaults
     container_name: qdb-cold-s3
     image: rclone/rclone:1.71.1
     command: >-
