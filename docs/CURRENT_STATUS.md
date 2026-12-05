@@ -7,7 +7,7 @@ the review logs record what was tested. Neither is a continuous health guarantee
 
 | Component | Version / image | Role |
 |---|---|---|
-| QuestDB | `questdb-pubsub:10.1.0` | Custom source build plus storage-policy patch and pubsub/ACL/tier plugin |
+| QuestDB | `questdb-pubsub:10.2.0` | Custom source build plus storage-policy patch and pubsub/ACL/tier plugin |
 | Deephaven | `deephaven-qdb:42.7` | `ghcr.io/deephaven/server-ui:42.7` plus the Java push plugin and notebook dependencies |
 | Ingest | cryptofeed 3.0.1; Python 3.13.16 | Supervised market-data workers |
 | Python QuestDB SDK | 5.0.0 | Ingest and Arrow query client |

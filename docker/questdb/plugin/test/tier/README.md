@@ -16,3 +16,12 @@ python3 stress.py                  # ~2 min: ingest + late rows into remote part
 
 Ports: nodes a/b/c/d on HTTP 9100/9200/9300/9400 (PG 8822-8825, pub/sub 9110-9410).
 Leftover processes: `./stop.sh a` (b, c, d), `./s3.sh stop`, `fusermount -u $TIER_TEST_DIR/mnt`.
+
+Without a local JDK 25 / rclone: run inside a container of the built image, whose `/app` already is
+the patched runtime (its own network namespace, so the ports cannot clash with a running stack):
+
+```bash
+docker run --rm --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor:unconfined \
+  -v $PWD:/tier:ro -e QDB_RT=/app -e PLUGIN_JAR=/app/plugins/questdb-pubsub.jar \
+  --entrypoint bash questdb-pubsub:<tag> -c 'microdnf install -y python3 procps-ng; cd /tier && python3 e2e.py'
+```

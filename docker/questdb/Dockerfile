@@ -11,7 +11,7 @@
 # see /app/release in the image), then `docker compose build questdb`. A patch that no longer
 # applies stops the build: rebase it onto the new tag (CLAUDE.md runbook). A compile error in
 # the plugin means an internal API it uses has moved: plugin/README.md "Upgrading" lists them.
-ARG QUESTDB_VERSION=10.1.0
+ARG QUESTDB_VERSION=10.2.0
 ARG JDK_IMAGE=eclipse-temurin:25-jdk
 ARG QUESTDB_FLAVOR=patched
 
@@ -29,13 +29,21 @@ RUN for p in /patches/*.patch; do \
       git apply --whitespace=nowarn "$p" \
       || { echo "$p does not apply to QuestDB ${QUESTDB_VERSION}: rebase it (CLAUDE.md runbook)"; exit 1; }; \
     done
-# native libraries are prebuilt in the source tree; this compiles Java, fetches the web console, jlinks
+# libquestdb (C) is prebuilt in the source tree. Since 10.2.0 the Rust library (libquestdbr) is
+# not: Maven would build it with cargo. The patches touch no Rust, so take the released
+# library of the same tag from the stock image's runtime and build with -DskipNative.
+COPY --from=questdb-stock /app/lib/modules /tmp/stock-modules
+RUN jimage extract --dir /tmp/stock --include 'regex:/io.questdb/io/questdb/bin/linux-x86-64/.*questdbr.*' /tmp/stock-modules \
+ && cp /tmp/stock/io.questdb/io/questdb/bin/linux-x86-64/libquestdbr.so core/src/main/resources/io/questdb/bin/linux-x86-64/ \
+ && rm -rf /tmp/stock /tmp/stock-modules
+# compiles Java, fetches the web console, jlinks
 RUN --mount=type=cache,target=/root/.m2 \
-    mvn -B -q clean package -pl core -am -DskipTests -Djdk.lang.Process.launchMechanism=vfork \
+    mvn -B -q clean package -pl core -am -DskipTests -DskipNative -Djdk.lang.Process.launchMechanism=vfork \
       -P build-web-console,build-binaries
 RUN mkdir /questdb-runtime \
  && tar xzf core/target/questdb-*-rt-*.tar.gz --strip-components=1 -C /questdb-runtime \
- && /questdb-runtime/bin/java --list-modules | grep -q '^io.questdb'
+ && /questdb-runtime/bin/java --list-modules | grep -q '^io.questdb' \
+ && jimage list /questdb-runtime/lib/modules | grep -q 'linux-x86-64/libquestdbr.so'
 
 # the official image (entrypoint, gosu, user) with the patched runtime in /app
 FROM questdb-stock AS questdb-patched

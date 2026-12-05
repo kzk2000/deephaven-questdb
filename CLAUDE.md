@@ -5,7 +5,7 @@ Real-time crypto analytics stack. Cryptofeed streams trades and orderbooks (Coin
 ## Architecture
 
 ```
-Exchanges -> cryptofeed -> QWP/WebSocket (questdb:9000) -> QuestDB 10.1.0 (WAL tables)
+Exchanges -> cryptofeed -> QWP/WebSocket (questdb:9000) -> QuestDB 10.2.0 (WAL tables)
           -> Postgres wire (questdb:8812, admin/quest) -> Deephaven server-ui 42.7 (UI :10000)
 ```
 
@@ -14,7 +14,7 @@ Exchanges -> cryptofeed -> QWP/WebSocket (questdb:9000) -> QuestDB 10.1.0 (WAL t
 - Schema (`docker/cryptofeed/src/init_questdb_tables.py`):
   - `trades`: TIMESTAMP_NS `timestamp` = when cryptofeed received the row (the venue's own time is `exchange_timestamp`; same for `orderbooks`), SYMBOL cols, `price`, `size`, `trade_id`; PARTITION BY HOUR, WAL (hourly like every table and view here: DAY partitions made each small out-of-order commit rewrite a long stretch of a day, ~20,000x write amplification on `trades`; HOUR measured ~23x).
   - `orderbooks`: `bids`/`asks` as `DOUBLE[][]` ([[prices],[sizes]]); PARTITION BY HOUR, WAL, TTL 1 HOURS (QuestDB's minimum TTL unit is HOUR and TTL must be a multiple of the partition size; the view `orderbooks_1s` keeps the downsampled history). An existing DAY-partitioned table must be dropped (with `orderbooks_1s`) and recreated; stop cryptofeed first or ingest auto-creates it with defaults.
-  - Materialized views: `orderbooks_1s` (SAMPLE BY 1s); `perps_liquidity_1m`, `perps_trades_10s`, `spot_trades_10s` (see Gotchas). `perps_liquidity` is a table (TTL 3 DAYS).
+  - Materialized views: `orderbooks_1s` (SAMPLE BY 1s); `perps_liquidity_1m`, `perps_trades_10s`, `spot_trades_10s` (see Gotchas). `perps_liquidity` is a table (TTL 3 DAYS). All refresh immediately (on every base commit): `REFRESH EVERY` takes minutes at the shortest in 10.2.0 (`1s` -> "unsupported interval unit"), and 10.2.0 rejects LIMIT and nested window functions in view definitions (none here).
 
 ## Key files
 
@@ -48,8 +48,8 @@ Two Java plugins live in this repo and are compiled inside `docker compose build
 1. Bump the version ARG: `QUESTDB_VERSION` (`docker/questdb/Dockerfile`: the release tag QuestDB is built from, and the base image; `JDK_IMAGE` must match the Java in the image's `/app/release`), `DEEPHAVEN_IMAGE` / `QDB_CLIENT_VERSION` (`docker/deephaven/Dockerfile`).
 2. `docker compose build questdb deephaven`. A compile error = an internal API moved; each plugin README's "Upgrading" section lists every API used. Fix in `plugin/src`, rebuild.
 3. QuestDB: diff the new image's `/docker-entrypoint.sh` JVM flags against our CMD; diff `io/questdb/cairo/SecurityContext.java` between versions (a new read-type `authorize*` must be overridden in `AclSecurityContext`, or it bypasses grants).
-4. Verify: Deephaven tables equal QuestDB (`docker/deephaven/plugin/test/verify.py`, `docker/questdb/plugin/test/`), latency (`docker/deephaven/plugin/test/measure.sh`), and the access matrix in `docker/portal/README.md` (allowed / denied / revoke mid-stream / token expiry / offboarding).
-5. QuestDB source patches (`docker/questdb/questdb-patches/`, today storage policies incl. the cold-storage writer steps, `docker/questdb/STORAGE_POLICY.md`, `docker/questdb/COLD_STORAGE.md`): the image builds QuestDB from source at `QUESTDB_VERSION` with them (`QUESTDB_FLAVOR=stock` = released image, no policies, no cold storage). If one no longer applies, rebase it: clone questdb at the new tag, `git am` the patch, resolve, rebuild, re-run the policy checks (`questdb-patches/test/storage_policy.sh`) and the cold-storage tests (`docker/questdb/plugin/test/tier/`: `build-runtime.sh` makes a patched runtime without Maven), `git format-patch -1` back into `questdb-patches/`.
+4. Verify: Deephaven tables equal QuestDB (`docker/deephaven/plugin/test/verify.py`, `docker/questdb/plugin/test/`: `pubsub_checks.py`, `e2e_live.py`, `acl_checks.py`, all with `QDB_HTTP` / `QDB_PUBSUB` so they run against a disposable container, never the live stack), latency (`docker/deephaven/plugin/test/measure.sh`), and the access matrix in `docker/portal/README.md` (allowed / denied / revoke mid-stream / token expiry / offboarding).
+5. QuestDB source patches (`docker/questdb/questdb-patches/`, today storage policies incl. the cold-storage writer steps, `docker/questdb/STORAGE_POLICY.md`, `docker/questdb/COLD_STORAGE.md`): the image builds QuestDB from source at `QUESTDB_VERSION` with them (`QUESTDB_FLAVOR=stock` = released image, no policies, no cold storage). If one no longer applies, rebase it: clone questdb at the new tag, `git am` the patch, resolve, rebuild, re-run the policy checks (`questdb-patches/test/storage_policy.sh`) and the cold-storage tests (`docker/questdb/plugin/test/tier/`: `build-runtime.sh` makes a patched runtime without Maven), `git format-patch -1` back into `questdb-patches/`. 10.2.0 notes: the Rust library `libquestdbr` is no longer prebuilt in the source tree, so the Dockerfile copies it from the stock image of the same tag and builds with `-DskipNative` (no cargo); WAL partitions convert through QuestDB's `PartitionCompactionRequestQueue` (the patch's own three-step encode used `TableWriter` methods 10.2.0 removed). `build-runtime.sh` compiles only the patched files against the stock runtime, so it needs no Rust either.
 
 ## How to run
 

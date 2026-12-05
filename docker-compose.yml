@@ -20,9 +20,9 @@ services:
 
   questdb:
     container_name: questdb
-    # stock QuestDB 10.1.0 + the qdb.pubsub plugin (push subscriptions on 9010, see docker/questdb)
+    # QuestDB 10.2.0 (source build + storage-policy patch) + the qdb.pubsub plugin (push subscriptions on 9010, see docker/questdb)
     build: ./docker/questdb
-    image: questdb-pubsub:10.1.0
+    image: questdb-pubsub:10.2.0
     environment:
       # Column files are preallocated in append pages of this size (default 16M). A 42-column
       # table with a few thousand rows occupied ~700 MB; 1M brings it to ~44 MB.

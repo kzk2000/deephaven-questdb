@@ -96,9 +96,20 @@ QuestDB it runs in). Outside Docker:
    two versions. New `authorize*` methods inherit `AbstractReadOnlySecurityContext`'s defaults
    (writes denied, reads allowed): a new *read* path must be overridden in `AclSecurityContext`
    or it bypasses grants. Releases that add `isTableVisible` / `getSelectCacheScope` pick up the
-   overrides in `AclSecurityContext` (enabled in QuestDB 10.1.0).
-5. Re-run the checks: exactness (`test/`, `docker/cryptofeed/tests/unit/test_hybrid_core.py`), and the access matrix from
-   `docker/portal/README.md` (allowed, denied, revoke mid-stream, token expiry).
+   overrides in `AclSecurityContext` (enabled in QuestDB 10.1.0). 10.1.0 -> 10.2.0: `SecurityContext.java`
+   and `cairo/security/` unchanged, nothing to override.
+5. Re-run the checks against a disposable container (never the live stack; each script takes
+   `QDB_HTTP` / `QDB_PUBSUB`): `test/pubsub_checks.py` (SUBSCRIBE / SNAPSHOT / SINCE / WHERE /
+   HISTOGRAM / end-of-stream events), `test/e2e_live.py 60` (exactness under ingest),
+   `test/acl_checks.py` (REST, QWP, ILP/HTTP and pub/sub grants, revoke mid-stream, expired and
+   forged tokens; header has the `docker run`), `docker/cryptofeed/tests/unit/test_hybrid_core.py`,
+   and the portal's access matrix in `docker/portal/README.md`.
+
+10.1.0 -> 10.2.0 needed no plugin source change: every API above still exists with the same
+signature (`QwpIngressHttpProcessor` gained `writeResponse` / `responseSize` overloads; the 3-argument
+`writeResponse` used here is unchanged; `SeqTxnTracker` gained durable-epoch state for the opt-in
+`cairo.commit.mode=adaptive`, while `getWriterTxn` and the dedup signal are unchanged). The patch's
+WAL conversion now goes through `PartitionCompactionRequestQueue` (`../STORAGE_POLICY.md`).
 
 ## Run
 
@@ -112,7 +123,7 @@ Then in compose:
 
 ```yaml
   questdb:
-    image: questdb-pubsub:10.1.0
+    image: questdb-pubsub:10.2.0
     ports: ["9000:9000", "8812:8812", "9009:9009", "9010:9010"]
 ```
 
