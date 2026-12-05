@@ -1,14 +1,24 @@
-import csv, subprocess, time, os, urllib.request, urllib.parse
+"""Diffs Deephaven's `trades` ring against QuestDB `trades_dh` (EXACT / MISMATCH on the last line).
+
+Asks the test app (test/app.d/qdb_latency.groovy) to dump its table, then compares by key.
+Env (defaults = the local run_dh.sh setup):
+  QDB_HTTP  QuestDB REST base URL                      (http://localhost:9000)
+  QDB_WORK  dir shared with the Deephaven JVM: command/dump files (`-Dqdb.work=` there; /tmp)
+"""
+import csv, os, time, urllib.request, urllib.parse
 from collections import Counter
-for f in ("/tmp/qdb_dump.done", "/tmp/qdb_dump.csv"):
+
+QDB_HTTP = os.environ.get("QDB_HTTP", "http://localhost:9000")
+WORK = os.environ.get("QDB_WORK", "/tmp")
+for f in (f"{WORK}/qdb_dump.done", f"{WORK}/qdb_dump.csv"):
     if os.path.exists(f): os.remove(f)
-open("/tmp/qdb_report.txt.cmd", "w").write("dump")
+open(f"{WORK}/qdb_report.txt.cmd", "w").write("dump")
 for _ in range(60):
-    if os.path.exists("/tmp/qdb_dump.done"): break
+    if os.path.exists(f"{WORK}/qdb_dump.done"): break
     time.sleep(0.5)
-dh = list(csv.DictReader(open("/tmp/qdb_dump.csv")))
+dh = list(csv.DictReader(open(f"{WORK}/qdb_dump.csv")))
 q = "select cast(timestamp as long) ts, exchange, symbol, trade_id, size, price from trades_dh"
-qt = list(csv.DictReader(urllib.request.urlopen("http://localhost:9000/exp?query=" + urllib.parse.quote(q)).read().decode().splitlines()))
+qt = list(csv.DictReader(urllib.request.urlopen(QDB_HTTP + "/exp?query=" + urllib.parse.quote(q)).read().decode().splitlines()))
 k = lambda r, ts: (int(r[ts]), r["exchange"], r["symbol"], r["trade_id"])
 cd = Counter(k(r, "ts_nanos") for r in dh); cq = {k(r, "ts"): r for r in qt}
 extra = [x for x in cd if x not in cq]; dup = [x for x, c in cd.items() if c > 1]; miss = [x for x in cq if x not in cd]

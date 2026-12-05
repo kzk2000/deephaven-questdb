@@ -1,13 +1,15 @@
 """ILP/HTTP trades into QuestDB: one commit per `flush` seconds (like a client auto-flush),
 `rate` rows/s, designated timestamp = wall clock when the row is created (receive time),
 plus ~1% exact re-sends (must not reach Deephaven twice)."""
-import random, sys, time, urllib.request
+import os, random, sys, time, urllib.request
+
+QDB_HTTP = os.environ.get("QDB_HTTP", "http://localhost:9000")  # QuestDB REST base URL
 
 
 def post(body):
     while True:  # QuestDB may be restarting: retry until the batch is accepted
         try:
-            urllib.request.urlopen(urllib.request.Request("http://localhost:9000/write", data=body, method="POST"), timeout=5).read()
+            urllib.request.urlopen(urllib.request.Request(QDB_HTTP + "/write", data=body, method="POST"), timeout=5).read()
             return
         except Exception:
             time.sleep(0.2)

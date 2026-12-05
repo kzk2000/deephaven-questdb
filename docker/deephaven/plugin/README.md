@@ -119,6 +119,11 @@ QuestDB restart mid-stream (4 resubscribes; 1,501 re-sent rows dropped; 0 lost).
 rules above; ALTER DROP COLUMN is reported; uses throwaway `test_dh_resume*` tables; `DH_PORT` /
 `QDB_HTTP_PORT` / `QDB_ILP_PORT` point it at a disposable Deephaven + QuestDB, where Deephaven's host
 `questdb` is the disposable QuestDB).
+`verify.py`, `fresh.sh`, `measure.sh` and `trades_ingest.py` read `QDB_HTTP` (QuestDB REST base URL, default
+`http://localhost:9000`) and `QDB_WORK` (directory shared with the Deephaven JVM for the command, report and
+dump files, default `/tmp`; the Groovy app reads it as `-Dqdb.work`, and `-Dqdb.pubsub.port` / `-Dqdb.host`
+select the subscription). To verify a disposable pair: mount `test/app.d` as the application dir and a host
+directory as `-Dqdb.work`, run `trades_ingest.py` with `QDB_HTTP` set, then `QDB_HTTP=... QDB_WORK=... python verify.py`.
 
 ## Which Deephaven read path
 

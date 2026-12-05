@@ -12,6 +12,7 @@ import io.deephaven.chunk.WritableShortChunk;
 import io.deephaven.chunk.attributes.Values;
 import io.deephaven.engine.table.ColumnDefinition;
 import io.deephaven.engine.table.TableDefinition;
+import io.deephaven.qst.type.Type;
 import io.deephaven.util.BooleanUtils;
 import io.deephaven.util.QueryConstants;
 import io.questdb.client.cutlass.qwp.client.ColumnView;
@@ -50,6 +51,9 @@ final class QwpColumns {
         /** a hash of the value at (c, row), for de-duplicating re-sent rows */
         abstract long hash(QwpColumnBatch b, int c, int row);
     }
+
+    /** result of {@link #map} when a column of ours is missing or retyped */
+    static final int[] INCOMPATIBLE = new int[0];
 
     static TableDefinition definition(List<Col> cols) {
         List<ColumnDefinition<?>> defs = new ArrayList<>(cols.size());
@@ -91,8 +95,6 @@ final class QwpColumns {
         }
         return m;
     }
-
-    static final int[] INCOMPATIBLE = new int[0];
 
     static boolean sameShape(List<Col> a, List<Col> b) {
         if (a.size() != b.size()) {
@@ -251,7 +253,7 @@ final class QwpColumns {
                 final long toNanos = t == QwpConstants.TYPE_TIMESTAMP ? 1_000L : t == QwpConstants.TYPE_DATE ? 1_000_000L : 1L;
                 return new Col(name, t) {
                     ColumnDefinition<?> definition() {
-                        return ColumnDefinition.of(name, io.deephaven.qst.type.Type.instantType());
+                        return ColumnDefinition.of(name, Type.instantType());
                     }
 
                     void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {

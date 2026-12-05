@@ -4,7 +4,9 @@ import io.deephaven.engine.table.Table;
 import io.deephaven.engine.table.impl.sources.ring.RingTableTools;
 import io.deephaven.engine.table.impl.BlinkTableTools;
 
+import java.util.ArrayList;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -29,7 +31,7 @@ public final class QuestDb {
     /** the shared (blink) subscription per key */
     private static final Map<String, QuestDbSubscription> SUBS = new ConcurrentHashMap<>();
     /** every live subscription this class started, shared or not */
-    private static final java.util.Set<QuestDbSubscription> ALL = ConcurrentHashMap.newKeySet();
+    private static final Set<QuestDbSubscription> ALL = ConcurrentHashMap.newKeySet();
 
     private QuestDb() {
     }
@@ -122,7 +124,7 @@ public final class QuestDb {
     /** Closes every registered subscription of {@code table}; returns how many. */
     public static int close(String table) {
         int n = 0;
-        for (QuestDbSubscription s : new java.util.ArrayList<>(ALL)) {
+        for (QuestDbSubscription s : new ArrayList<>(ALL)) {
             if (s.tableName().equals(table)) {
                 s.close();
                 n++;
@@ -132,7 +134,7 @@ public final class QuestDb {
     }
 
     public static void closeAll() {
-        new java.util.ArrayList<>(ALL).forEach(QuestDbSubscription::close); // each removes itself
+        new ArrayList<>(ALL).forEach(QuestDbSubscription::close); // each removes itself
         SUBS.clear();
         ALL.clear();
     }
