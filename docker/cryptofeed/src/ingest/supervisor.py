@@ -13,7 +13,8 @@ import subprocess
 import sys
 import time
 
-from src.ingest.config import LEGACY_SCRIPTS, build_plan, load
+from src.ingest.books_channel import DEFAULT_SOCKET
+from src.ingest.config import BOOKS_WRITER_MODES, LEGACY_SCRIPTS, build_plan, load
 
 PLAN_PATH = os.environ.get("INGEST_PLAN", "/tmp/ingest-plan.json")
 
@@ -63,13 +64,37 @@ def main():
     print(f"[supervisor] {cfg_path}: {len(plan.workers)} workers\n{plan.summary()}", flush=True)
     if os.environ.get("INGEST_SKIP_INIT") != "1":
         init_tables()
-    children = [
-        Child(
-            f"worker {i}",
-            [sys.executable, "-m", "src.ingest.worker", "--plan", PLAN_PATH, "--worker", str(i)],
-        )
-        for i in range(len(plan.workers))
-    ] + [Child(f"legacy {x}", [sys.executable, LEGACY_SCRIPTS[x]]) for x in plan.legacy]
+    mode = (os.environ.get("BOOKS_WRITER") or plan.settings.get("books_writer", "shared")).lower()
+    if mode not in BOOKS_WRITER_MODES:
+        sys.exit(f"BOOKS_WRITER must be one of {BOOKS_WRITER_MODES}, got {mode!r}")
+    shared = []
+    if mode == "shared":
+        # children inherit the socket path: workers and the perps feed route orderbooks / bbo
+        # rows to the books writer; it is started first and stopped last
+        os.environ["BOOKS_SOCKET"] = os.environ.get("BOOKS_SOCKET") or DEFAULT_SOCKET
+        shared = [Child("books-writer", [sys.executable, "-m", "src.ingest.books_writer"])]
+    else:
+        os.environ.pop("BOOKS_SOCKET", None)
+    print(f"[supervisor] books_writer: {mode}", flush=True)
+    children = (
+        shared
+        + [
+            Child(
+                f"worker {i}",
+                [
+                    sys.executable,
+                    "-m",
+                    "src.ingest.worker",
+                    "--plan",
+                    PLAN_PATH,
+                    "--worker",
+                    str(i),
+                ],
+            )
+            for i in range(len(plan.workers))
+        ]
+        + [Child(f"legacy {x}", [sys.executable, LEGACY_SCRIPTS[x]]) for x in plan.legacy]
+    )
 
     stopping = []
 
@@ -84,16 +109,18 @@ def main():
             c.poll(now)
         time.sleep(0.5)
     print("[supervisor] stopping", flush=True)
-    for c in children:
-        if c.proc and c.proc.poll() is None:
-            c.proc.send_signal(signal.SIGTERM)
     deadline = time.time() + 10
-    for c in children:
-        if c.proc:
-            try:
-                c.proc.wait(max(0.1, deadline - time.time()))
-            except subprocess.TimeoutExpired:
-                c.proc.kill()
+    # producers first (they hand their last rows to the books writer), the books writer last
+    for group in ([c for c in children if c not in shared], shared):
+        for c in group:
+            if c.proc and c.proc.poll() is None:
+                c.proc.send_signal(signal.SIGTERM)
+        for c in group:
+            if c.proc:
+                try:
+                    c.proc.wait(max(0.1, deadline - time.time()))
+                except subprocess.TimeoutExpired:
+                    c.proc.kill()
     print("[supervisor] stopped", flush=True)
 
 

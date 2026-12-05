@@ -40,6 +40,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import numpy as np
 import perps
+from ingest.books_channel import route_books
 from questdb_writer import QuestDBWriter
 
 ORDERBOOK_DEPTH = 20  # levels per side written to the orderbooks table
@@ -331,7 +332,7 @@ def main():
     questdb_host = os.environ.get("QUESTDB_HOST") or (
         "questdb" if os.environ.get("IS_DOCKER") else "127.0.0.1"
     )
-    writer = QuestDBWriter(host=questdb_host)
+    writer = route_books(QuestDBWriter(host=questdb_host), label="perps")
     # only this process's venues (stored exchange names equal the upper-cased venue keys)
     seeded = writer.seed_seen_trades(exchanges=[n.upper() for n in names])
     print(f"[perps] seeded {seeded} recent trade ids")

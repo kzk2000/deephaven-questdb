@@ -346,7 +346,8 @@ INGEST_STATS_SQL = """
         loop_lag_p99_ms DOUBLE,
         loop_lag_max_ms DOUBLE,
         rejections LONG,
-        rss_mb DOUBLE
+        rss_mb DOUBLE,
+        discarded LONG
     ) TIMESTAMP(timestamp) PARTITION BY DAY TTL 30 DAYS WAL
 """
 
@@ -387,6 +388,8 @@ def init_scale_tables(host, http_port):
             print(f"    ✅ {name}")
         else:
             print(f"    ⚠️  {name}: {result}")
+    # discarded: rows a producer discarded because the shared books writer was down too long
+    ensure_columns(host, http_port, "ingest_stats", (("discarded", "LONG"),))
     for table in ("trades", "orderbooks", "bbo"):
         _raise_symbol_capacity(host, http_port, table)
     refresh_invalid_views(host, http_port)

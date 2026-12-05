@@ -92,6 +92,8 @@ class Stats:
         lag_max = None if not lags else lags[-1] * 1000
         rss = self.rss_mb()
         rejections = getattr(self.writer, "rejections", None)
+        books = getattr(self.writer, "books_client", None)  # set when books are routed
+        dropped = None if books is None else books.dropped
         now = time.time()
         line = [f"[{self.worker}]"]
         for name, ch in self.channels.items():
@@ -106,6 +108,7 @@ class Stats:
                     "loop_lag_p99_ms": lag_p99,
                     "loop_lag_max_ms": lag_max,
                     "rejections": rejections,
+                    "discarded": dropped,
                     "rss_mb": rss,
                 },
                 timestamp=now,

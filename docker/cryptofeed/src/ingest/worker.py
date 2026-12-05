@@ -11,6 +11,7 @@ import os
 import socket
 import sys
 
+from src.ingest.books_channel import route_books
 from src.ingest.config import Plan
 from src.ingest.handlers import BookConflator, QuoteHandler, TradeHandler
 from src.ingest.stats import Stats
@@ -84,6 +85,7 @@ async def amain(plan, index):
         auto_flush_interval_ms=plan.settings.get("flush_ms"),
         sender_id=f"ingest-w{index}",
     )
+    writer = route_books(writer, label=f"w{index}")  # orderbooks + bbo -> the shared writer
     trade_venues = sorted(
         {s.exchange.split(":")[-1].upper() for s in shards if s.channel == "trades"}
     )

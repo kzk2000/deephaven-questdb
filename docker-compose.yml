@@ -85,6 +85,8 @@ services:
     environment:
       # ms a row may wait in the client buffer; each flush is one QuestDB WAL commit
       QUESTDB_AUTO_FLUSH_MS: 50
+      # shared | per_worker: overrides books_writer of feeds.yaml (empty = use the file)
+      BOOKS_WRITER: ${BOOKS_WRITER:-}
     volumes:
       # what to subscribe to; edit, then `docker compose restart cryptofeed`
       - ./docker/cryptofeed/feeds.yaml:/cryptofeed/feeds.yaml:ro

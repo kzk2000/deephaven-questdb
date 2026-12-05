@@ -21,6 +21,34 @@ feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: bin
   Each worker: its own event loop (uvloop) and QuestDB sender.
 - **Supervisor** (`src/ingest/supervisor.py`, the container's entry point): creates tables and views,
   starts the workers and legacy feeds, restarts any that exit (backoff 1 s → 60 s).
+- **Books writer** (`books_writer: shared | per_worker` in `feeds.yaml` defaults, or env `BOOKS_WRITER`
+  to override it, e.g. `BOOKS_WRITER=shared docker compose up -d cryptofeed`): with `shared` the
+  supervisor starts one more process, `src/ingest/books_writer.py`, and every `orderbooks` and `bbo` row
+  of the workers and the perps feed goes to it instead of to the producer's own QWP sender.
+  Why: each sender flushes every `flush_ms` and each flush is one WAL commit per table, so N
+  writers meant ~60 commits/s on `orderbooks` at ~3 rows each, and QuestDB's CPU is mostly that
+  per-commit overhead. One writer batches all producers into one commit per flush. Trades, stats and
+  liquidity rows stay on the producer's sender (trades are DEDUPed on client stamps).
+  - Channel (`src/ingest/books_channel.py`): a Unix stream socket (`BOOKS_SOCKET`, default
+    `/tmp/qdb-books.sock`), one length-prefixed frame per row; the 2 x n float64 level arrays travel as
+    raw bytes (no pickle). The producer extracts the levels (as before) and writes the frame with a
+    non-blocking `send`, so it adds ~tens of microseconds, no thread hop and no extra flush wait.
+  - If the writer is down (restart), the producer keeps the frames in a bounded in-memory backlog
+    (`BOOKS_BUFFER_MB`, default 64 per process), reconnects every 0.2-0.5 s and replays them in
+    order (rows keep their `receipt_timestamp`; the server timestamp is the replay time, as with
+    the spool). Over the bound the oldest are dropped, counted (`ingest_stats.discarded`) and logged.
+    Rows the dead writer had received but not yet flushed (up to `flush_ms`, plus the kernel socket
+    buffer) are lost on a hard kill; the writer's own SF spool covers QuestDB outages as before.
+  - The writer reports as worker `<host>-books`, channels `orderbooks` and `bbo` (rows/s, loop
+    lag, rejections). Producers still count `rows` for what they hand over. `QUESTDB_SERVER_TS`
+    is read by the writer: unchanged semantics.
+  - `per_worker` is the previous behaviour (each process writes its own books); switching is a restart.
+  - Measured on the live stack (10 min each, 173 orderbooks rows/s, 57 bbo rows/s, same rows per
+    exchange in both modes): orderbooks commits/s 62.4 -> 18.4 (2.8 -> 9.3 rows/commit), QuestDB CPU
+    4.64 -> 3.50 cores, receipt -> pushed p50/p90/p99 44/60/92 -> 34/55/80 ms (a 5-min repeat of
+    per_worker under host load 22: 4.22 cores, 47/67/106 ms), worker loop lag p99 unchanged (max
+    3-8 ms, books writer 8 ms). Hard kill of the writer: restarted by the supervisor in ~1 s, no
+    receipt gap above the usual 0.4 s on any exchange/symbol.
 - **Durability**: the QuestDB client's store-and-forward spool (`QUESTDB_SF_DIR`, volume
   `cryptofeed-spool`) keeps unacknowledged rows across QuestDB outages and container restarts.
 - **Health**: every 10 s each worker writes msgs/s, rows/s, exchange→receipt delay p50/p99,

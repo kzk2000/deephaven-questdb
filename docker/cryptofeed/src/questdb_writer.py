@@ -400,6 +400,64 @@ class QuestDBWriter:
         )
         self._arm_flush()
 
+    @staticmethod
+    def extract_book(book, depth=20, size_fn=None):
+        """Top `depth` levels of a cryptofeed book as two (2, n) float64 arrays
+        ([prices], [sizes]) for bids and asks. `size_fn(prices, sizes)` converts contract / USD
+        sizes to base coin (see perps.SizeSpec.to_base_array)."""
+        max_bids = len(book.book.bids)
+        max_asks = len(book.book.asks)
+        bid_depth = min(depth, max_bids) if depth else max_bids
+        ask_depth = min(depth, max_asks) if depth else max_asks
+
+        # book.bids / book.asks are a SortedDict from order_book (cryptofeed live data) or a
+        # plain dict (tests)
+        if hasattr(book.book.bids, "index"):
+            levels = [book.book.bids.index(i) for i in range(bid_depth)]
+        else:
+            levels = sorted(book.book.bids.items(), key=lambda x: x[0], reverse=True)[:bid_depth]
+        bid_prices = [float(p) for p, _ in levels]
+        bid_volumes = [float(v) for _, v in levels]
+
+        if hasattr(book.book.asks, "index"):
+            levels = [book.book.asks.index(i) for i in range(ask_depth)]
+        else:
+            levels = sorted(book.book.asks.items(), key=lambda x: x[0])[:ask_depth]
+        ask_prices = [float(p) for p, _ in levels]
+        ask_volumes = [float(v) for _, v in levels]
+
+        if size_fn is not None:
+            bid_volumes = size_fn(np.array(bid_prices), np.array(bid_volumes))
+            ask_volumes = size_fn(np.array(ask_prices), np.array(ask_volumes))
+        # n-dimensional arrays create DOUBLE[][] columns in QuestDB
+        return (
+            np.array([bid_prices, bid_volumes], dtype=np.float64),
+            np.array([ask_prices, ask_volumes], dtype=np.float64),
+        )
+
+    def write_orderbook_arrays(
+        self, exchange, symbol, bids_2d, asks_2d, receipt, exchange_timestamp=None
+    ):
+        """One orderbooks row from two (2, n) arrays ([prices], [sizes]). Designated timestamp:
+        assigned by QuestDB on arrival (see __init__) so commits from several writers stay in
+        time order; the receipt time is kept as receipt_timestamp and the exchange's own time,
+        when it gives one, as exchange_timestamp."""
+        columns = {
+            "bids": bids_2d,
+            "asks": asks_2d,
+            "receipt_timestamp": TimestampNanos(int(receipt * 1_000_000_000)),
+        }
+        if exchange_timestamp:
+            columns["exchange_timestamp"] = TimestampNanos(int(exchange_timestamp * 1_000_000_000))
+        self._sender.row(
+            self.orderbooks_table,
+            symbols={"exchange": exchange, "symbol": symbol},
+            columns=columns,
+            at=self._book_timestamp(receipt),
+        )
+        self._arm_flush()
+        return True
+
     def write_orderbook(self, book, receipt_timestamp, depth=20, size_fn=None, symbol=None):
         """
         Write orderbook snapshot to QuestDB using SDK with 2D numpy arrays
@@ -422,86 +480,12 @@ class QuestDBWriter:
             bool: True if successful, False otherwise
         """
         try:
-            # Extract data
-            exchange = book.exchange
-            symbol = symbol or book.symbol
             exchange_timestamp = book.timestamp
-
-            # Designated timestamp: assigned by QuestDB on arrival (see __init__), so commits
-            # from several writers stay in time order. The client's receipt time is kept as
-            # receipt_timestamp and the exchange's own time, when it gives one, as
-            # exchange_timestamp.
             receipt = receipt_timestamp or exchange_timestamp or time.time()
-            ts_nanos = self._book_timestamp(receipt)
-
-            # Determine depth
-            max_bids = len(book.book.bids)
-            max_asks = len(book.book.asks)
-            bid_depth = min(depth, max_bids) if depth else max_bids
-            ask_depth = min(depth, max_asks) if depth else max_asks
-
-            # Extract top N levels
-            # Note: book.bids and book.asks can be either:
-            # - SortedDict from order_book library (cryptofeed live data)
-            # - Regular dict/OrderedDict (tests)
-            bid_prices = []
-            bid_volumes = []
-
-            if hasattr(book.book.bids, "index"):
-                # SortedDict from cryptofeed
-                for i in range(bid_depth):
-                    price, volume = book.book.bids.index(i)
-                    bid_prices.append(float(price))
-                    bid_volumes.append(float(volume))
-            else:
-                # Regular dict - sort descending
-                items = sorted(book.book.bids.items(), key=lambda x: x[0], reverse=True)[:bid_depth]
-                bid_prices = [float(p) for p, _ in items]
-                bid_volumes = [float(v) for _, v in items]
-
-            ask_prices = []
-            ask_volumes = []
-
-            if hasattr(book.book.asks, "index"):
-                # SortedDict from cryptofeed
-                for i in range(ask_depth):
-                    price, volume = book.book.asks.index(i)
-                    ask_prices.append(float(price))
-                    ask_volumes.append(float(volume))
-            else:
-                # Regular dict - sort ascending
-                items = sorted(book.book.asks.items(), key=lambda x: x[0])[:ask_depth]
-                ask_prices = [float(p) for p, _ in items]
-                ask_volumes = [float(v) for _, v in items]
-
-            # Create 2D numpy arrays: [[prices...], [volumes...]]
-            # n-dimensional arrays create DOUBLE[][] columns in QuestDB
-            if size_fn is not None:
-                bid_volumes = size_fn(np.array(bid_prices), np.array(bid_volumes))
-                ask_volumes = size_fn(np.array(ask_prices), np.array(ask_volumes))
-            bids_2d = np.array([bid_prices, bid_volumes], dtype=np.float64)
-            asks_2d = np.array([ask_prices, ask_volumes], dtype=np.float64)
-
-            # Send via SDK (sender always exists from __init__)
-            columns = {
-                "bids": bids_2d,
-                "asks": asks_2d,
-                "receipt_timestamp": TimestampNanos(int(receipt * 1_000_000_000)),
-            }
-            if exchange_timestamp:
-                columns["exchange_timestamp"] = TimestampNanos(
-                    int(exchange_timestamp * 1_000_000_000)
-                )
-            self._sender.row(
-                self.orderbooks_table,
-                symbols={"exchange": exchange, "symbol": symbol},
-                columns=columns,
-                at=ts_nanos,
+            bids_2d, asks_2d = self.extract_book(book, depth=depth, size_fn=size_fn)
+            return self.write_orderbook_arrays(
+                book.exchange, symbol or book.symbol, bids_2d, asks_2d, receipt, exchange_timestamp
             )
-            self._arm_flush()
-
-            return True
-
         except Exception as e:
             print(f"Error writing orderbook: {e}")
             import traceback
