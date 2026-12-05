@@ -191,13 +191,14 @@ Set a JWT key and QuestDB starts with the bundled `qdb.acl` plugin (open-source 
 | | |
 |---|---|
 | authentication | `Authorization: Bearer <JWT>` (HS256 shared secret or RS256 public key, e.g. your IdP's); `Basic user:<JWT>` for Basic-only tools; the `http.user` admin |
-| grants | `QDB_ACL_GRANTS_FILE`: `group:quant select trades`, `user:bob select quotes(ts, sym, bid)`, `group:feeds insert trades`, `user:ops admin`; default deny, re-read on change |
+| grants | `QDB_ACL_GRANTS_FILE`: `group:quant select trades`, `user:bob select bbo(timestamp, symbol, bid)`, `group:feeds insert trades`, `user:ops admin`; default deny, re-read on change |
 | pub/sub | upgrade without valid credentials -> 401; `SUBSCRIBE` needs select on every column, `HISTOGRAM` on any; live streams are re-authorized every 5 s (`QDB_PUBSUB_AUTH_RECHECK_MILLIS`) and end when a grant is revoked |
 
 ```
 QDB_ACL_JWT_HS256_SECRET=...            # or QDB_ACL_JWT_RS256_PUBLIC_KEY_FILE=/path/key.pem
 QDB_ACL_GRANTS_FILE=/etc/qdb-acl/acl.conf
 QDB_ACL_JWT_ISSUER / QDB_ACL_JWT_AUDIENCE / QDB_ACL_JWT_GROUPS_CLAIM (groups) / QDB_ACL_ADMIN_GROUP (admin)
+QDB_ACL_ILP_TCP_TRUSTED=true            # opt in to anonymous ILP over TCP (default: denied), trusted networks only
 QDB_HTTP_USER / QDB_HTTP_PASSWORD       # the admin (also QDB_PG_USER / QDB_PG_PASSWORD on 8812)
 ```
 
@@ -211,13 +212,17 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
 
 | key | default | meaning |
 |---|---|---|
+| `pubsub.bind` | 0.0.0.0 | bind address |
 | `pubsub.port` | 9010 | QWP subscription port |
 | `pubsub.dedup.window.seconds` | 600 | dedup memory horizon (row-timestamp seconds) |
 | `pubsub.max.pending.rows` | 2,000,000 | per subscriber; beyond it the subscriber is cut off |
 | `pubsub.max.snapshot.rows` | 5,000,000 | cap per SNAPSHOT |
 | `pubsub.max.batch.rows` | 65,536 | rows per RESULT_BATCH frame |
 | `pubsub.send.buffer.bytes` | 4 MiB | per connection; one frame must fit |
+| `pubsub.max.rows.per.poll` | 262,144 | WAL rows read for one table per loop turn (fairness between tables) |
 | `pubsub.spin.micros` / `pubsub.park.millis` | 500 / 1 | spin after activity, then park |
+| `pubsub.hub.idle.millis` | 60,000 | a table hub is dropped this long after its last subscriber left |
+| `pubsub.auth.recheck.millis` | 5,000 | with authentication on, how often live subscribers are re-authorized |
 
 ## Design notes
 
@@ -236,7 +241,7 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
 - **Separate port.** QuestDB's HTTP dispatcher cannot park a query and wake it on an external
   event. A never-ending result would therefore pin a network worker on port 9000.
 - **Version lock.** The plugin uses internal, unstable APIs. Rebuild for every QuestDB upgrade,
-  and let CI compile it against each new tag.
+  and compile it against each new tag (`docker compose build questdb`; there is no CI).
 
 ## Limits (v1)
 

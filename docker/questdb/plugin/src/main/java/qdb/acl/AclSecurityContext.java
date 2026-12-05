@@ -12,8 +12,10 @@ import java.util.List;
 
 /**
  * A non-admin principal: reads only what {@link Grants} allows (tables, views, columns), writes
- * only tables with an insert grant, and nothing administrative (DDL, settings, WAL, backups...),
- * which the read-only base class already denies. On QuestDB releases with catalogue hiding
+ * only tables with an insert grant, and nothing administrative. The read-only base class denies
+ * DDL, WAL and backups, but allows the system and SQL-engine admin gates (files(), glob(),
+ * reload_config(), every user's query_activity()) and reports {@code isSystemAdmin()} true, so those
+ * are overridden here to require the {@code admin} grant. On QuestDB releases with catalogue hiding
  * ({@code isTableVisible}), objects without a grant also disappear from catalogues.
  */
 public final class AclSecurityContext extends AbstractReadOnlySecurityContext {

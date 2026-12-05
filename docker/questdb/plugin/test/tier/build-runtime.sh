@@ -4,7 +4,7 @@
 # patches, compiles only the files they touch against the stock runtime, and jlinks a new runtime.
 # Needs git and JDK 25 (javac, jar, jlink, jimage) on PATH. The Docker image builds QuestDB properly.
 set -euo pipefail
-STOCK=$(cd "${1:?stock runtime dir, e.g. the questdb-10.0.1-rt-linux-x86-64 tarball root}" && pwd)
+STOCK=$(cd "${1:?stock runtime dir, e.g. the questdb-10.2.0-rt-linux-x86-64 tarball root}" && pwd)
 OUT=${2:?output dir}
 VER=$(sed -n 's/^IMPLEMENTOR_VERSION=.*//; s/.*io.questdb@\([0-9.]*\).*/\1/p' <("$STOCK/bin/java" --list-modules) | head -1)
 PATCHES=$(cd "$(dirname "$0")/../../../questdb-patches" && pwd)
