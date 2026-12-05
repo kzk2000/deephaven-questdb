@@ -97,7 +97,7 @@ def _perps_trades_view_ddl(name, interval):
 
 # 10 s buckets: the dashboard's rolling 1m/5m/15m volume windows and its price/volume series
 # are sums over these. Refreshed per closed bucket (ensure_period_refresh); the dashboard adds
-# the newest two buckets from raw trades, so the browser never holds raw trades
+# the newest three buckets from raw trades, so the browser never holds raw trades
 PERPS_TRADES_10S_DDL = _perps_trades_view_ddl("perps_trades_10s", "10s")
 PERPS_TRADES_10S_TTL_SQL = "ALTER MATERIALIZED VIEW perps_trades_10s SET TTL 2 DAYS"
 
@@ -178,12 +178,18 @@ def ensure_ttl(host, http_port, sql):
     return execute_sql(host, http_port, sql)
 
 
-# View -> (period seconds, delay seconds). A period view writes a bucket once, when its period has
-# closed and `delay` has passed; rows committed later than that are NOT merged into it. Without a
-# delay ~1% of the seconds of orderbooks_1s lacked their last few rows (commits land up to ~100 ms
-# after the row's timestamp), so each view waits for the stragglers. orderbooks_1s: whole 5 s
-# periods (delay must be shorter than the period) and the view lags 6 s behind; perps_trades_10s:
-# 10 s buckets, 2 s delay (the dashboard reads the newest 3 buckets from raw trades).
+# View -> (period seconds, delay seconds). A period view writes a bucket when its period has closed
+# and `delay` has passed; the delay keeps it from writing a bucket that stragglers would reopen
+# (without one ~1% of the seconds of orderbooks_1s lacked their last few rows: commits land up to
+# ~100 ms after the row's timestamp). A row committed LATER than that is still merged: QuestDB 10.2.0
+# (throwaway container, checked) re-refreshes the closed bucket within seconds of the commit, also
+# for a bucket minutes old and a row that arrives out of order (sum and count both updated), and
+# an explicit REFRESH ... INCREMENTAL / RANGE changes nothing afterwards. So a store-and-forward
+# replay of trades after a long outage still lands in perps_trades_10s (the rewrite is of one
+# small bucket); orderbooks and bbo rows are server-stamped, so a replay is stamped with the
+# present and never reopens an old bucket of orderbooks_1s. orderbooks_1s: whole 5 s periods
+# (delay must be shorter than the period) and the view lags 6 s behind; perps_trades_10s: 10 s
+# buckets, 2 s delay (the dashboard reads the newest 3 buckets from raw trades).
 PERIOD_REFRESH = {"orderbooks_1s": (5, 1), "perps_trades_10s": (10, 2)}
 PERIOD_REFRESH_SQL = (
     "ALTER MATERIALIZED VIEW {view} SET REFRESH IMMEDIATE PERIOD (LENGTH {length}s DELAY {delay}s)"
@@ -221,6 +227,17 @@ def ensure_period_refresh(host, http_port, view):
     return execute_sql(
         host, http_port, PERIOD_REFRESH_SQL.format(view=view, length=length, delay=delay)
     )
+
+
+# Views that are no longer created. Dropped on databases that still have them (IF EXISTS: a no-op
+# when absent). Dropping a view is not an ALTER of its base table: push subscriptions on `trades`
+# keep running (checked on QuestDB 10.2.0 with the pub/sub plugin).
+RETIRED_VIEWS = ("spot_trades_10s",)
+
+
+def drop_retired_views(host, http_port):
+    for view in RETIRED_VIEWS:
+        execute_sql(host, http_port, f"DROP MATERIALIZED VIEW IF EXISTS {view}")
 
 
 def ensure_trades_table(host, http_port, table="trades"):
@@ -589,6 +606,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
 
     ensure_ttl(host, http_port, f"ALTER MATERIALIZED VIEW orderbooks_1s SET TTL {RETENTION}")
     ensure_period_refresh(host, http_port, "orderbooks_1s")
+    drop_retired_views(host, http_port)
 
     # Verify schemas
     print("\n  Verifying table schemas...")

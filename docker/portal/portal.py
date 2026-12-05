@@ -20,9 +20,9 @@
   the user is active. QuestDB's grants decide what the user can read; the token is the only
   credential the container gets.
 * A reaper stops servers whose owner has not logged in for PORTAL_SESSION_HOURS, and stops a
-  removed user's server at once (their token is no longer refreshed). Known limit: a push stream
-  already established is re-authorized against the grants every 5 s but is not ended when its
-  token expires; only a reconnect needs a valid token.
+  removed user's server at once (their token is no longer refreshed). A push stream already
+  established is re-authorized against the grants every 5 s and ends with "token expired" when
+  its token's exp passes (the Deephaven plugin resubscribes with the refreshed token file).
 
 Standard library only. Configuration: environment variables, see ``Config``.
 """

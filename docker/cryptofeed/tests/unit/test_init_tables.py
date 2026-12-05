@@ -309,3 +309,10 @@ def test_period_refresh_only_alters_when_it_differs(monkeypatch):
     state = ["immediate", 10, 2]
     assert init.ensure_period_refresh("h", 1, "perps_trades_10s").get("unchanged")
     assert not any(q.startswith("ALTER") for q in sent)
+
+
+def test_retired_views_are_dropped_idempotently(monkeypatch):
+    sent = []
+    monkeypatch.setattr(init, "execute_sql", lambda h, p, sql: sent.append(sql) or {"ddl": "OK"})
+    init.drop_retired_views("h", 1)
+    assert sent == ["DROP MATERIALIZED VIEW IF EXISTS spot_trades_10s"]

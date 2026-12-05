@@ -207,8 +207,8 @@ A user (or Claude, `app_publish`) publishes a notebook as an always-on app; view
   `qdb-nocookie` drops the whole `Cookie` header after the checks, so user servers and apps (which
   run owner code) never see it (Deephaven logs in with the PSK, not cookies). User and app
   containers also run with `CapDrop ALL` plus a few file/process capabilities (no `NET_RAW`) and
-  `no-new-privileges` (`portal.CONTAINER_CAPS`); existing containers pick this up when recreated.
-- Server host names are injective (`portal.host_label`): names of `[a-z0-9-]` are used as is, any
+  `no-new-privileges` (`dockerapi.CONTAINER_CAPS`); existing containers pick this up when recreated.
+- Server host names are injective (`containers.host_label`): names of `[a-z0-9-]` are used as is, any
   name with `.` or `_` becomes `<name>--<16 hex of sha256>`, so `a.b`, `a_b` and `a-b` have separate
   servers (hosts of such users changed from the earlier `a-b` form). Users `app-*` and reserved
   names are refused at sign-in.
