@@ -205,6 +205,8 @@ class OAuthServer:
         return c
 
     def _fetch(self, url):
+        # Known limit: urlopen follows redirects, so the metadata fetch can be redirected to another
+        # host (or an internal address); the https-with-path check applies to the first URL only.
         req = urllib.request.Request(url, headers={"Accept": "application/json"})
         with urllib.request.urlopen(req, timeout=5) as r:
             return json.loads(r.read(65536))

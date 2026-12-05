@@ -17,9 +17,8 @@ npm run build
 The Python portal serves `frontend/dist` behind its existing authentication.
 The portal Dockerfile builds these assets in a Node stage and copies only the
 compiled output into the Python runtime. No Node process is required in production.
-Rebuild and recreate the portal service using the deployment's normal Compose
-files and environment. The local review deployment commands are documented in
-`../../../docs/CURRENT_STATUS.md`; do not substitute the default deployment.
+Rebuild and recreate the portal service with `make tenants-up` (or the Compose files and
+environment of your deployment).
 
 For UI development, `npm run dev` serves `/preview/` and proxies `/api` to a local
 Python portal on port 8080. For complete authentication and navigation behavior,

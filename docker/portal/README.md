@@ -2,8 +2,9 @@
 
 The current custom images are `questdb-pubsub:10.2.0` and `deephaven-qdb:43.1`.
 See [current architecture and validation](../../docs/CURRENT_STATUS.md) for the complete
-stack and known gaps. The [local review deployment](../../docs/CURRENT_STATUS.md#current-local-deployment)
-uses separate Compose overrides; the commands here describe a normal installation.
+stack and known gaps. The tenant stack is not running by default and its volumes were removed
+(2026-12-05); the commands here describe a normal installation, and parts of this README
+describe past test deployments (marked as such).
 
 ```
 browser ─▶ traefik :8000 ─┬─ dh.localhost           ─▶ portal         ┐ every request: forward-auth
@@ -201,12 +202,18 @@ A user (or Claude, `app_publish`) publishes a notebook as an always-on app; view
 - Never publish QuestDB's 9000 / 9010 / 8812 beyond the host; users reach data only through
   their server's token.
 - oauth2-proxy keeps sessions in a cookie: a copied cookie stays valid until its next
-  5-minute refresh with the IdP.
+  5-minute refresh with the IdP. Known gap: the cookie (`_qdb_sso`, domain `.<PORTAL_DOMAIN>`)
+  is also sent to every user server and app, and only `X-Qdb-Proxy-Secret` is stripped, so code
+  running in a user's server can read the cookies of anyone who opens it (an admin, or a viewer
+  of a published app).
+- Known gaps: user names that differ only in `.`, `_`, `-` (`a.b`, `a_b`, `a-b`) map to the same
+  server host name (`portal.py` `host_of`), so they can open each other's server; use distinct
+  names. An OAuth client-metadata document is fetched following redirects (`oauth.py`).
 - Postgres wire (8812) is admin-only in this mode; notebooks use QWP and the push gateway.
 - Without an IdP, `PORTAL_AUTH=local` runs the portal with its own users file (PBKDF2 passwords,
   `portal.py hash-password`), e.g. for a single-host trial; the compose setup uses SSO.
 
-## Tested (2026-10-17, stand-in images built from the same releases)
+## Tested (2026-10-17, stand-in images built from the same releases; not re-run on QuestDB 10.2.0 / Deephaven 43.1)
 
 Sign-in via Keycloak (users in `qdb-quant`, `qdb-research`, `qdb-marketing`, `qdb-admin`, none):
 own server opens, others' 403, admin opens all, no-group user gets "no access"; per-group QuestDB
@@ -247,14 +254,13 @@ connect to QuestDB or any external feed.
    a new version. The existing app remains frozen until that publish. Publishing
    currently redeploys the app and can interrupt its viewers.
 
-In the local tenant review deployment this example is published by `ops` as
-`synthetic-market-demo`, shared with signed-in users, at
-`http://dh.localhost:8000/apps/synthetic-market-demo`. The source copy in `ops`'s
-workspace is `notebooks/portal_publish_demo.py`. The personal workspace URL
-`http://ops.dh.localhost:8000/iframe/widget/?name=demo_dashboard` is the editable
+In the October 2026 local review deployment (no longer running; its volumes were removed
+2026-12-05) this example was published by `ops` as `synthetic-market-demo`, shared with
+signed-in users, at `http://dh.localhost:8000/apps/synthetic-market-demo`. The personal
+workspace URL `http://ops.dh.localhost:8000/iframe/widget/?name=demo_dashboard` is the editable
 workspace output; it is separate from the published app URL.
 
-End-to-end verification executed the notebook in the personal workspace, checked
+End-to-end verification (October 2026) executed the notebook in the personal workspace, checked
 its table row counts, submitted the actual publishing form, and verified both
 Plotly charts and both populated tables in the published Deephaven iframe.
 A startup race found during this check was repaired: a successful notebook receipt

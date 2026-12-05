@@ -11,7 +11,7 @@
     the portal trusts them only with Traefik's shared secret header. IdP groups named
     ``<PORTAL_GROUP_PREFIX><group>`` (``qdb-quant``) become QuestDB groups (``quant``). The same
     chain guards every user's server: only its owner (and admins) get through (``/authz``).
-  - PORTAL_AUTH=local: a users file (see users.conf.example) with PBKDF2-hashed passwords
+  - PORTAL_AUTH=local: a users file (format: see ``Users``) with PBKDF2-hashed passwords
     (``portal.py hash-password``), for running without an identity provider.
 * Each user gets one container, created on first login and reused afterwards: a pre-shared key
   (PSK) protects the Deephaven UI, notebooks persist in a per-user volume, memory/CPU are capped.
@@ -20,8 +20,9 @@
   the user is active. QuestDB's grants decide what the user can read; the token is the only
   credential the container gets.
 * A reaper stops servers whose owner has not logged in for PORTAL_SESSION_HOURS, and stops a
-  removed user's server at once (their token is also no longer refreshed, so live streams end
-  when it expires).
+  removed user's server at once (their token is no longer refreshed). Known limit: a push stream
+  already established is re-authorized against the grants every 5 s but is not ended when its
+  token expires; only a reconnect needs a valid token.
 
 Standard library only. Configuration: environment variables, see ``Config``.
 """
@@ -716,6 +717,9 @@ class Servers:
         return labels
 
     def host_of(self, user):
+        # Known limit: '.' and '_' both map to '-', so a.b, a_b and a-b share one host name
+        # (a.b and a-b also one Traefik router name), and the owner check in _authz compares host
+        # names, so each of them passes it for the others' server.
         return f"{user.replace('.', '-').replace('_', '-')}.{self.cfg.domain}"
 
     def url(self, user, st, request_host=None):
