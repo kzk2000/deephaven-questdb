@@ -61,6 +61,9 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
     private volatile boolean closed;
     private volatile QwpQueryClient client;
     private volatile Throwable startFailure;
+    private static final int[] NOT_COMPATIBLE = QwpColumns.INCOMPATIBLE;
+    private int[] colMap;   // our column index -> batch column index; null = identical layout
+    private volatile boolean verifyShape = true; // check the next batch's shape (first batch of each connection)
 
     private List<QwpColumns.Col> cols;
     private TableDefinition definition;
@@ -210,9 +213,32 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
         close();
     }
 
+    public String tableName() {
+        return table;
+    }
+
+    public boolean isClosed() {
+        return closed;
+    }
+
+    /** runs once when this subscription closes (the registry in {@link QuestDb} removes it) */
+    void onClose(Runnable r) {
+        onClose = r;
+        if (closed) {
+            r.run();
+        }
+    }
+
+    private volatile Runnable onClose;
+
     @Override
     public void close() {
         closed = true;
+        Runnable r = onClose;
+        if (r != null) {
+            onClose = null;
+            r.run();
+        }
         watchdog.interrupt();
         QwpQueryClient c = client;
         if (c != null) {
@@ -240,6 +266,7 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
                     c.withBearerToken(token);
                 }
                 c.connect();
+                verifyShape = true; // every (re)subscribe checks the schema on its first batch
                 lastActivityNanos = System.nanoTime();
                 final String q = query;
                 final Throwable[] failure = new Throwable[1];
@@ -336,9 +363,18 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
                 }
             }
             schemaReady.countDown();
-        } else if (b.getRowCount() == 0 && !QwpColumns.sameShape(cols, QwpColumns.of(b))) {
-            throw new IllegalStateException("schema of " + table + " changed; recreate the table");
+        } else if (verifyShape || b.getRowCount() == 0) {
+            // First batch of every (re)subscribe, whatever its row count: the table may have been altered
+            // while we were away. Columns are matched by name and type, so an added column is ignored
+            // (the Deephaven table keeps its definition) and the rest keeps resuming exactly; a dropped
+            // or retyped column cannot be served and fails loudly instead of misreading the batch.
+            colMap = QwpColumns.map(cols, QwpColumns.of(b));
+            if (colMap == NOT_COMPATIBLE) {
+                colMap = null;
+                throw new IllegalStateException("schema of " + table + " changed (a column was dropped or retyped); recreate the table");
+            }
         }
+        verifyShape = false;
         final int n = b.getRowCount();
         batches.incrementAndGet();
         if (n == 0) {
@@ -357,7 +393,7 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
                 kept = 0;
                 boolean snapshotSeen = false;
                 for (int r = 0; r < n; r++) {
-                    boolean snap = opCol >= 0 && b.getByteValue(opCol, r) == OP_SNAPSHOT;
+                    boolean snap = opCol >= 0 && b.getByteValue(bc(opCol), r) == OP_SNAPSHOT;
                     snapshotSeen |= snap;
                     if (snap && recentCount.get(rowHash(b, r)) > 0) {
                         skippedOnResume.incrementAndGet();
@@ -382,8 +418,8 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
             synchronized (arrivalAge) {
                 for (int i = 0; i < kept; i++) {
                     int r = keep == null ? i : keep[i];
-                    if (!b.isNull(tsCol, r) && opCol >= 0 && b.getByteValue(opCol, r) != OP_SNAPSHOT) {
-                        long age = nowNs - b.getLongValue(tsCol, r) * toNs;
+                    if (!b.isNull(bc(tsCol), r) && opCol >= 0 && b.getByteValue(bc(opCol), r) != OP_SNAPSHOT) {
+                        long age = nowNs - b.getLongValue(bc(tsCol), r) * toNs;
                         if (age >= 0 && age < 60_000_000_000L) {
                             arrivalAge.recordValue(age);
                         }
@@ -398,11 +434,11 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
             for (int c = 0; c < cols.size(); c++) {
                 chunks[c].setSize(len);
                 if (keep == null) {
-                    cols.get(c).fill(b, c, lo, lo + len, chunks[c], 0);
+                    cols.get(c).fill(b, bc(c), lo, lo + len, chunks[c], 0);
                 } else {
                     for (int i = 0; i < len; i++) {
                         int r = keep[lo + i];
-                        cols.get(c).fill(b, c, r, r + 1, chunks[c], i);
+                        cols.get(c).fill(b, bc(c), r, r + 1, chunks[c], i);
                     }
                 }
             }
@@ -415,6 +451,10 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
             lastRefresh = now;
             updateGraph.requestRefresh();
         }
+    }
+
+    private int bc(int c) {
+        return colMap == null ? c : colMap[c];
     }
 
     private synchronized StreamConsumer awaitConsumer() {
@@ -435,7 +475,7 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
             if (c == opCol || c == seqCol) {
                 continue;
             }
-            h = (h ^ cols.get(c).hash(b, c, r)) * 0xFF51AFD7ED558CCDL;
+            h = (h ^ cols.get(c).hash(b, bc(c), r)) * 0xFF51AFD7ED558CCDL;
             h ^= h >>> 29;
         }
         return h;
@@ -446,10 +486,10 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
         final long window = 2 * overlapMicros * ticksPerMicro;
         for (int i = 0; i < kept; i++) {
             int r = keep == null ? i : keep[i];
-            if (b.isNull(tsCol, r)) {
+            if (b.isNull(bc(tsCol), r)) {
                 continue;
             }
-            long ts = b.getLongValue(tsCol, r);
+            long ts = b.getLongValue(bc(tsCol), r);
             if (ts > maxTs) {
                 maxTs = ts;
             }

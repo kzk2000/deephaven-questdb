@@ -16,10 +16,20 @@ import java.util.concurrent.ConcurrentHashMap;
  * all    = QuestDb.appendOnly("questdb", 9010, "trades", "ALL")
  * </pre>
  *
- * One subscription per table per process, shared by every table built from it.
+ * Sharing: {@link #blink} tables of the same (host, port, table, snapshot, filter) share one live
+ * subscription, so a notebook re-run gets the same table back (a blink table holds only the current
+ * cycle's rows: there is nothing a snapshot could add). {@link #ring} and {@link #appendOnly} keep
+ * history, so every call starts its own subscription and therefore its own snapshot: a re-run fills
+ * the new table with the snapshot rows instead of silently coming back empty. A subscription removes
+ * itself from the registry when it closes (its table was released, or {@link #close}), so the next
+ * call never gets a dead one. The subscription behind an old ring keeps running until Deephaven
+ * releases that table (or {@link #close(String)} / {@link #closeAll}).
  */
 public final class QuestDb {
+    /** the shared (blink) subscription per key */
     private static final Map<String, QuestDbSubscription> SUBS = new ConcurrentHashMap<>();
+    /** every live subscription this class started, shared or not */
+    private static final java.util.Set<QuestDbSubscription> ALL = ConcurrentHashMap.newKeySet();
 
     private QuestDb() {
     }
@@ -32,14 +42,42 @@ public final class QuestDb {
     /** @param where null or a SYMBOL-column filter, e.g. {@link #symbolFilter}{@code ("symbol", "BTC-USD")} */
     public static QuestDbSubscription subscription(String host, int port, String table, String snapshot,
             long minRefreshMillis, String where) {
-        return SUBS.computeIfAbsent(host + ":" + port + "/" + table + "/" + snapshot + "/" + where, k -> {
-            try {
-                return QuestDbSubscription.start(host, port, table, snapshot, minRefreshMillis, where);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new IllegalStateException(e);
+        return subscription(host, port, table, snapshot, minRefreshMillis, where, false);
+    }
+
+    /**
+     * @param fresh true = always start a new subscription (it replaces the registered one, which keeps
+     *        running for whoever holds its table); false = share the live registered one, if any
+     */
+    public static QuestDbSubscription subscription(String host, int port, String table, String snapshot,
+            long minRefreshMillis, String where, boolean fresh) {
+        final String key = host + ":" + port + "/" + table + "/" + snapshot + "/" + where;
+        if (!fresh) {
+            QuestDbSubscription live = SUBS.get(key);
+            if (live != null && !live.isClosed()) {
+                return live;
             }
+        }
+        final QuestDbSubscription s;
+        try {
+            s = QuestDbSubscription.start(host, port, table, snapshot, minRefreshMillis, where);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+        }
+        ALL.add(s);
+        s.onClose(() -> {
+            ALL.remove(s);
+            SUBS.remove(key, s);
         });
+        if (!fresh) {
+            SUBS.put(key, s);
+        }
+        if (s.isClosed()) {
+            ALL.remove(s);
+            SUBS.remove(key, s);
+        }
+        return s;
     }
 
     public static Table blink(String host, int port, String table, String snapshot) {
@@ -59,11 +97,11 @@ public final class QuestDb {
     }
 
     public static Table ring(String host, int port, String table, String snapshot, int capacity, String where) {
-        return RingTableTools.of(blink(host, port, table, snapshot, where), capacity);
+        return RingTableTools.of(subscription(host, port, table, snapshot, 0, where, true).table(), capacity);
     }
 
     public static Table appendOnly(String host, int port, String table, String snapshot, String where) {
-        return BlinkTableTools.blinkToAppendOnly(blink(host, port, table, snapshot, where));
+        return BlinkTableTools.blinkToAppendOnly(subscription(host, port, table, snapshot, 0, where, true).table());
     }
 
     /** {@code column IN ('v1','v2',...)} with quotes escaped, for the {@code where} arguments */
@@ -77,12 +115,25 @@ public final class QuestDb {
 
     public static String stats() {
         StringBuilder sb = new StringBuilder();
-        SUBS.values().forEach(s -> sb.append(s).append('\n'));
+        ALL.forEach(s -> sb.append(s).append('\n'));
         return sb.toString();
     }
 
+    /** Closes every registered subscription of {@code table}; returns how many. */
+    public static int close(String table) {
+        int n = 0;
+        for (QuestDbSubscription s : new java.util.ArrayList<>(ALL)) {
+            if (s.tableName().equals(table)) {
+                s.close();
+                n++;
+            }
+        }
+        return n;
+    }
+
     public static void closeAll() {
-        SUBS.values().forEach(QuestDbSubscription::close);
+        new java.util.ArrayList<>(ALL).forEach(QuestDbSubscription::close); // each removes itself
         SUBS.clear();
+        ALL.clear();
     }
 }

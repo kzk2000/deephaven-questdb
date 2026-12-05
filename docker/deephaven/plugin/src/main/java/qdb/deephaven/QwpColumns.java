@@ -67,6 +67,33 @@ final class QwpColumns {
         return cols;
     }
 
+    /**
+     * For each column of {@code ours}, the index of the column of {@code theirs} with the same name and
+     * wire type; null when the layouts are identical, {@link #INCOMPATIBLE} when one of ours is missing
+     * or retyped.
+     */
+    static int[] map(List<Col> ours, List<Col> theirs) {
+        if (sameShape(ours, theirs)) {
+            return null;
+        }
+        int[] m = new int[ours.size()];
+        for (int i = 0; i < m.length; i++) {
+            m[i] = -1;
+            for (int j = 0; j < theirs.size(); j++) {
+                if (theirs.get(j).name.equals(ours.get(i).name) && theirs.get(j).wireType == ours.get(i).wireType) {
+                    m[i] = j;
+                    break;
+                }
+            }
+            if (m[i] < 0) {
+                return INCOMPATIBLE;
+            }
+        }
+        return m;
+    }
+
+    static final int[] INCOMPATIBLE = new int[0];
+
     static boolean sameShape(List<Col> a, List<Col> b) {
         if (a.size() != b.size()) {
             return false;
