@@ -24,14 +24,17 @@ MCP clients connect as the signed-in user.
 import base64
 import hashlib
 import hmac
+import http.client
+import ipaddress
 import json
 import os
 import re
 import secrets
+import socket
+import ssl
 import threading
 import time
 import urllib.parse
-import urllib.request
 
 ACCESS_TTL = 3600
 REFRESH_TTL = 30 * 86400
@@ -88,6 +91,71 @@ def valid_redirect(uri):
     if u.fragment:
         return False
     return (u.scheme == "https" and bool(u.hostname)) or bool(LOOPBACK.match(uri))
+
+
+FETCH_MAX_BYTES = 65536
+FETCH_TIMEOUT = 5  # seconds, connect and each read
+FETCH_DEADLINE = 10  # seconds for the whole fetch
+
+
+def public_address(ip):
+    """True for a globally routable address (not private, loopback, link-local, multicast,
+    reserved, unspecified, cloud metadata 169.254.0.0/16 or CGNAT 100.64.0.0/10)."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if isinstance(a, ipaddress.IPv6Address) and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return a.is_global and not a.is_multicast
+
+
+class _PinnedHTTPS(http.client.HTTPSConnection):
+    """HTTPS to an address that was checked, with the certificate verified against the host name
+    (no second DNS lookup, so a rebinding resolver cannot swap the address after the check)."""
+
+    def __init__(self, host, ip, port, timeout):
+        super().__init__(host, port, timeout=timeout, context=ssl.create_default_context())
+        self._ip = ip
+
+    def connect(self):
+        sock = socket.create_connection((self._ip, self.port), self.timeout)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+
+
+def fetch_metadata(url, resolve=socket.getaddrinfo, connect=_PinnedHTTPS):
+    """GET a client-metadata JSON document: https only, no redirects, every resolved address must
+    be public (the connection goes to one of those, not to a fresh lookup), 64 KiB, 5 s per
+    operation and 10 s overall."""
+    u = urllib.parse.urlsplit(url)
+    if u.scheme != "https" or not u.hostname:
+        raise ValueError("https URL required")
+    port = u.port or 443
+    infos = resolve(u.hostname, port, type=socket.SOCK_STREAM)
+    ips = [i[4][0] for i in infos]
+    if not ips or not all(public_address(ip) for ip in ips):
+        raise ValueError("host resolves to a non-public address")
+    path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+    conn = connect(u.hostname, ips[0], port, FETCH_TIMEOUT)
+    try:
+        conn.request("GET", path, headers={"Accept": "application/json", "Host": u.netloc})
+        r = conn.getresponse()
+        if r.status != 200:  # includes every redirect: not followed
+            raise ValueError(f"HTTP {r.status}")
+        deadline = time.monotonic() + FETCH_DEADLINE
+        body = b""
+        while len(body) <= FETCH_MAX_BYTES:
+            chunk = r.read(8192)
+            if not chunk:
+                break
+            body += chunk
+            if time.monotonic() > deadline:
+                raise ValueError("fetch too slow")
+        if len(body) > FETCH_MAX_BYTES:
+            raise ValueError("document too large")
+        return json.loads(body)
+    finally:
+        conn.close()
 
 
 class OAuthServer:
@@ -205,11 +273,7 @@ class OAuthServer:
         return c
 
     def _fetch(self, url):
-        # Known limit: urlopen follows redirects, so the metadata fetch can be redirected to another
-        # host (or an internal address); the https-with-path check applies to the first URL only.
-        req = urllib.request.Request(url, headers={"Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=5) as r:
-            return json.loads(r.read(65536))
+        return fetch_metadata(url)
 
     def _cimd(self, url):
         u = urllib.parse.urlsplit(url)
