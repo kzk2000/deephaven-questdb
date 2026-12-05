@@ -5,6 +5,7 @@ import io.deephaven.engine.table.impl.sources.ring.RingTableTools;
 import io.deephaven.engine.table.impl.BlinkTableTools;
 
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -28,10 +29,46 @@ import java.util.concurrent.ConcurrentHashMap;
  * releases that table (or {@link #close(String)} / {@link #closeAll}).
  */
 public final class QuestDb {
-    /** the shared (blink) subscription per key */
-    private static final Map<String, QuestDbSubscription> SUBS = new ConcurrentHashMap<>();
-    /** every live subscription this class started, shared or not */
-    private static final Set<QuestDbSubscription> ALL = ConcurrentHashMap.newKeySet();
+    private static final Registry REGISTRY = new Registry();
+
+    /**
+     * Every live subscription this class started ({@code all}), and among them the shared (blink)
+     * one per key ({@code shared}). A subscription removes itself from both when it closes.
+     */
+    private static final class Registry {
+        private final Map<String, QuestDbSubscription> shared = new ConcurrentHashMap<>();
+        private final Set<QuestDbSubscription> all = ConcurrentHashMap.newKeySet();
+
+        QuestDbSubscription liveShared(String key) {
+            QuestDbSubscription live = shared.get(key);
+            return live != null && !live.isClosed() ? live : null;
+        }
+
+        void register(String key, QuestDbSubscription s, boolean share) {
+            all.add(s);
+            s.onClose(() -> forget(key, s));
+            if (share) {
+                shared.put(key, s);
+            }
+            if (s.isClosed()) {
+                forget(key, s);
+            }
+        }
+
+        private void forget(String key, QuestDbSubscription s) {
+            all.remove(s);
+            shared.remove(key, s);
+        }
+
+        List<QuestDbSubscription> snapshot() {
+            return new ArrayList<>(all);
+        }
+
+        void clear() {
+            shared.clear();
+            all.clear();
+        }
+    }
 
     private QuestDb() {
     }
@@ -55,8 +92,8 @@ public final class QuestDb {
             long minRefreshMillis, String where, boolean fresh) {
         final String key = host + ":" + port + "/" + table + "/" + snapshot + "/" + where;
         if (!fresh) {
-            QuestDbSubscription live = SUBS.get(key);
-            if (live != null && !live.isClosed()) {
+            QuestDbSubscription live = REGISTRY.liveShared(key);
+            if (live != null) {
                 return live;
             }
         }
@@ -67,18 +104,7 @@ public final class QuestDb {
             Thread.currentThread().interrupt();
             throw new IllegalStateException(e);
         }
-        ALL.add(s);
-        s.onClose(() -> {
-            ALL.remove(s);
-            SUBS.remove(key, s);
-        });
-        if (!fresh) {
-            SUBS.put(key, s);
-        }
-        if (s.isClosed()) {
-            ALL.remove(s);
-            SUBS.remove(key, s);
-        }
+        REGISTRY.register(key, s, !fresh);
         return s;
     }
 
@@ -117,14 +143,14 @@ public final class QuestDb {
 
     public static String stats() {
         StringBuilder sb = new StringBuilder();
-        ALL.forEach(s -> sb.append(s).append('\n'));
+        REGISTRY.all.forEach(s -> sb.append(s).append('\n'));
         return sb.toString();
     }
 
     /** Closes every registered subscription of {@code table}; returns how many. */
     public static int close(String table) {
         int n = 0;
-        for (QuestDbSubscription s : new ArrayList<>(ALL)) {
+        for (QuestDbSubscription s : REGISTRY.snapshot()) {
             if (s.tableName().equals(table)) {
                 s.close();
                 n++;
@@ -134,8 +160,7 @@ public final class QuestDb {
     }
 
     public static void closeAll() {
-        new ArrayList<>(ALL).forEach(QuestDbSubscription::close); // each removes itself
-        SUBS.clear();
-        ALL.clear();
+        REGISTRY.snapshot().forEach(QuestDbSubscription::close); // each removes itself
+        REGISTRY.clear();
     }
 }
