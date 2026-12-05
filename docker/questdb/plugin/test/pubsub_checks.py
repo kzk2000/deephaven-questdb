@@ -1,0 +1,310 @@
+"""
+Functional checks of the qdb.pubsub port against a running QuestDB + plugin (creates and drops ps_*):
+SUBSCRIBE with SNAPSHOT ALL / 15m / SINCE, live rows, dedup (exact re-send dropped, a changed value
+arrives once as an update), WHERE symbol IN, HISTOGRAM vs SQL, and the events that end a stream
+(REPLACE_RANGE from a materialized view refresh, ALTER).
+
+    QDB_HTTP=http://127.0.0.1:19000 QDB_PUBSUB=127.0.0.1:19010 python3 pubsub_checks.py
+
+Never point it at a production server. Requires questdb (the SDK) and pyarrow.
+"""
+
+import json
+import os
+import queue
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+import pyarrow as pa
+import questdb
+
+HTTP = os.environ.get("QDB_HTTP", "http://localhost:9000")
+PUBSUB = os.environ.get("QDB_PUBSUB", "localhost:9010")
+PASS = FAIL = 0
+
+
+def ok(cond, what):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print(f"PASS  {what}")
+    else:
+        FAIL += 1
+        print(f"FAIL  {what}")
+
+
+def sql(q):
+    with urllib.request.urlopen(HTTP + "/exec?query=" + urllib.parse.quote(q), timeout=30) as r:
+        d = json.loads(r.read())
+    if "error" in d:
+        raise RuntimeError(f"{q}: {d['error']}")
+    return d.get("dataset", [])
+
+
+def one(q):
+    return sql(q)[0][0]
+
+
+def ilp(lines):
+    req = urllib.request.Request(HTTP + "/write", data="".join(lines).encode(), method="POST")
+    urllib.request.urlopen(req, timeout=30).read()
+
+
+def wait_applied(table, timeout=20):
+    for _ in range(timeout * 10):
+        r = sql(f"select writerTxn, sequencerTxn from wal_tables() where name = '{table}'")
+        if r and r[0][0] == r[0][1]:
+            return
+        time.sleep(0.1)
+    raise RuntimeError(f"{table} not applied")
+
+
+class Stream:
+    """One subscription read on a thread: rows (dicts) into a queue, then ('END', error text)."""
+
+    def __init__(self, statement):
+        self.q = queue.Queue()
+        self.rows = []
+        self.ended = None
+        threading.Thread(target=self._run, args=(statement,), daemon=True).start()
+
+    def _run(self, statement):
+        try:
+            db = questdb.connect(f"ws::addr={PUBSUB};")
+            with db.query(statement) as result:
+                for rb in result.iter_arrow():
+                    # timestamps as int64 ticks (nanosecond values do not fit datetime)
+                    cols = [
+                        c.cast(pa.int64()) if pa.types.is_timestamp(c.type) else c
+                        for c in rb.columns
+                    ]
+                    for r in pa.RecordBatch.from_arrays(cols, names=rb.schema.names).to_pylist():
+                        self.q.put(r)
+            self.q.put(("END", None))
+        except Exception as e:  # noqa: BLE001 -- the error text is what is checked
+            self.q.put(("END", str(e)))
+
+    def read(self, n=None, quiet=1.0, timeout=20.0):
+        """Collect rows until n arrived (or, with n=None, no row for `quiet` s), or the stream ended."""
+        deadline, got = time.time() + timeout, []
+        while time.time() < deadline and (n is None or len(got) < n):
+            try:
+                item = self.q.get(timeout=quiet if n is None else 0.2)
+            except queue.Empty:
+                if n is None:
+                    break
+                continue
+            if isinstance(item, tuple) and item and item[0] == "END":
+                self.ended = item[1] or "ended"
+                break
+            got.append(item)
+        self.rows += got
+        return got
+
+    def wait_end(self, timeout=20.0):
+        self.read(n=10**9, timeout=timeout)
+        return self.ended
+
+
+NOW = time.time_ns()
+MIN = 60 * 1_000_000_000
+T, MV = "ps_t", "ps_mv"
+sql(f"drop materialized view if exists {MV}")
+sql(f"drop table if exists {T}")
+sql(
+    f"create table {T} (ts timestamp, sym symbol, id long, px double) timestamp(ts) partition by hour wal "
+    "dedup upsert keys(ts, id)"
+)
+# 30 old rows (2 h ago) and 90 recent rows (last 5 min)
+old = [
+    f"{T},sym={'ABC'[i % 3]} id={i}i,px={i}.5 {NOW - 120 * MIN + i * 1_000_000}\n"
+    for i in range(30)
+]
+new = [
+    f"{T},sym={'ABC'[i % 3]} id={i}i,px={i}.5 {NOW - 5 * MIN + i * 1_000_000_000}\n"
+    for i in range(30, 120)
+]
+ilp(old + new)
+wait_applied(T)
+total = one(f"select count() from {T}")
+ok(total == 120, f"setup: 120 rows ({total})")
+
+print("--- SNAPSHOT ALL, live rows, dedup")
+s = Stream(f"SUBSCRIBE {T} SNAPSHOT ALL")
+snap = s.read(n=120)
+ok(
+    len(snap) == 120 and all(r["qdb_op"] == 3 for r in snap),
+    f"SNAPSHOT ALL: 120 rows, qdb_op 3 ({len(snap)})",
+)
+ok({"qdb_op", "qdb_seq_txn", "ts", "sym", "id", "px"} <= set(snap[0]), f"columns {sorted(snap[0])}")
+t_live = time.time_ns()
+ilp(
+    [
+        f"{T},sym=A id=1000i,px=1.0 {t_live}\n",
+        f"{T},sym=B id=1001i,px=2.0 {t_live + 1000}\n",
+        f"{T},sym=C id=1002i,px=3.0 {t_live + 2000}\n",
+    ]
+)
+live = s.read(n=3)
+ok(
+    len(live) == 3
+    and all(r["qdb_op"] == 0 for r in live)
+    and sorted(r["id"] for r in live) == [1000, 1001, 1002],
+    f"3 live inserts, qdb_op 0 ({[(r['id'], r['qdb_op']) for r in live]})",
+)
+ok(all(r["qdb_seq_txn"] and r["qdb_seq_txn"] > 0 for r in live), "live rows carry qdb_seq_txn")
+ilp([f"{T},sym=A id=1000i,px=1.0 {t_live}\n"])  # exact re-send
+wait_applied(T)
+ilp([f"{T},sym=A id=1000i,px=9.0 {t_live}\n"])  # same key, new value
+more = s.read(n=1, timeout=10)
+extra = s.read(quiet=2.0)
+ok(
+    len(more) == 1 and more[0]["px"] == 9.0 and more[0]["qdb_op"] == 1 and not extra,
+    f"exact re-send dropped, changed value once as update ({[(r['id'], r['px'], r['qdb_op']) for r in more + extra]})",
+)
+
+print(
+    "--- SNAPSHOT <n>s|m (bounded by the server clock, not the whole table), SINCE, WHERE symbol IN"
+)
+for spec, secs in (("90s", 90), ("2m", 120)):
+    want = one(f"select count() from {T} where ts >= dateadd('s', -{secs}, now())")
+    sx = Stream(f"SUBSCRIBE {T} SNAPSHOT {spec}")
+    got = sx.read(quiet=2.0)
+    ok(
+        abs(len(got) - want) <= 2 and len(got) < total,
+        f"SNAPSHOT {spec} = SQL count ({len(got)} vs {want}, table {total})",
+    )
+sql("drop table if exists ps_ns")
+sql("create table ps_ns (ts timestamp_ns, sym symbol, id long) timestamp(ts) partition by hour wal")
+ilp(
+    [f"ps_ns,sym=A id={i}i {NOW - (300 - i * 10) * 1_000_000_000}\n" for i in range(30)]
+)  # -300 s .. -10 s
+wait_applied("ps_ns")
+want = one("select count() from ps_ns where ts >= dateadd('s', -60, now())")
+got = Stream("SUBSCRIBE ps_ns SNAPSHOT 60s").read(quiet=2.0)
+ok(
+    abs(len(got) - want) <= 1 and len(got) < 30,
+    f"SNAPSHOT 60s on a TIMESTAMP_NS table = SQL count ({len(got)} vs {want}, table 30)",
+)
+sql("drop table if exists ps_ns")
+want = one(f"select count() from {T} where ts >= dateadd('m', -15, now())")
+s2 = Stream(f"SUBSCRIBE {T} SNAPSHOT 15m")
+got = s2.read(quiet=2.0)
+ok(
+    len(got) == want and all(r["qdb_op"] == 3 for r in got),
+    f"SNAPSHOT 15m = SQL count ({len(got)} vs {want})",
+)
+since_ticks = (NOW - 3 * MIN) // 1000
+want = one(f"select count() from {T} where ts >= cast({since_ticks} as timestamp)")
+s3 = Stream(f"SUBSCRIBE {T} SINCE {since_ticks}")
+got = s3.read(quiet=2.0)
+ok(len(got) == want, f"SINCE <ticks> = SQL count ({len(got)} vs {want})")
+want = one(f"select count() from {T} where sym in ('A','B')")
+s4 = Stream(f"SUBSCRIBE {T} SNAPSHOT ALL WHERE sym IN ('A', 'B')")
+got = s4.read(quiet=2.0)
+ok(
+    len(got) == want and {r["sym"] for r in got} == {"A", "B"},
+    f"WHERE sym IN snapshot = SQL ({len(got)} vs {want})",
+)
+t2 = time.time_ns()
+ilp(
+    [
+        f"{T},sym=A id=2000i,px=1.0 {t2}\n",
+        f"{T},sym=C id=2001i,px=1.0 {t2 + 1000}\n",
+        f"{T},sym=B id=2002i,px=1.0 {t2 + 2000}\n",
+    ]
+)
+got = s4.read(n=2, timeout=10) + s4.read(quiet=2.0)
+ok(
+    sorted(r["id"] for r in got) == [2000, 2002],
+    f"WHERE sym IN live rows filtered ({[r['id'] for r in got]})",
+)
+got = s2.read(n=4, timeout=10)
+ok(
+    sorted(r["id"] for r in got if r["id"] >= 2000) == [2000, 2001, 2002],
+    "unfiltered stream got all three",
+)
+s5 = Stream(f"SUBSCRIBE {T} WHERE sym = 'nosuch'")
+ok(
+    s5.read(quiet=1.5) == [] and s5.ended is None,
+    "WHERE sym = <absent value>: no rows, stream stays open",
+)
+bad = Stream("SELECT 1")
+ok(bad.wait_end(10) not in (None, "ended"), f"non-SUBSCRIBE statement rejected ({bad.ended})")
+
+print("--- HISTOGRAM")
+wait_applied(T)
+lo, hi, w = (NOW - 6 * MIN) // 1000, (NOW + 10 * MIN) // 1000, MIN // 1000
+h = Stream(f"HISTOGRAM {T} FROM {lo} TO {hi} BUCKET {w}")
+rows = h.read(quiet=2.0)
+end = h.wait_end(5)
+if rows:
+    cols = list(rows[0])
+    bucket_col, count_col = "bucket", "n"
+    buckets = {r[bucket_col]: r[count_col] for r in rows if r[bucket_col] is not None}
+    totals = [r for r in rows if r[bucket_col] is None]
+    # bucket starts are epoch-aligned, like SAMPLE BY
+    sql_counts = dict(
+        sql(
+            f"select cast(ts as long) / {w} * {w} b, count() from {T} "
+            f"where ts >= cast({lo} as timestamp) and ts < cast({hi} as timestamp) group by b order by b"
+        )
+    )
+    norm = {}
+    for k, v in buckets.items():
+        kk = k if isinstance(k, int) else int(k.timestamp() * 1_000_000)
+        if v:
+            norm[kk] = v
+    ok(
+        norm == {int(k): v for k, v in sql_counts.items()},
+        f"HISTOGRAM buckets = SQL ({len(norm)} buckets, {cols})",
+    )
+    ok(
+        len(totals) == 1
+        and totals[0][count_col] == sum(sql_counts.values())
+        and "seq_txn" in totals[0]
+        and totals[0]["seq_txn"] > 0,
+        f"HISTOGRAM total row with seq_txn ({totals})",
+    )
+else:
+    ok(False, f"HISTOGRAM returned rows ({end})")
+ok(end == "ended", f"HISTOGRAM is finite ({end})")
+
+print("--- events that end a stream")
+sql(
+    f"create materialized view {MV} as (select ts, sym, count() c, sum(px) s from {T} sample by 1m) partition by hour"
+)
+for _ in range(100):
+    if one(f"select count() from {MV}") > 0:
+        break
+    time.sleep(0.2)
+time.sleep(1)
+sm = Stream(f"SUBSCRIBE {MV}")
+time.sleep(1.5)
+ilp(
+    [f"{T},sym=A id=3000i,px=1.0 {time.time_ns()}\n"]
+)  # the refresh rewrites the open bucket: REPLACE_RANGE
+end = sm.wait_end(30)
+# the refresh commits REPLACE_RANGE data, possibly after a refresh-state (non-data) transaction:
+# either ends the stream
+ok(
+    end is not None and ("REPLACE_RANGE" in end or "materialized view" in end or "non-data" in end),
+    f"mat view refresh (REPLACE_RANGE) ends the stream ({end})",
+)
+sa = Stream(f"SUBSCRIBE {T}")
+time.sleep(1.5)
+sql(f"alter table {T} add column extra int")
+ilp([f"{T},sym=A id=3001i,px=1.0 {time.time_ns()}\n"])
+end = sa.wait_end(20)
+ok(
+    end is not None and ("schema" in end.lower() or "ALTER" in end),
+    f"ALTER ends the stream ({end})",
+)
+
+sql(f"drop materialized view if exists {MV}")
+sql(f"drop table if exists {T}")
+print(f"passed={PASS} failed={FAIL}")
+sys.exit(1 if FAIL else 0)

@@ -172,7 +172,15 @@ final class TableHub {
      * The subscriber then receives only rows of later transactions.
      */
     long snapshot(long seconds, Subscriber sink, SnapshotBuffer buf, String and) {
-        return snapshotWhere(seconds < 0 ? "" : " WHERE " + schema.tsColumn() + " >= dateadd('s', -" + seconds + ", now())", sink, buf, and);
+        if (seconds < 0) {
+            return snapshotWhere("", sink, buf, and);
+        }
+        // The bound is computed here, not with SQL now(): this execution context never runs
+        // initNow() (QuestDB's HTTP/PG processors do, per query), so now() was ~epoch 0 and every
+        // SNAPSHOT <n>s|m|h|d returned the whole table.
+        long nowMicros = engine.getConfiguration().getMicrosecondClock().getTicks();
+        long fromMicros = nowMicros - Math.min(seconds, nowMicros / 1_000_000L) * 1_000_000L;
+        return snapshotSince(schema.nanos ? fromMicros * 1_000L : fromMicros, sink, buf, and);
     }
 
     /** Snapshot of rows with {@code ts >= ticks} (designated timestamp units). */
@@ -270,7 +278,8 @@ final class TableHub {
                 WalEventCursor ec = WalTxnDetails.openWalEFile(path, eventReader, cur.getSegmentTxn(), txn);
                 final byte type = ec.getType();
                 if (!WalTxnType.isDataType(type)) {
-                    String what = type == WalTxnType.TRUNCATE ? "TRUNCATE" : type == WalTxnType.SQL ? "UPDATE/ALTER" : "non-data change";
+                    String what = type == WalTxnType.TRUNCATE ? "TRUNCATE" : type == WalTxnType.SQL ? "UPDATE/ALTER"
+                            : type == WalTxnType.MAT_VIEW_INVALIDATE ? "materialized view invalidation/refresh state" : "non-data change (WAL txn type " + type + ")";
                     reset(QwpConstants.STATUS_SCHEMA_MISMATCH, what + " at seqTxn " + txn + "; resnapshot and resubscribe");
                     return true;
                 }
