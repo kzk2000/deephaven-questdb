@@ -10,6 +10,11 @@ import time
 
 import perps
 
+# Retention: every table and materialized view without a shorter policy of its own keeps 3 days
+# (hourly partitions older than that are dropped by QuestDB). orderbooks (1 HOUR; orderbooks_1s keeps
+# the downsampled history), bbo (1 DAY) and ingest_stats (30 DAYS) have their own.
+RETENTION = os.environ.get("QUESTDB_RETENTION", "3 DAYS")
+
 # Idempotent trades: a replayed trade (Coinbase re-sends its last match on every subscribe, a
 # restart or a QWP reconnect replay) overwrites itself instead of adding a row. The trade id
 # must be part of the key: thousands of timestamps hold several distinct trades. A NULL id
@@ -59,12 +64,13 @@ def _liquidity_1m_view_ddl():
     return (
         "CREATE MATERIALIZED VIEW IF NOT EXISTS perps_liquidity_1m AS (\n"
         f"    SELECT timestamp, exchange, symbol,\n        {select}\n"
-        "    FROM perps_liquidity\n    SAMPLE BY 1m\n) PARTITION BY HOUR"
+        f"    FROM perps_liquidity\n    SAMPLE BY 1m\n) PARTITION BY HOUR TTL {RETENTION}"
     )
 
 
 PERPS_LIQUIDITY_DDL = _liquidity_ddl()
-PERPS_LIQUIDITY_TTL_SQL = "ALTER TABLE perps_liquidity SET TTL 3 DAYS"
+PERPS_LIQUIDITY_TTL_SQL = f"ALTER TABLE perps_liquidity SET TTL {RETENTION}"
+PERPS_LIQUIDITY_1M_TTL_SQL = f"ALTER MATERIALIZED VIEW perps_liquidity_1m SET TTL {RETENTION}"
 PERPS_LIQUIDITY_1M_DDL = _liquidity_1m_view_ddl()
 
 
@@ -201,7 +207,7 @@ def ensure_trades_table(host, http_port, table="trades"):
             contract_type SYMBOL CAPACITY 16 CACHE,
             notional_usd DOUBLE,
             exchange_timestamp TIMESTAMP_NS
-        ) TIMESTAMP(timestamp) PARTITION BY HOUR WAL
+        ) TIMESTAMP(timestamp) PARTITION BY HOUR TTL {RETENTION} WAL
     """
     result = execute_sql(host, http_port, ddl)
     if not (result and "error" not in result):
@@ -221,6 +227,7 @@ def ensure_trades_table(host, http_port, table="trades"):
         print(
             f"    ⚠️  WARNING: {table}.timestamp has type {ts[1]}, expected TIMESTAMP_NS (drop and recreate)"
         )
+    ensure_ttl(host, http_port, f"ALTER TABLE {table} SET TTL {RETENTION}")
     if not rows or dedup_differs([(r[0], r[2]) for r in rows], TRADES_DEDUP_KEYS):
         sql = f"ALTER TABLE {table} DEDUP ENABLE UPSERT KEYS({', '.join(TRADES_DEDUP_KEYS)})"
         r = execute_sql(host, http_port, sql)
@@ -288,8 +295,9 @@ def init_perps_liquidity(host, http_port):
     print("\n  Creating perps liquidity table and views")
     steps = (
         ("perps_liquidity", PERPS_LIQUIDITY_DDL),
-        ("TTL perps_liquidity (3 DAYS)", PERPS_LIQUIDITY_TTL_SQL),
+        (f"TTL perps_liquidity ({RETENTION})", PERPS_LIQUIDITY_TTL_SQL),
         ("perps_liquidity_1m view", PERPS_LIQUIDITY_1M_DDL),
+        (f"TTL perps_liquidity_1m ({RETENTION})", PERPS_LIQUIDITY_1M_TTL_SQL),
         ("perps_trades_10s view", PERPS_TRADES_10S_DDL),
         ("TTL perps_trades_10s (2 DAYS)", PERPS_TRADES_10S_TTL_SQL),
         ("spot_trades_10s view", SPOT_TRADES_10S_DDL),
@@ -548,7 +556,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
 
     # Create materialized view with IF NOT EXISTS
     print("  Creating materialized view: orderbooks_1s")
-    mv_sql = """
+    mv_sql = f"""
         CREATE MATERIALIZED VIEW IF NOT EXISTS orderbooks_1s AS (
         SELECT
             timestamp,
@@ -558,7 +566,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
             last(asks) AS asks
         FROM orderbooks
         SAMPLE BY 1s
-        ) PARTITION BY HOUR
+        ) PARTITION BY HOUR TTL {RETENTION}
     """
     result = execute_sql(host, http_port, mv_sql)
     if result and result.get("ddl") == "OK":
@@ -574,6 +582,8 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
         print(f"    ❌ Error creating view: {result['error']}")
     else:
         print("    ✅ Materialized view created")
+
+    ensure_ttl(host, http_port, f"ALTER MATERIALIZED VIEW orderbooks_1s SET TTL {RETENTION}")
 
     # Verify schemas
     print("\n  Verifying table schemas...")
@@ -609,9 +619,9 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
     print("📋 Table Configuration Summary:")
     print(f"  {'Table':<25} {'Type':<25} {'Partition':<10} {'TTL':<15}")
     print(f"  {'-' * 25} {'-' * 25} {'-' * 10} {'-' * 15}")
-    print(f"  {'trades':<25} {'DEDUP on trade_id':<25} {'HOUR':<10} {'None':<15}")
+    print(f"  {'trades':<25} {'DEDUP on trade_id':<25} {'HOUR':<10} {RETENTION:<15}")
     print(f"  {'orderbooks':<25} {'DOUBLE[][] Arrays':<25} {'HOUR':<10} {'1 HOURS':<15}")
-    print(f"  {'orderbooks_1s':<25} {'Materialized View':<25} {'HOUR':<10} {'None':<15}")
+    print(f"  {'orderbooks_1s':<25} {'Materialized View':<25} {'HOUR':<10} {RETENTION:<15}")
     print(f"  {'bbo':<25} {'1-level top of book':<25} {'HOUR':<10} {BBO_TTL:<15}")
     print(f"  {'quotes':<25} {'top of book, DEDUP':<25} {'HOUR':<10} {QUOTES_TTL:<15}")
     print(f"  {'quotes_1s':<25} {'Materialized View':<25} {'HOUR':<10} {QUOTES_TTL:<15}")

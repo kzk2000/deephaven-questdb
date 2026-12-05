@@ -135,19 +135,83 @@ def test_ttl_is_only_altered_when_it_differs(monkeypatch):
 
 
 def test_up_to_date_trades_table_issues_no_alter(monkeypatch):
-    changes = _fake_server(monkeypatch, {"ttl": (0, "HOUR"), "columns": _trades_columns()})
+    changes = _fake_server(monkeypatch, {"ttl": (3, "DAY"), "columns": _trades_columns()})
     init.ensure_trades_table("h", 1, table="test_trades")
     assert [c for c in changes if c.upper().startswith("ALTER")] == []
 
 
 def test_missing_column_and_dedup_are_the_only_alters(monkeypatch):
     cols = [c for c in _trades_columns(keys=()) if c[0] != "notional_usd"]
-    changes = _fake_server(monkeypatch, {"ttl": (0, "HOUR"), "columns": cols})
+    changes = _fake_server(monkeypatch, {"ttl": (3, "DAY"), "columns": cols})
     init.ensure_trades_table("h", 1, table="test_trades")
     alters = [c for c in changes if c.upper().startswith("ALTER")]
     assert len(alters) == 2
     assert "ADD COLUMN IF NOT EXISTS notional_usd" in alters[0]
     assert alters[1].startswith("ALTER TABLE test_trades DEDUP ENABLE UPSERT KEYS(timestamp")
+
+
+def test_trades_without_ttl_gets_the_retention_once(monkeypatch):
+    state = {"ttl": (0, "HOUR"), "columns": _trades_columns()}  # how the live table started
+    changes = _fake_server(monkeypatch, state)
+    init.ensure_trades_table("h", 1, table="test_trades")
+    assert [c for c in changes if c.upper().startswith("ALTER")] == [
+        "ALTER TABLE test_trades SET TTL 3 DAYS"
+    ]
+    state["ttl"] = (3, "DAY")  # applied: the next start alters nothing
+    changes.clear()
+    init.ensure_trades_table("h", 1, table="test_trades")
+    assert [c for c in changes if c.upper().startswith("ALTER")] == []
+
+
+def test_retention_is_three_days_for_everything_without_a_policy():
+    assert init.RETENTION == "3 DAYS"
+    assert "TTL 3 DAYS" in init.PERPS_LIQUIDITY_1M_DDL
+    assert init.PERPS_LIQUIDITY_1M_TTL_SQL == (
+        "ALTER MATERIALIZED VIEW perps_liquidity_1m SET TTL 3 DAYS"
+    )
+    assert init.parse_ttl_sql(init.PERPS_LIQUIDITY_1M_TTL_SQL) == ("perps_liquidity_1m", 3, "DAY")
+
+
+def test_orderbooks_1s_gets_the_retention_and_shorter_ttls_are_left_alone(monkeypatch):
+    """init_tables as a whole: only trades, orderbooks_1s and perps_liquidity_1m lose their 'no TTL'."""
+    ttls = {
+        "trades": (0, "HOUR"),
+        "orderbooks_1s": (0, "HOUR"),
+        "perps_liquidity_1m": (0, "HOUR"),
+        "orderbooks": (1, "HOUR"),
+        "bbo": (1, "DAY"),
+        "perps_liquidity": (3, "DAY"),
+        "perps_trades_10s": (2, "DAY"),
+        "spot_trades_10s": (2, "DAY"),
+    }
+    changes = []
+
+    def fake(host, port, sql):
+        up = sql.upper()
+        if "FROM TABLES()" in up:
+            name = sql.split("table_name = '")[1].split("'")[0]
+            return {"dataset": [list(ttls[name])]} if name in ttls else {"dataset": []}
+        if "FROM TABLE_COLUMNS" in up:
+            return {"dataset": _trades_columns()}
+        if "FROM WAL_TABLES" in up:
+            return {"dataset": [[1, 1]]}
+        if up.startswith("ALTER") and "SET TTL" in up:
+            changes.append(sql)
+        return {"ddl": "OK", "dataset": []}
+
+    monkeypatch.setattr(init, "execute_sql", fake)
+    monkeypatch.setattr(init.time, "sleep", lambda s: None)
+    init.ensure_trades_table("h", 1)
+    init.ensure_bbo_table("h", 1)
+    init.ensure_ttl("h", 1, "ALTER TABLE orderbooks SET TTL 1 HOURS")
+    init.ensure_ttl("h", 1, "ALTER MATERIALIZED VIEW orderbooks_1s SET TTL 3 DAYS")
+    init.init_perps_liquidity("h", 1)
+    # orderbooks (1 HOUR), bbo (1 DAY), the 2-day and 3-day policies: untouched
+    assert sorted(changes) == [
+        "ALTER MATERIALIZED VIEW orderbooks_1s SET TTL 3 DAYS",
+        "ALTER MATERIALIZED VIEW perps_liquidity_1m SET TTL 3 DAYS",
+        "ALTER TABLE trades SET TTL 3 DAYS",
+    ]
 
 
 def test_orderbooks_gets_receipt_timestamp_once(monkeypatch):
@@ -191,6 +255,8 @@ def test_init_waits_for_the_wal_before_deciding_to_alter(monkeypatch):
         if "FROM WAL_TABLES" in up:
             seen["polls"] += 1
             return {"dataset": [[5, 5] if seen["polls"] > 2 else [4, 5]]}  # applied on 3rd poll
+        if "FROM TABLES()" in up:
+            return {"dataset": [[3, "DAY"]]}
         if "FROM TABLE_COLUMNS" in up:
             return {"dataset": _trades_columns()}  # up to date once the WAL caught up
         if up.startswith(("ALTER", "CREATE")):

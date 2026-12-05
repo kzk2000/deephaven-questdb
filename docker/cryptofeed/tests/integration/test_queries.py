@@ -93,6 +93,8 @@ def test_init_script_is_idempotent_and_leaves_contract_columns(writer):
         assert name in columns, f"{table}.{name} missing"
     assert columns["contract_size"] == "DOUBLE"
     assert columns["contract_type"] == "SYMBOL"
+    ttl = writer.execute_sql(f"SELECT ttlValue, ttlUnit FROM tables() WHERE table_name = '{table}'")
+    assert ttl["dataset"] == [[3, "DAY"]]  # the 3-day retention of trades
     # a second run must not touch an up-to-date table (an ALTER would add a sequencer txn)
     version = lambda: writer.execute_sql(  # noqa: E731
         f"SELECT sequencerTxn FROM wal_tables() WHERE name = '{table}'"
@@ -102,6 +104,35 @@ def test_init_script_is_idempotent_and_leaves_contract_columns(writer):
     init.ensure_trades_table("localhost", 9000, table=table)
     applied()
     assert version() == before
+
+
+def test_materialized_view_ttl_is_set_once(writer):
+    """`ALTER MATERIALIZED VIEW ... SET TTL` (used for orderbooks_1s and perps_liquidity_1m) works and is
+    not repeated when the view already has that TTL. Throwaway table and view only."""
+    import init_questdb_tables as init
+
+    table = writer.trades_table
+    view = f"{table}_mv"
+    init.ensure_trades_table("localhost", 9000, table=table)
+    try:
+        r = writer.execute_sql(
+            f"CREATE MATERIALIZED VIEW IF NOT EXISTS {view} AS "
+            f"(SELECT timestamp, exchange, last(price) AS p FROM {table} SAMPLE BY 1m) PARTITION BY HOUR"
+        )
+        assert r and "error" not in r, r
+        sql = f"ALTER MATERIALIZED VIEW {view} SET TTL 3 DAYS"
+        assert init.ensure_ttl("localhost", 9000, sql).get("unchanged") is not True
+        for _ in range(100):  # tables() shows the applied state
+            row = writer.execute_sql(
+                f"SELECT ttlValue, ttlUnit FROM tables() WHERE table_name = '{view}'"
+            )["dataset"]
+            if row == [[3, "DAY"]]:
+                break
+            time.sleep(0.1)
+        assert row == [[3, "DAY"]]
+        assert init.ensure_ttl("localhost", 9000, sql).get("unchanged") is True
+    finally:
+        writer.execute_sql(f"DROP MATERIALIZED VIEW IF EXISTS {view}")
 
 
 if __name__ == "__main__":
