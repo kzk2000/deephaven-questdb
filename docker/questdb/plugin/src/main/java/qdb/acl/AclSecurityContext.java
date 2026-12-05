@@ -21,7 +21,7 @@ public final class AclSecurityContext extends AbstractReadOnlySecurityContext {
     private final Grants.Perms perms;
 
     public AclSecurityContext(String principal, Grants.Perms perms) {
-        super(false, principal);
+        super(true, principal); // true: /settings is read-only
         this.principal = principal;
         this.perms = perms;
     }
@@ -85,6 +85,29 @@ public final class AclSecurityContext extends AbstractReadOnlySecurityContext {
         if (!perms.canInsert(tableToken.getTableName())) {
             throw denied("alter", tableToken.getTableName());
         }
+    }
+
+    // AbstractReadOnlySecurityContext allows these (isSystemAdmin() is true, the authorize* return):
+    // that let every token run files(), glob(), query_activity(), reload_config() and the like.
+    // The identity must hold the admin grant (the factory normally hands admins AllowAll anyway).
+
+    @Override
+    public void authorizeSystemAdmin() {
+        if (!perms.isAdmin()) {
+            throw denied("system admin", "required");
+        }
+    }
+
+    @Override
+    public void authorizeSqlEngineAdmin() {
+        if (!perms.isAdmin()) {
+            throw denied("sql engine admin", "required");
+        }
+    }
+
+    @Override
+    public boolean isSystemAdmin() {
+        return perms.isAdmin();
     }
 
     @Override

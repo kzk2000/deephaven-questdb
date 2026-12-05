@@ -178,6 +178,14 @@ ok(code >= 400, f"feeder: ILP/HTTP insert into acl_a denied ({code})")
 code, d = http("/write", token=alice, data=b"acl_b v=3i\n")
 ok(code >= 400, f"alice: ILP/HTTP insert denied ({code})")
 ok(allowed("select * from tables()", alice), "alice: catalogue query allowed")
+# system-admin gates must not open for a non-admin token (AbstractReadOnlySecurityContext allows them)
+# (query_activity() stays callable: for a non-admin it lists only the caller's own queries)
+for fn in ("files('/')", "glob('/*')", "reload_config()"):
+    ok(not allowed(f"select * from {fn}", alice), f"alice: {fn} denied")
+    ok(not allowed(f"select * from {fn}", quant), f"group quant: {fn} denied")
+ok(allowed("select * from files('/')", ops), "admin: files() allowed")
+ok(allowed("select * from query_activity()", ops), "admin: query_activity() allowed")
+ok(allowed("select * from tables()", quant), "group quant: catalogue query still allowed")
 
 print("--- QWP queries on the HTTP port (/read/v1)")
 QWP = HTTP.split("://", 1)[1]
