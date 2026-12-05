@@ -84,12 +84,16 @@ class McpServer:
                 return _ok(mid, {"tools": tool_list(self.app)})
             if method == "tools/call":
                 name = params.get("name")
-                if name not in {t["name"] for t in tools.available(self.app)}:
-                    return _err(mid, INVALID_PARAMS, f"unknown tool {name}")
                 args = params.get("arguments") or {}
+                ctx = tools.Context(self.app, user, "mcp")
+                # refused calls are audited too (tools.call is not reached for them)
+                if name not in {t["name"] for t in tools.available(self.app)}:
+                    ctx.log(name, args if isinstance(args, dict) else {}, {}, "unknown-tool")
+                    return _err(mid, INVALID_PARAMS, f"unknown tool {name}")
                 if not isinstance(args, dict):
+                    ctx.log(name, {}, {}, "bad-arguments")
                     return _err(mid, INVALID_PARAMS, "arguments must be an object")
-                res = tools.call(tools.Context(self.app, user, "mcp"), name, args)
+                res = tools.call(ctx, name, args)
                 return _ok(
                     mid,
                     {

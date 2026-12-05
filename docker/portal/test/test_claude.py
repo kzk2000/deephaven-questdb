@@ -2,12 +2,14 @@
 
 import base64
 import hashlib
+import io
 import json
 import os
 import secrets
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
@@ -172,6 +174,18 @@ class McpTest(unittest.TestCase):
         )
         self.assertIn("5", r["result"]["content"][0]["text"])
         self.assertFalse(r["result"]["isError"])
+        for bad, outcome in (
+            ({"name": "nope", "arguments": {"x": 1}}, "unknown-tool"),
+            ({"name": "run_code", "arguments": "notadict"}, "bad-arguments"),
+        ):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                st, r = m.handle(
+                    "alice",
+                    json.dumps({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": bad}),
+                )
+            self.assertEqual(r["error"]["code"], mcpserver.INVALID_PARAMS)
+            self.assertIn(f"-> {outcome}", buf.getvalue())
         st, r = m.handle("alice", json.dumps({"jsonrpc": "2.0", "id": 4, "method": "nope"}))
         self.assertEqual(r["error"]["code"], mcpserver.METHOD_NOT_FOUND)
         st, r = m.handle("alice", "{bad")
