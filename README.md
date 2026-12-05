@@ -31,7 +31,7 @@ flowchart LR
 ```
 
 - **Ingestion:** cryptofeed 3.0.1, sharded workers, trade deduplication, top-of-book
-  top-of-book rows (`bbo`), conflated order books, and perps depth/slippage metrics. Configure venues,
+  rows (`bbo`, server-stamped), conflated order books, and perps depth/slippage metrics. Configure venues,
   symbols and channels in [feeds.yaml](docker/cryptofeed/feeds.yaml). The checked-in
   configuration uses a **50 ms** flush interval and retains unacknowledged writes
   in a persistent client spool.

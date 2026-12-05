@@ -15,7 +15,7 @@ architecture, data model, operating modes, persistence and validation limits.
 | Object-store tier, recovery and node coordination | [Cold storage](../docker/questdb/COLD_STORAGE.md) |
 | Order-book arrays and retention | [Orderbooks](orderbooks.md) |
 | Runnable shared scripts, helpers and examples | [Notebook directory guide](../data/deephaven/notebooks/README.txt) |
-| Test commands and suite layout | [Python tests](../docker/cryptofeed/tests/TESTING.md) |
+| Test suite index, commands and layout | [Tests index](../docker/cryptofeed/tests/README.md), [TESTING.md](../docker/cryptofeed/tests/TESTING.md) |
 | October 26 fixes, tests and remaining gaps | [Review report](review-2026-10-26/report.txt) |
 | Shared-script reorganization and smoke checks | [Consolidation](review-2026-10-26/consolidation.txt) |
 

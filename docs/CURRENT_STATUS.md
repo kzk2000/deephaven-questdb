@@ -19,7 +19,7 @@ the review logs record what was tested. Neither is a continuous health guarantee
 | Cold-store development service | rclone 1.71.1 | Optional local S3-compatible endpoint |
 
 Dockerfiles and dependency constraints are the authoritative version pins. The
-portal pins bitstring 4.3.1 to retain the constructor used by pydeephaven. Both Java
+portal installs pydeephaven 43.1.0 (releases up to 42.7 needed a `bitstring==4.3.1` pin; 43.x does not). Both Java
 plugins compile against the runtime used by their final image. A QuestDB version
 change also requires rebasing `questdb-patches/0001-storage-policies.patch`.
 
@@ -53,8 +53,9 @@ Schema creation lives in `docker/cryptofeed/src/init_questdb_tables.py`:
 | `perps_trades_10s`, `spot_trades_10s` | Price/volume/flow aggregates | HOUR materialized views; 2 DAYS |
 | `ingest_health` | Latest metric row per worker/channel | SQL view over `ingest_stats` |
 
-The designated market-data timestamp is receipt time; `exchange_timestamp` keeps
-venue time. Perps liquidity is computed from the in-memory book, not just the
+The designated timestamp of `trades` is cryptofeed's receipt time; `orderbooks` and `bbo` are
+stamped by QuestDB on arrival and keep the client receipt time in `receipt_timestamp`.
+`exchange_timestamp` keeps venue time. Perps liquidity is computed from the in-memory book, not just the
 stored depth. Existing tables can differ from these creation defaults: inspect
 `SHOW CREATE TABLE` and `table_partitions()` before changing retention or schema.
 
@@ -283,6 +284,18 @@ these recorded results:
   interval 100 ms. `init_questdb_tables.py` only ALTERs when state differs, because every ALTER
   ends all push subscriptions.
 - **New:** cross-exchange arbitrage dashboard (`crossarb_dashboard.py`).
+- **Server timestamps:** `orderbooks` and `bbo` write amplification p50/p90 fell from 3,184 / 24,320
+  to 1.0 / 1.0; `trades` (client stamps, DEDUP) still shows p90 ~20-30k. QuestDB CPU is ~4.4-5.8
+  cores, mostly per-commit overhead (~62 WAL commits/s); an A/B on the live stack gave 567-576%
+  with client stamps vs 507-512% with server stamps. Push latency from receipt: 43 / 58 / 91 ms
+  p50 / p90 / p99 at a host subscriber, 44 / 58 / 87 ms at the Deephaven listener.
+- **Cleanup:** `quotes` / `quotes_1s` dropped (spot top of book is in `bbo`); QuestDB usage
+  telemetry off (`QDB_TELEMETRY_ENABLED=false`; the local `sys.telemetry_wal` table remains); log
+  rotation and `restart: unless-stopped` on all services; ACL admin gates need the `admin` grant;
+  pub/sub snapshots are one pinned scan (a live subscriber's max gap during a ~235k-row snapshot
+  0.24-0.46 s, was 0.97-1.41 s); `qdb-deephaven` `blink` shares one subscription per key.
+- **Tests:** `make pytest` 239 passed, 5 skipped; portal unit tests 37. The tenant stack is not
+  deployed on the development host (its containers and volumes were removed).
 
 The October 26 results above (10.1.0 / 42.7) were not re-run in full; this entry lists
 only what was re-run on 2026-12-05.
