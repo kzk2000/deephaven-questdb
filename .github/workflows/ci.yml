@@ -55,6 +55,7 @@ jobs:
           docker/cryptofeed/tests/unit/test_prefix.py
           docker/cryptofeed/tests/unit/test_qdb_feed.py
           docker/cryptofeed/tests/unit/test_qwp_normalize.py
+          docker/cryptofeed/tests/unit/test_subscribe.py
 
   portal:
     runs-on: ubuntu-latest

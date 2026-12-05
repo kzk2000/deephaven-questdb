@@ -14,12 +14,12 @@ import threading
 import pyarrow as pa
 import qdb_auth
 import qdb_qwp
-import questdb
 from deephaven import arrow as dharrow
 from deephaven.execution_context import get_exec_ctx
 from deephaven.stream.table_publisher import table_publisher
 from deephaven.table_factory import ring_table
 from qdb_feed import _definition_for
+from qdb_subscribe import subscribe_batches, subscribe_sql
 
 PUBSUB_CONF = "ws::addr=questdb:9010;"
 
@@ -39,21 +39,23 @@ def push_table(
     blink, publisher = table_publisher(f"push_{table_name}", _definition_for(schema))
     ctx = get_exec_ctx()
 
+    where = qdb_auth.symbol_filter(symbols, symbol_column)
+
+    def sql_for(failures):  # after a failure bridge the gap (may repeat a few rows)
+        return subscribe_sql(table_name, snapshot if failures == 0 else "10s", where)
+
     def run():
-        where = qdb_auth.symbol_filter(symbols, symbol_column)
-        sql = f"SUBSCRIBE {table_name}" + (f" SNAPSHOT {snapshot}" if snapshot else "") + where
-        while True:
+        for rb in subscribe_batches(
+            conf,
+            sql_for,
+            on_error=lambda e: print(f"[push:{table_name}] {type(e).__name__}: {e}; resubscribing"),
+        ):
             try:
-                db = questdb.connect(qdb_auth.conf(conf))
-                with db.query(sql) as result:
-                    for rb in result.iter_arrow():  # one batch per push, never ends
-                        t = qdb_qwp.normalize(pa.Table.from_batches([rb]), False)
-                        with ctx:
-                            publisher.add(dharrow.to_table(t.select(schema.names).cast(schema)))
-            except Exception as e:  # stream ended (server restart, UPDATE/ALTER, network)
-                print(f"[push:{table_name}] {type(e).__name__}: {e}; resubscribing")
-                sql = f"SUBSCRIBE {table_name} SNAPSHOT 10s{where}"  # bridge the gap (may repeat a few rows)
-                threading.Event().wait(1.0)
+                t = qdb_qwp.normalize(pa.Table.from_batches([rb]), False)
+                with ctx:
+                    publisher.add(dharrow.to_table(t.select(schema.names).cast(schema)))
+            except Exception as e:  # a batch that cannot be published is dropped, not fatal
+                print(f"[push:{table_name}] {type(e).__name__}: {e}; batch dropped")
 
     threading.Thread(target=run, daemon=True, name=f"push-{table_name}").start()
     return ring_table(blink, capacity)  # bounded: the last `capacity` rows

@@ -41,11 +41,11 @@ import pyarrow as pa
 import pyarrow.compute as pc
 import qdb_auth
 import qdb_qwp
-import questdb
 from deephaven.experimental.table_data_service import TableDataService, TableDataServiceBackend
 from deephaven.liveness_scope import LivenessScope
 from qdb_backend import SINGLE_LOCATION_KEY, QuestDBTableKey
 from qdb_hybrid_core import hashable
+from qdb_subscribe import subscribe_batches, subscribe_sql
 
 PUBSUB_CONF = "ws::addr=questdb:9010;"
 DEFAULT_PAGE_SIZE = 64_000
@@ -171,6 +171,9 @@ class PubSubBackend(TableDataServiceBackend):
         self._size_cbs = {}
         self._stop = threading.Event()
         self._db = None
+        self._first = True  # no batch received yet
+        self._gap_from = None  # wall clock of the last batch before the current outage
+        self._dedup = None  # rows already held, while a reconnect snapshot replays them
         self._thread = threading.Thread(
             target=self._run, daemon=True, name=f"QuestDB-PubSub-{table_name}"
         )
@@ -180,59 +183,46 @@ class PubSubBackend(TableDataServiceBackend):
     # ---- stream -------------------------------------------------------------------------
 
     def _run(self):
-        first = True
-        gap_from_wallclock = None
-        while not self._stop.is_set():
+        for rb in subscribe_batches(
+            self.conf,
+            self._sql_for,
+            stop=self._stop,
+            on_connect=self._set_db,
+            on_error=self._on_stream_error,
+        ):
             try:
-                if self._db is None:
-                    self._db = questdb.connect(qdb_auth.conf(self.conf))
-                if first:
-                    sql = (
-                        f"SUBSCRIBE {self.table_name}"
-                        + (f" SNAPSHOT {self.history}" if self.history else "")
-                        + self.where
-                    )
-                    dedup = None
-                else:
-                    secs = int(time.time() - gap_from_wallclock) + RECONNECT_OVERLAP_SECONDS
-                    sql = f"SUBSCRIBE {self.table_name} SNAPSHOT {secs}s{self.where}"
-                    with self._lock:
-                        dedup = self._recent_rows(secs)
-                with self._db.query(sql) as result:
-                    for rb in result.iter_arrow():
-                        self._on_batch(rb, dedup)
-                        self._last_batch_time = time.time()
-                        gap_from_wallclock = None
-                        if (
-                            dedup is not None
-                            and rb.num_rows
-                            and rb.column(OP_COLUMN)[rb.num_rows - 1].as_py() != 3
-                        ):
-                            dedup = None  # snapshot part is over
-                        first = False
-                        if self._stop.is_set():
-                            result.cancel()
-                            return
-            except Exception as e:  # stream ended: reset, disconnect, server restart
-                if self._stop.is_set():
-                    return
-                print(
-                    f"[PubSub] '{self.table_name}' stream ended: {type(e).__name__}: {e}; resubscribing"
-                )
-                try:
-                    if self._db is not None:
-                        self._db.close()
-                except Exception:
-                    pass
-                self._db = None
-                if not first:
-                    self.resubscribes += 1
-                    # cover everything since the last batch we actually received
-                    gap_from_wallclock = min(
-                        gap_from_wallclock or self._last_batch_time, self._last_batch_time
-                    )
-                self._stop.wait(1.0)
-                continue
+                self._on_batch(rb, self._dedup)
+            except Exception as e:  # a batch that cannot be applied is dropped, not fatal
+                print(f"[PubSub] '{self.table_name}' batch dropped: {type(e).__name__}: {e}")
+            self._last_batch_time = time.time()
+            self._gap_from = None
+            if (
+                self._dedup is not None
+                and rb.num_rows
+                and rb.column(OP_COLUMN)[rb.num_rows - 1].as_py() != 3
+            ):
+                self._dedup = None  # snapshot part is over
+            self._first = False
+
+    def _set_db(self, db):
+        self._db = db
+
+    def _sql_for(self, _failures):
+        if self._first:
+            self._dedup = None
+            return subscribe_sql(self.table_name, self.history, self.where)
+        secs = int(time.time() - self._gap_from) + RECONNECT_OVERLAP_SECONDS
+        with self._lock:
+            self._dedup = self._recent_rows(secs)
+        return subscribe_sql(self.table_name, f"{secs}s", self.where)
+
+    def _on_stream_error(self, e):
+        print(f"[PubSub] '{self.table_name}' stream ended: {type(e).__name__}: {e}; resubscribing")
+        self._db = None
+        if not self._first:
+            self.resubscribes += 1
+            # cover everything since the last batch we actually received
+            self._gap_from = min(self._gap_from or self._last_batch_time, self._last_batch_time)
 
     def _recent_rows(self, secs):
         if self.log.size == 0:
