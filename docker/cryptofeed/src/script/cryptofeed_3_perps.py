@@ -328,9 +328,13 @@ def main():
 
     names = perps.selected_venues(os.environ.get("PERP_VENUES"))
     reprobe = int(os.environ.get("PERP_REPROBE_SECONDS", "600"))
-    questdb_host = "questdb" if os.environ.get("IS_DOCKER") else "127.0.0.1"
+    questdb_host = os.environ.get("QUESTDB_HOST") or (
+        "questdb" if os.environ.get("IS_DOCKER") else "127.0.0.1"
+    )
     writer = QuestDBWriter(host=questdb_host)
-    print(f"[perps] seeded {writer.seed_seen_trades()} recent trade ids")
+    # only this process's venues (stored exchange names equal the upper-cased venue keys)
+    seeded = writer.seed_seen_trades(exchanges=[n.upper() for n in names])
+    print(f"[perps] seeded {seeded} recent trade ids")
 
     handler = FeedHandler()
     enabled, skipped = {}, {}

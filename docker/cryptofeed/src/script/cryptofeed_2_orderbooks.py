@@ -17,7 +17,9 @@ from cryptofeed.exchanges import Bitstamp, Coinbase, Kraken
 from questdb_writer import QuestDBWriter
 
 # Initialize QuestDB writer (global for all callbacks)
-questdb_host = "questdb" if os.environ.get("IS_DOCKER") else "127.0.0.1"
+questdb_host = os.environ.get("QUESTDB_HOST") or (
+    "questdb" if os.environ.get("IS_DOCKER") else "127.0.0.1"
+)
 questdb_writer = QuestDBWriter(host=questdb_host)
 
 # Orderbook depth configuration

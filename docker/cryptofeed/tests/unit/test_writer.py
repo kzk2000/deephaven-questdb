@@ -3,6 +3,7 @@ Unit tests for QuestDB writer basic functionality
 """
 
 import sys
+import time
 from pathlib import Path
 
 # Add src directory to path
@@ -321,6 +322,57 @@ def test_seed_seen_trades_loads_recent_ids(mock_connect):
     writer.write_trade(_trade(id="77", exchange="COINBASE", symbol="BTC-USD"))
     writer.write_trade(_trade(id="5", exchange="KRAKEN", symbol="ETH-USD"))  # int ids are strings
     assert sender.row.call_count == 0 and writer.replays_skipped == 2
+    writer.close()
+
+
+def test_seed_query_is_limited_to_the_given_exchanges_and_newest_ids_per_symbol(mock_connect):
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    sql = []
+    writer.execute_sql = lambda q: sql.append(q) or {"dataset": []}
+    writer.seed_seen_trades(exchanges=["DERIBIT", "O'KX"], per_key=123)
+    assert "exchange IN ('DERIBIT','O''KX')" in sql[0]
+    assert "PARTITION BY exchange, symbol" in sql[0] and "rn <= 123" in sql[0]
+    assert "-6, now()" in sql[0] and "LIMIT 500000" in sql[0]
+    writer.close()
+
+
+def _seed_rows(n_per_symbol, symbols, hours_back_oldest, now_ns):
+    """Rows as the seed query returns them (exchange, symbol, id, ns), newest first."""
+    step = int(hours_back_oldest * 3.6e12 / n_per_symbol)
+    return [
+        ["DERIBIT", sym, f"{sym}-{i}", now_ns - i * step]
+        for i in range(n_per_symbol)
+        for sym in symbols
+    ]
+
+
+def test_seed_logs_the_effective_window_when_the_global_cap_truncates(mock_connect, capsys):
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    rows = _seed_rows(50, ["A", "B"], 0.5, time.time_ns())  # 100 rows reach back ~0.5 h
+    writer.execute_sql = lambda q: {"dataset": rows}
+    assert writer.seed_seen_trades(limit=100) == 100
+    out = capsys.readouterr().out
+    assert "WARNING" in out and "truncated" in out and "covers the last 0.49" in out
+    assert "not 6 h" in out
+    writer.close()
+
+
+def test_seed_logs_symbols_cut_by_the_per_symbol_bound(mock_connect, capsys):
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    busy = _seed_rows(40, ["BUSY"], 1.0, time.time_ns())  # hits per_key=40 within ~1 h
+    quiet = [["DERIBIT", "QUIET", "q1", time.time_ns() - int(5 * 3.6e12)]]
+    writer.execute_sql = lambda q: {"dataset": busy + quiet}
+    assert writer.seed_seen_trades(per_key=40) == 41
+    out = capsys.readouterr().out
+    assert "1 of 2 symbols hold more than 40 trades in 6 h" in out and "WARNING" not in out
+    writer.close()
+
+
+def test_seed_is_silent_when_the_whole_window_fits(mock_connect, capsys):
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    writer.execute_sql = lambda q: {"dataset": _seed_rows(5, ["A"], 5.0, time.time_ns())}
+    assert writer.seed_seen_trades() == 5
+    assert capsys.readouterr().out == ""
     writer.close()
 
 

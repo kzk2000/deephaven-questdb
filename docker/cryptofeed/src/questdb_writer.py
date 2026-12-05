@@ -57,6 +57,8 @@ DEFAULT_PROTOCOL = "ws"
 DEFAULT_AUTO_FLUSH_INTERVAL_MS = 25
 # Recently written trade ids kept to drop replays (see QuestDBWriter.write_trade)
 SEEN_TRADES_CAPACITY = 500_000
+# newest ids loaded per (exchange, symbol) at start; 20 keys x 20,000 ~ the capacity
+SEEN_PER_KEY = 20_000
 
 
 class QuestDBWriter:
@@ -507,11 +509,17 @@ class QuestDBWriter:
             traceback.print_exc()
             return False
 
-    def seed_seen_trades(self, hours=6, limit=None, exchanges=None):
+    def seed_seen_trades(self, hours=6, limit=None, exchanges=None, per_key=SEEN_PER_KEY):
         """Load the ids of recent trades from QuestDB so replays after a restart are dropped.
 
         Coinbase re-sends its last match on every subscribe, which can be hours old on a quiet
         symbol. Best effort: a failure only means a replay may be stored twice.
+
+        Only `exchanges` (this process's venues) are loaded, and at most the newest `per_key`
+        ids of each (exchange, symbol) within `hours`, so a busy symbol cannot crowd quiet ones
+        out of the `limit` (default: the in-memory capacity, QUESTDB_SEEN_TRADES). Where a
+        bound truncates the window it is logged with the effective window; the guard then
+        covers that window rather than `hours`.
         """
         try:
             limit = int(limit or self._seen_capacity)
@@ -524,19 +532,49 @@ class QuestDBWriter:
                 )
             # the newest ids (replays are of recent trades), only this process's venues
             result = self.execute_sql(
-                "SELECT exchange, symbol, trade_id FROM trades "
-                f"WHERE timestamp > dateadd('h', -{int(hours)}, now()){only} "
-                f"ORDER BY timestamp DESC LIMIT {limit}"
+                "SELECT exchange, symbol, trade_id, cast(timestamp AS LONG) FROM ("
+                "SELECT exchange, symbol, trade_id, timestamp, row_number() OVER "
+                "(PARTITION BY exchange, symbol ORDER BY timestamp DESC) AS rn FROM trades "
+                f"WHERE timestamp > dateadd('h', -{int(hours)}, now()){only}) "
+                f"WHERE rn <= {int(per_key)} ORDER BY timestamp DESC LIMIT {limit}"
             )
             rows = (result or {}).get("dataset") or []
-            for exchange, symbol, trade_id in reversed(
-                rows
-            ):  # oldest first: eviction drops the oldest
-                self._seen_trades[(exchange, symbol, str(trade_id))] = None
+            for row in reversed(rows):  # oldest first: eviction drops the oldest
+                self._seen_trades[(row[0], row[1], str(row[2]))] = None
+            self._report_seed_window(rows, hours, limit, per_key, time.time_ns())
             return len(rows)
         except Exception as e:
             print(f"Could not seed recent trade ids: {e}")
             return 0
+
+    @staticmethod
+    def _report_seed_window(rows, hours, limit, per_key, now_ns):
+        """Log where seeding was truncated and the window the replay guard then covers."""
+        if not rows or len(rows[0]) < 4:
+            return
+        oldest = {}  # (exchange, symbol) -> [count, oldest timestamp ns]
+        for ex, sym, _id, ts in rows:
+            entry = oldest.setdefault((ex, sym), [0, ts])
+            entry[0] += 1
+            entry[1] = min(entry[1], ts)
+        if len(rows) >= limit:
+            # the global cap cut the newest-first list: the oldest row bounds every key
+            window = (now_ns - min(v[1] for v in oldest.values())) / 3.6e12
+            print(
+                f"WARNING: replay guard seeded {len(rows)} ids, the cap (QUESTDB_SEEN_TRADES / "
+                f"limit={limit}) truncated it: it covers the last {window:.2f} h, not {hours} h",
+                flush=True,
+            )
+            return
+        cut = {k: v for k, v in oldest.items() if v[0] >= per_key}
+        if cut:
+            window = (now_ns - max(v[1] for v in cut.values())) / 3.6e12
+            print(
+                f"replay guard: {len(cut)} of {len(oldest)} symbols hold more than {per_key} "
+                f"trades in {hours} h; for them it covers the newest {per_key} ids (shortest "
+                f"window {window:.2f} h), the other symbols the full {hours} h",
+                flush=True,
+            )
 
     # =========================================================================
     # REST API for queries

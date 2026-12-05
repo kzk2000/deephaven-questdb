@@ -6,14 +6,21 @@ duplicates.
 """
 
 import os
+import sys
 
-import src.cryptofeed_tools as cft
+# the container runs this as a script: make src/ modules importable by their bare names, like
+# cryptofeed_2_orderbooks.py and cryptofeed_3_perps.py (one module name per module)
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import cryptofeed_tools as cft
 from cryptofeed import FeedHandler
 from cryptofeed.defines import TRADES
 from cryptofeed.exchanges import Bitstamp, Coinbase, Kraken
-from src.questdb_writer import QuestDBWriter
+from questdb_writer import QuestDBWriter
 
-questdb_host = "questdb" if os.environ.get("IS_DOCKER") else "127.0.0.1"
+questdb_host = os.environ.get("QUESTDB_HOST") or (
+    "questdb" if os.environ.get("IS_DOCKER") else "127.0.0.1"
+)
 questdb_writer = QuestDBWriter(host=questdb_host)
 # drop replays (Coinbase re-sends its last match on subscribe) of trades already stored
 print(f"seeded {questdb_writer.seed_seen_trades()} recent trade ids")
