@@ -31,8 +31,11 @@ sql(f"drop table if exists {T}")
 sql(f"create table {T} (ts timestamp_ns, k symbol, seq long) timestamp(ts) partition by HOUR WAL")
 s = Session(host="localhost", port=10000)
 s.run_script(
-    "import qdb_java\n"
-    f"t_resume = qdb_java.push_table('{T}', snapshot='ALL', capacity=None)\n"
+    "import jpy\n"
+    "from deephaven.table import Table\n"
+    "from deephaven.stream import blink_to_append_only\n"
+    f"sub_resume = jpy.get_type('qdb.deephaven.QuestDbSubscription').start('questdb', 9010, '{T}', 'ALL', 0)\n"
+    "t_resume = blink_to_append_only(Table(j_table=sub_resume.table()))\n"
     "t_resume_n = t_resume.agg_by([__import__('deephaven').agg.count_('N'), __import__('deephaven').agg.count_distinct('D = seq')])"
 )
 sock = socket.create_connection(("localhost", 9009))
@@ -48,6 +51,6 @@ for _ in range(20):
     time.sleep(1)
 print("deephaven rows/distinct:", row)
 sql(f"drop table {T}")
-s.run_script("del t_resume_n\ndel t_resume")
+s.run_script("sub_resume.close()\ndel t_resume_n\ndel t_resume\ndel sub_resume")
 assert row and row[0]["N"] == 900 and row[0]["D"] == 900, "lost or duplicated rows after the stream ended"
 print("OK")
