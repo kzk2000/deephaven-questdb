@@ -464,3 +464,98 @@ def fmt_age(x) -> str:
         return "-"
     x = max(x, 0.0)  # a receipt stamp a few ms ahead of the server clock is age 0
     return f"{x * 1000:.0f} ms" if x < 1 else f"{x:.1f} s"
+
+
+# =============================================================================
+# Presentation logic (no UI objects: colours are deephaven.ui colour names / CSS strings)
+# =============================================================================
+
+UP, DOWN, WARN, MUTED = "positive", "negative", "notice", "gray-600"
+ROW_PX = 16  # compact ui.table data row height
+TABLE_PAD_PX = 36 + 12  # column header + horizontal scrollbar allowance
+
+
+def table_px(n_rows: int) -> str:
+    """Height (px) that shows `n_rows` compact rows without an internal scrollbar."""
+    return f"{ROW_PX * n_rows + TABLE_PAD_PX}px"
+
+
+def rows_of(data) -> list:
+    """use_table_data dict-of-lists -> list of row dicts (empty before the first data)."""
+    if not data:
+        return []
+    cols = list(data.keys())
+    return [dict(zip(cols, vals)) for vals in zip(*(data[c] for c in cols))]
+
+
+def finite(x):
+    """`x` as a float, or None for None / NaN / inf / Deephaven's NULL_DOUBLE sentinel."""
+    try:
+        x = float(x)
+    except (TypeError, ValueError):
+        return None
+    return x if x == x and abs(x) != float("inf") and x > -1e300 else None
+
+
+def best_level_expr(col: str, level_row: int) -> str:
+    """Formula: best level of a double[][] book column (`level_row` 0 = prices, 1 = sizes),
+    NULL when the side is empty."""
+    arr = f"((double[][]){col})"
+    return (
+        f"isNull({col}) || {arr}.length < 2 || {arr}[0].length == 0 ? NULL_DOUBLE"
+        f" : {arr}[{level_row}][0]"
+    )
+
+
+def cell_style(row, threshold):
+    """(main text, sub text, text colour, background, glow) of one matrix cell."""
+    if row is None:
+        return "", "", None, "transparent", "none"
+    net, gross = finite(row["NetBps"]), finite(row["GrossBps"])
+    status = row["Status"]
+    sub = f"gross {fmt_bps(gross)}  \u00b7  {fmt_usd(finite(row['SizeUsd']), 0)}"
+    if net is None:
+        return "-", "", MUTED, "transparent", "none"
+    main = fmt_bps(net)
+    if status == "STALE":
+        return (
+            main,
+            f"stale ({fmt_age(finite(row['Age']))})",
+            MUTED,
+            "rgba(128,128,128,0.10)",
+            "none",
+        )
+    if status == "OPEN":
+        strength = min(max(net - threshold, 0.0) / 10.0, 1.0)
+        bg = f"rgba(34,197,94,{0.30 + 0.45 * strength:.2f})"
+        glow = f"0 0 {6 + 8 * strength:.0f}px rgba(34,197,94,{0.40 + 0.35 * strength:.2f})"
+        return main, sub, UP, bg, glow
+    if status == "GROSS":  # crossed before fees, eaten by fees (or below the threshold)
+        return main, sub, WARN, "rgba(245,158,11,0.16)", "none"
+    depth = min(abs(net) / 25.0, 1.0)
+    return main, sub, DOWN, f"rgba(239,68,68,{0.04 + 0.16 * depth:.2f})", "none"
+
+
+def kpi_summary(rows, max_rows, stats_rows, threshold) -> dict:
+    """Values of the four KPI tiles from the rows of the live pairs, the 6-minute max and the
+    episode statistics tables."""
+    live = [r for r in rows if not r["Stale"] and finite(r["NetBps"]) is not None]
+    best = max(live, key=lambda r: r["NetBps"]) if live else None
+    in_money = [r for r in live if r["Open"]]
+    mx_row = max_rows[0] if max_rows else None
+    net = finite(best["NetBps"]) if best else None
+    return {
+        "n_rows": len(rows),
+        "n_live": len(live),
+        "best": best,
+        "net": net,
+        "best_color": UP if net is not None and net > threshold else DOWN,
+        "best_basis": best is not None and is_cross_quote(best["BuyEx"], best["SellEx"]),
+        "n_in_money": len(in_money),
+        "n_basis": sum(1 for r in in_money if is_cross_quote(r["BuyEx"], r["SellEx"])),
+        "n_gross": sum(1 for r in live if finite(r["GrossBps"]) is not None and r["GrossBps"] > 0),
+        "mx_row": mx_row,
+        "mx_net": finite(mx_row["NetBps"]) if mx_row else None,
+        "n_episodes": int(stats_rows[0]["N"]) if stats_rows else 0,
+        "profit": finite(stats_rows[0]["TotalProfit"]) if stats_rows else 0.0,
+    }

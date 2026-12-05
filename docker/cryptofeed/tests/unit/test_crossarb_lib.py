@@ -208,3 +208,60 @@ def test_perp_fees_and_order():
     assert lib.preset_fees("Pro", ["Bybit (USDT)"])["Bybit (USDT)"] == 2.0
     assert lib.venue_order(list(reversed(lib.PERP_LABELS))) == list(lib.PERP_LABELS)
     assert lib.PERP_LABELS[-1] == "Hyperliquid (USDC)"
+
+
+# --- presentation logic ---------------------------------------------------------------------
+
+
+def test_finite_and_rows_of_and_table_px():
+    assert lib.finite("1.5") == 1.5
+    assert lib.finite(None) is None and lib.finite(float("nan")) is None
+    assert lib.finite(float("inf")) is None and lib.finite(-1.797e308) is None
+    assert lib.rows_of(None) == [] and lib.rows_of({}) == []
+    assert lib.rows_of({"a": [1, 2], "b": [3, 4]}) == [{"a": 1, "b": 3}, {"a": 2, "b": 4}]
+    assert lib.table_px(3) == f"{3 * lib.ROW_PX + lib.TABLE_PAD_PX}px"
+
+
+def test_best_level_expr():
+    e = lib.best_level_expr("bids", 1)
+    assert e.endswith("((double[][])bids)[1][0]") and "NULL_DOUBLE" in e
+
+
+def _cell(status, net=3.0):
+    return {"NetBps": net, "GrossBps": 8.0, "SizeUsd": 1000.0, "Age": 0.2, "Status": status}
+
+
+def test_cell_style_statuses():
+    assert lib.cell_style(None, 0.5)[0] == ""
+    assert lib.cell_style(_cell("OPEN", float("nan")), 0.5)[:3] == ("-", "", lib.MUTED)
+    assert lib.cell_style(_cell("OPEN"), 0.5)[2] == lib.UP
+    assert lib.cell_style(_cell("GROSS"), 0.5)[2] == lib.WARN
+    assert lib.cell_style(_cell("NONE", -4.0), 0.5)[2] == lib.DOWN
+    main, sub, color, bg, glow = lib.cell_style(_cell("STALE"), 0.5)
+    assert sub.startswith("stale (") and color == lib.MUTED and glow == "none"
+    # stronger edge -> stronger fill, capped at 10 bp above the threshold
+    assert lib.cell_style(_cell("OPEN", 20.0), 0.5)[3] == "rgba(34,197,94,0.75)"
+
+
+def test_kpi_summary():
+    def r(buy, sell, net, stale=False, open_=False, gross=1.0):
+        return {
+            "BuyEx": buy, "SellEx": sell, "NetBps": net, "GrossBps": gross,
+            "Stale": stale, "Open": open_, "Pair": f"{buy} > {sell}",
+        }  # fmt: skip
+
+    rows = [
+        r("OKX (USDT)", "Bybit (USDT)", 2.0, open_=True),
+        r("Deribit (USDC)", "OKX (USDT)", 3.0, open_=True),
+        r("a", "b", 9.0, stale=True),
+    ]
+    k = lib.kpi_summary(rows, [{"NetBps": 4.0}], [{"N": 7, "TotalProfit": 12.5}], 0.5)
+    assert (
+        k["n_live"] == 2
+        and k["n_in_money"] == 2
+        and k["best"]["Pair"] == "Deribit (USDC) > OKX (USDT)"
+    )
+    assert k["best_color"] == lib.UP and k["mx_net"] == 4.0 and k["n_episodes"] == 7
+    assert k["profit"] == 12.5 and k["best_basis"] is True and k["n_basis"] == 1
+    empty = lib.kpi_summary([], [], [], 0.5)
+    assert empty["best"] is None and empty["n_episodes"] == 0 and empty["profit"] == 0.0

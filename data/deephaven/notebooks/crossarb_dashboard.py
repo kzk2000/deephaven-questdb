@@ -79,7 +79,12 @@ CA_DEFAULT_STALE_S = 2.0
 CA_DEFAULT_THRESHOLD_BPS = 0.5  # 0 shows every sub-bp flicker (hundreds of episodes a minute)
 CA_LOG_ROWS = 200
 
-CA_UP, CA_DOWN, CA_WARN, CA_MUTED = "positive", "negative", "notice", "gray-600"
+CA_UP, CA_DOWN, CA_WARN, CA_MUTED = (
+    crossarb_lib.UP,
+    crossarb_lib.DOWN,
+    crossarb_lib.WARN,
+    crossarb_lib.MUTED,
+)
 CA_FMT = {"minimumFractionDigits": 1, "maximumFractionDigits": 2}
 CA_NUM = {"fontVariantNumeric": "tabular-nums"}
 
@@ -92,15 +97,6 @@ _ca_persist = qdb_feed.__dict__.setdefault("_ca_persist_scope", LivenessScope())
 # the sources of the latest-quote table are part of the version: a change rebuilds the engine too
 CA_SOURCES = b"orderbooks+bbo(symbol filter),receipt_timestamp,sorted_last"
 _ca_lib_hash = hashlib.md5(Path(ca_lib.__file__).read_bytes() + CA_SOURCES).hexdigest()
-
-
-def _ca_best(col, level_row):
-    """Formula: best level of a double[][] book column, NULL when the side is empty."""
-    arr = f"((double[][]){col})"
-    return (
-        f"isNull({col}) || {arr}.length < 2 || {arr}[0].length == 0 ? NULL_DOUBLE"
-        f" : {arr}[{level_row}][0]"
-    )
 
 
 def _ca_quote_view(push, bid, bid_sz, ask, ask_sz):
@@ -135,10 +131,10 @@ with _ca_persist.open():
             _ca_push,
             _ca_quote_view(
                 _ca_push,
-                _ca_best("bids", 0),
-                _ca_best("bids", 1),
-                _ca_best("asks", 0),
-                _ca_best("asks", 1),
+                ca_lib.best_level_expr("bids", 0),
+                ca_lib.best_level_expr("bids", 1),
+                ca_lib.best_level_expr("asks", 0),
+                ca_lib.best_level_expr("asks", 1),
             ),
         )
     # bbo also holds spot top of book (Coinbase / Kraken BTC-USD ...): QuestDB sends only the
@@ -433,55 +429,8 @@ def ca_build(symbol, all_pairs, hist_all):
 # Presentation helpers
 # =============================================================================
 
-CA_ROW_PX = 16  # compact ui.table data row height
-CA_TABLE_PAD_PX = 36 + 12  # column header + horizontal scrollbar allowance
 CA_TITLE = {"fontSize": "15px", "fontWeight": 700, "whiteSpace": "nowrap"}
 CA_SMALL = {"fontSize": "12px"}
-
-
-def ca_table_px(n_rows):
-    """Height (px) that shows `n_rows` compact rows without an internal scrollbar."""
-    return f"{CA_ROW_PX * n_rows + CA_TABLE_PAD_PX}px"
-
-
-def ca_rows(data):
-    """use_table_data dict-of-lists -> list of row dicts (empty before the first data)."""
-    if not data:
-        return []
-    cols = list(data.keys())
-    return [dict(zip(cols, vals)) for vals in zip(*(data[c] for c in cols))]
-
-
-def ca_num(x):
-    try:
-        x = float(x)
-    except (TypeError, ValueError):
-        return None
-    return x if x == x and abs(x) != float("inf") and x > -1e300 else None
-
-
-def ca_cell_style(row, threshold):
-    """(main text, sub text, text colour, background, glow) of one matrix cell."""
-    if row is None:
-        return "", "", None, "transparent", "none"
-    net, gross = ca_num(row["NetBps"]), ca_num(row["GrossBps"])
-    status = row["Status"]
-    sub = f"gross {ca_lib.fmt_bps(gross)}  ·  {ca_lib.fmt_usd(ca_num(row['SizeUsd']), 0)}"
-    if net is None:
-        return "-", "", CA_MUTED, "transparent", "none"
-    main = ca_lib.fmt_bps(net)
-    if status == "STALE":
-        age = ca_lib.fmt_age(ca_num(row["Age"]))
-        return main, f"stale ({age})", CA_MUTED, "rgba(128,128,128,0.10)", "none"
-    if status == "OPEN":
-        strength = min(max(net - threshold, 0.0) / 10.0, 1.0)
-        bg = f"rgba(34,197,94,{0.30 + 0.45 * strength:.2f})"
-        glow = f"0 0 {6 + 8 * strength:.0f}px rgba(34,197,94,{0.40 + 0.35 * strength:.2f})"
-        return main, sub, CA_UP, bg, glow
-    if status == "GROSS":  # crossed before fees, eaten by fees (or below the threshold)
-        return main, sub, CA_WARN, "rgba(245,158,11,0.16)", "none"
-    depth = min(abs(net) / 25.0, 1.0)
-    return main, sub, CA_DOWN, f"rgba(239,68,68,{0.04 + 0.16 * depth:.2f})", "none"
 
 
 @ui.component(memo=True)
@@ -622,21 +571,13 @@ def ca_section(title, child, note=None, note2=None, **kw):
 
 @ui.component
 def ca_kpis(kpi_all, kpi_max, log_stats, threshold):
-    rows = ca_rows(ui.use_table_data(kpi_all))
-    mx = ca_rows(ui.use_table_data(kpi_max))
-    stats = ca_rows(ui.use_table_data(log_stats))
-    live = [r for r in rows if not r["Stale"] and ca_num(r["NetBps"]) is not None]
-    best = max(live, key=lambda r: r["NetBps"]) if live else None
-    in_money = [r for r in live if r["Open"]]
-    n_basis = sum(1 for r in in_money if ca_lib.is_cross_quote(r["BuyEx"], r["SellEx"]))
-    n_gross = sum(1 for r in live if ca_num(r["GrossBps"]) is not None and r["GrossBps"] > 0)
-    net = ca_num(best["NetBps"]) if best else None
-    best_color = CA_UP if net is not None and net > threshold else CA_DOWN
-    mx_row = mx[0] if mx else None
-    mx_net = ca_num(mx_row["NetBps"]) if mx_row else None
-    n_ep = int(stats[0]["N"]) if stats else 0
-    profit = ca_num(stats[0]["TotalProfit"]) if stats else 0.0
-    best_basis = best is not None and ca_lib.is_cross_quote(best["BuyEx"], best["SellEx"])
+    rows = ca_lib.rows_of(ui.use_table_data(kpi_all))
+    mx = ca_lib.rows_of(ui.use_table_data(kpi_max))
+    stats = ca_lib.rows_of(ui.use_table_data(log_stats))
+    k = ca_lib.kpi_summary(rows, mx, stats, threshold)
+    best, net, mx_row, mx_net = k["best"], k["net"], k["mx_row"], k["mx_net"]
+    n_in_money, n_basis, n_ep = k["n_in_money"], k["n_basis"], k["n_episodes"]
+    best_basis, best_color, profit = k["best_basis"], k["best_color"], k["profit"]
     return ui.flex(
         ca_tile(
             "Best live net edge",
@@ -649,10 +590,10 @@ def ca_kpis(kpi_all, kpi_max, log_stats, threshold):
         ),
         ca_tile(
             "Pairs in the money",
-            f"{len(in_money)} / {len(live)}",
+            f"{n_in_money} / {k['n_live']}",
             f"{n_basis} USDC vs USDT (basis)  ·  net > {ca_lib.fmt_bps(threshold, False)} bp"
-            f"  ·  {n_gross} crossed gross",
-            (CA_WARN if n_basis == len(in_money) else CA_UP) if in_money else None,
+            f"  ·  {k['n_gross']} crossed gross",
+            (CA_WARN if n_basis == n_in_money else CA_UP) if n_in_money else None,
             key="open",
         ),
         ca_tile(
@@ -677,7 +618,7 @@ def ca_kpis(kpi_all, kpi_max, log_stats, threshold):
 
 @ui.component
 def ca_matrix(matrix, threshold):
-    rows = ca_rows(ui.use_table_data(matrix))
+    rows = ca_lib.rows_of(ui.use_table_data(matrix))
     by_pair = {(r["BuyEx"], r["SellEx"]): r for r in rows}
     venues = ca_lib.venue_order({r["BuyEx"] for r in rows} | {r["SellEx"] for r in rows})
     if not venues:
@@ -717,7 +658,7 @@ def ca_matrix(matrix, threshold):
             if buy == sell:
                 cells.append(ca_cell("·", "", CA_MUTED, "transparent", "none", key=f"{buy}-{sell}"))
                 continue
-            main, sub, color, bg, glow = ca_cell_style(by_pair.get((buy, sell)), threshold)
+            main, sub, color, bg, glow = ca_lib.cell_style(by_pair.get((buy, sell)), threshold)
             basis = ca_lib.is_cross_quote(buy, sell)
             cells.append(ca_cell(main, sub, color, bg, glow, basis, key=f"{buy}-{sell}"))
     return ui.grid(
@@ -759,7 +700,7 @@ def ca_ladder(ladder, stale_s, n_rows):
         },
         density="compact",
         frozen_columns=["Venue"],
-        height=ca_table_px(n_rows),
+        height=ca_lib.table_px(n_rows),
         flex="none",
     )
 
@@ -802,7 +743,7 @@ def ca_pairs_table(pairs, n_rows):
         hidden_columns=["BuyEx", "SellEx", "Ask", "Bid"],  # prices: see the ladder
         density="compact",
         frozen_columns=["Pair"],
-        height=ca_table_px(n_rows),
+        height=ca_lib.table_px(n_rows),
         flex="none",
     )
 
@@ -868,7 +809,7 @@ with ca_scope.open():
 
 @ui.component
 def ca_app():
-    venue_rows = ca_rows(ui.use_table_data(ca_venue_pairs))
+    venue_rows = ca_lib.rows_of(ui.use_table_data(ca_venue_pairs))
     symbols = list(ca_lib.UNDERLYINGS)  # always selectable; no rows yet shows a wait message
     sel, set_sel = ui.use_state(None)
     symbol = sel if sel in symbols else (symbols[0] if symbols else None)
