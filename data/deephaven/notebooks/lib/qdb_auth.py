@@ -41,7 +41,12 @@ def headers():
 
 def symbol_filter(values, column="symbol"):
     """`WHERE` clause for push subscriptions: only rows whose SYMBOL column is one of `values`
-    (QuestDB filters before sending). None/empty -> "" (all rows)."""
+    (QuestDB filters before sending). None/empty -> "" (all rows).
+
+    The Python subscribers (qdb_pubsub, qdb_push_table) build the statement text
+    here; the Java path (qdb_java) passes the symbols to the plugin's `QuestDb.symbolFilter`,
+    which builds the same clause in Java because the plugin writes the statement itself and
+    re-issues it on every resubscribe. Keep the two in step when the clause changes."""
     if not values:
         return ""
     if isinstance(values, str):

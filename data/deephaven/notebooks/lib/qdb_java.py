@@ -38,7 +38,7 @@ def push_table(
     symbols: only rows whose `symbol_column` (a SYMBOL column) is one of these; QuestDB filters
         before sending, so a few symbols out of thousands cost a few symbols' worth of traffic
     """
-    where = None
+    where = None  # the Java side builds the same WHERE clause as qdb_auth.symbol_filter
     if symbols:
         vals = [symbols] if isinstance(symbols, str) else list(symbols)
         where = _QuestDb.symbolFilter(
