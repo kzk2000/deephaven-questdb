@@ -55,7 +55,7 @@ A separate jar, loaded by `PubSubServerMain` (`-m qdb.pubsub/qdb.pubsub.PubSubSe
 - **Snapshot window.** `SNAPSHOT <n>s|m|h|d` is bounded from QuestDB's engine clock and applied like
   `SINCE` (micro or nanosecond ticks per the designated column). It used to use SQL `now()`, which
   is epoch 0 in the plugin's execution context, so every windowed snapshot streamed the whole table
-  (on a 4M-row table that hit the 2,000,000 pending-row limit). `pubsub.max.snapshot.rows` caps a snapshot, but a snapshot over `pubsub.max.pending.rows` rows already ends with "subscriber too slow" (the snapshot is buffered whole): bound large ones with a window or `SINCE`.
+  (on a 4M-row table that hit the 2,000,000 pending-row limit). `pubsub.max.snapshot.rows` caps a snapshot, but a snapshot over `pubsub.max.pending.rows` rows ends with "subscriber too slow" (the snapshot is buffered whole before its first frame): bound large ones with a window or `SINCE`. The scan stops at the row that trips the limit (`Subscriber.accepting()`, checked per row in `TableHub.snapshotWhere`; it used to run to the end of the table on the single pub/sub thread) and the ended connection is never registered with the hub (it used to be re-added and stayed until its client left). Streaming a snapshot in chunks was evaluated and not done: the scan, the hub's live tail and the socket share one thread, so mid-scan frames would either block that thread on a slow client or need a resumable pinned cursor plus per-subscriber buffering of the live rows that arrive meanwhile, i.e. the per-subscriber send path listed under Limits.
 - **Events that end a stream.** Only data transactions are streamed. The stream ends with a
   `QUERY_ERROR` naming the cause for: `UPDATE` / `ALTER` (SQL transactions, so every `ALTER`, even
   a no-op `SET TTL`), `TRUNCATE`, materialized-view invalidation or refresh state, `REPLACE_RANGE`
@@ -192,7 +192,7 @@ Set a JWT key and QuestDB starts with the bundled `qdb.acl` plugin (open-source 
 |---|---|
 | authentication | `Authorization: Bearer <JWT>` (HS256 shared secret or RS256 public key, e.g. your IdP's); `Basic user:<JWT>` for Basic-only tools; the `http.user` admin |
 | grants | `QDB_ACL_GRANTS_FILE`: `group:quant select trades`, `user:bob select bbo(timestamp, symbol, bid)`, `group:feeds insert trades`, `user:ops admin`; default deny, re-read on change |
-| pub/sub | upgrade without valid credentials -> 401; `SUBSCRIBE` needs select on every column, `HISTOGRAM` on any; live streams are re-authorized every 5 s (`QDB_PUBSUB_AUTH_RECHECK_MILLIS`) and end when a grant is revoked |
+| pub/sub | upgrade without valid credentials -> 401; `SUBSCRIBE` needs select on every column, `HISTOGRAM` on any; live streams are re-authorized every 5 s (`QDB_PUBSUB_AUTH_RECHECK_MILLIS`) and end when a grant is revoked (a removed group grant included: grants are re-resolved by identity) or when the bearer JWT's `exp` passes (`token expired; reconnect with a fresh token`, `STATUS_SECURITY_ERROR`; the Deephaven plugin resubscribes with the token file's current content) |
 
 ```
 QDB_ACL_JWT_HS256_SECRET=...            # or QDB_ACL_JWT_RS256_PUBLIC_KEY_FILE=/path/key.pem
@@ -216,7 +216,7 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
 | `pubsub.port` | 9010 | QWP subscription port |
 | `pubsub.dedup.window.seconds` | 600 | dedup memory horizon (row-timestamp seconds) |
 | `pubsub.max.pending.rows` | 2,000,000 | per subscriber; beyond it the subscriber is cut off |
-| `pubsub.max.snapshot.rows` | 5,000,000 | cap per SNAPSHOT; in practice `pubsub.max.pending.rows` (2,000,000) bites first, because the whole snapshot is buffered for the subscriber before the first frame is sent |
+| `pubsub.max.snapshot.rows` | 5,000,000 | cap per SNAPSHOT; in practice `pubsub.max.pending.rows` (2,000,000) bites first, because the whole snapshot is buffered for the subscriber before the first frame is sent (the scan stops there) |
 | `pubsub.max.batch.rows` | 65,536 | rows per RESULT_BATCH frame |
 | `pubsub.send.buffer.bytes` | 4 MiB | per connection; one frame must fit |
 | `pubsub.max.rows.per.poll` | 262,144 | WAL rows read for one table per loop turn (fairness between tables) |
@@ -267,7 +267,8 @@ All take `QDB_HTTP` / `QDB_PUBSUB` and create and drop throwaway tables; never p
 | `test/pubsub_checks.py` | SUBSCRIBE (SNAPSHOT ALL / `<n>s` / `<n>m`, micro and TIMESTAMP_NS, SINCE), live rows, dedup, WHERE, HISTOGRAM vs SQL, stream-ending events |
 | `test/snapshot_race.py` | a SNAPSHOT under ~30 commits/s is one pinned scan: every row exactly once (snapshot + live, count equal to QuestDB), a bystander's gap, no reader of the table left in use (`QDB_CONTAINER=<name>` also checks the hub log) |
 | `test/hub_multiwal.py` | many concurrent WALs: exactly-once, in order, latency; ALTER ends the stream and `SINCE` resumes |
-| `test/acl_checks.py` | `qdb.acl`: REST, QWP, ILP/HTTP and pub/sub grants, column grants, revoke mid-stream, expired and forged tokens, system-admin functions (`files()`, `glob()`, `reload_config()`) denied to non-admins |
+| `test/snapshot_limit.py` | a 3M-row `SNAPSHOT ALL` over `pubsub.max.pending.rows`: fails fast with the message, scan aborted, bystander gap, the ended subscriber not registered (hub closes idle with its client still connected) |
+| `test/acl_checks.py` | `qdb.acl`: REST, QWP, ILP/HTTP and pub/sub grants, column grants, revoke mid-stream, a stream ending at its token's `exp`, a removed group grant, expired and forged tokens, system-admin functions (`files()`, `glob()`, `reload_config()`) denied to non-admins |
 | `test/e2e_live.py` | exactness of the hybrid table under live ingest |
 | `test/tier/` | cold storage (`tier/README.md`) |
 | `docker/cryptofeed/tests/unit/test_hybrid_core.py` | hybrid-table logic |

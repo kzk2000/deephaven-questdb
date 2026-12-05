@@ -190,6 +190,13 @@ final class TableHub {
                 + (schema.nanos ? "timestamp_ns" : "timestamp") + ")", sink, buf, and);
     }
 
+    /** Thrown out of a snapshot scan whose subscriber already ended its stream. */
+    static final class SnapshotAborted extends IllegalStateException {
+        SnapshotAborted() {
+            super("snapshot aborted: subscriber ended");
+        }
+    }
+
     /** {@code and}: an extra predicate (the subscriber's filter) or null */
     private long snapshotWhere(String where, Subscriber sink, SnapshotBuffer buf, String and) {
         if (and != null) {
@@ -224,6 +231,13 @@ final class TableHub {
                     mrec.of(rec, identityMap, schema.columnCount());
                     mrec.stream(OP_SNAPSHOT, before);
                     while (c.hasNext()) {
+                        if (!sink.accepting()) {
+                            // the subscriber ended its own stream (over pubsub.max.pending.rows): stop
+                            // scanning, the single pub/sub thread must not read the rest of the table
+                            LOG.info().$("pubsub snapshot aborted, subscriber ended [table=").$(token.getTableName())
+                                    .$(", rows=").$(rows).I$();
+                            throw new SnapshotAborted();
+                        }
                         if (++rows > cfg.maxSnapshotRows) {
                             throw new IllegalStateException("snapshot exceeds pubsub.max.snapshot.rows=" + cfg.maxSnapshotRows);
                         }

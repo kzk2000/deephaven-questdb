@@ -238,6 +238,28 @@ ok(
 )
 ok(not allowed("select * from acl_a", alice), "revoked: REST denied too")
 
+print("--- stream outlives neither its token nor its group")
+grants("user:alice select acl_a\ngroup:quant select acl_a\nuser:feeder insert acl_b\nuser:ops admin\n")
+short = jwt("alice", exp_in=8)
+s = Stream("SUBSCRIBE acl_a SNAPSHOT ALL", short)
+k, v = s.wait("ROWS", 10)
+ok(k == "ROWS", f"short-lived token (8 s): stream starts ({k} {v})")
+t0 = time.time()
+k, v = s.wait("END", 20)
+ok(
+    k == "END" and 5 <= time.time() - t0 <= 15 and "expired" in str(v),
+    f"stream ends when the token's exp passes, {time.time() - t0:.1f} s after start ({v})",
+)
+k, v = Stream("SUBSCRIBE acl_a SNAPSHOT ALL", jwt("alice", exp_in=600)).wait("ROWS", 10)
+ok(k == "ROWS", f"a fresh token resubscribes ({k} {v})")
+s = Stream("SUBSCRIBE acl_a SNAPSHOT ALL", jwt("q1", ["quant"]))
+k, v = s.wait("ROWS", 10)
+ok(k == "ROWS", f"group member streams through the group grant ({k} {v})")
+t0 = time.time()
+grants("user:alice select acl_a\nuser:feeder insert acl_b\nuser:ops admin\n")  # group line removed
+k, v = s.wait("END", 15)
+ok(k == "END" and v != "ended", f"group grant removed: stream ends in {time.time() - t0:.1f} s ({v})")
+
 sql("drop table if exists acl_a", basic=ADMIN)
 sql("drop table if exists acl_b", basic=ADMIN)
 print(f"passed={PASS} failed={FAIL}")

@@ -36,7 +36,7 @@ final class GatewayAuth {
     }
 
     /** Who authenticated: principal and groups, frozen at connect (the authenticator is reused). */
-    record Identity(String principal, io.questdb.std.ObjList<CharSequence> groups, byte authType)
+    record Identity(String principal, io.questdb.std.ObjList<CharSequence> groups, byte authType, long expiresAtMillis)
             implements io.questdb.cairo.security.PrincipalContext {
         @Override
         public byte getAuthType() {
@@ -56,9 +56,9 @@ final class GatewayAuth {
 
     /**
      * The principal's current security context, from the identity established at connect.
-     * Grants are re-resolved (a revoked grant takes effect); the token is not re-validated, so a
-     * stream outlives its token like a database session outlives a password change -- the next
-     * (re)connect needs a valid one.
+     * Grants are re-resolved (a revoked grant takes effect, group removal included). The token
+     * itself is not re-validated here: {@link #expired} ends the stream when its {@code exp} passes,
+     * and the next (re)connect needs a valid one.
      */
     SecurityContext reauthorize(Identity id) {
         if (!required || id == null) {
@@ -72,6 +72,34 @@ final class GatewayAuth {
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    /**
+     * The {@code exp} of a bearer JWT in epoch milliseconds, Long.MAX_VALUE when the credential
+     * is not a JWT or has none. Read after the server's authenticator accepted the token, so the
+     * signature was already verified: only the claim is extracted.
+     */
+    static long expiryMillis(String authorization) {
+        try {
+            String a = authorization.trim();
+            if (!a.regionMatches(true, 0, "Bearer ", 0, 7)) {
+                return Long.MAX_VALUE;
+            }
+            String[] parts = a.substring(7).trim().split("\\.");
+            if (parts.length != 3) {
+                return Long.MAX_VALUE;
+            }
+            String payload = new String(java.util.Base64.getUrlDecoder().decode(parts[1]), java.nio.charset.StandardCharsets.UTF_8);
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"exp\"\\s*:\\s*(\\d+)").matcher(payload);
+            return m.find() ? Long.parseLong(m.group(1)) * 1000L : Long.MAX_VALUE;
+        } catch (Throwable t) {
+            return Long.MAX_VALUE;
+        }
+    }
+
+    /** Has the token this identity connected with expired? (A stream must not outlive it.) */
+    static boolean expired(Identity id, long nowMillis) {
+        return id != null && nowMillis >= id.expiresAtMillis();
     }
 
     /** @return the identity, or null when the credentials are missing or rejected */
@@ -95,7 +123,7 @@ final class GatewayAuth {
                     groups.add(g.getQuick(i).toString());
                 }
             }
-            return new Identity(a.getPrincipal().toString(), groups, a.getAuthType());
+            return new Identity(a.getPrincipal().toString(), groups, a.getAuthType(), expiryMillis(authorization));
         } catch (Throwable t) {
             return null;
         } finally {

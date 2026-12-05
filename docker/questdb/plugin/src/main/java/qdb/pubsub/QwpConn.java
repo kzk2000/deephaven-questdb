@@ -462,6 +462,11 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
     }
 
     @Override
+    public boolean accepting() {
+        return streaming;
+    }
+
+    @Override
     public void onFailure(byte status, String message) {
         hub = null; // the hub already dropped us
         endWithError(status, message);
@@ -500,6 +505,17 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
         errRequestId = rid;
         errStatus = status;
         errMessage = message;
+    }
+
+    /** True while a subscription is open (false once it ended with an error). */
+    boolean isStreaming() {
+        return streaming;
+    }
+
+    /** Drops the rows buffered for a stream that ended (a snapshot over the pending limit held millions). */
+    void releaseBuffered() {
+        batch.rollbackCurrentBatch();
+        batch.resetForNewQuery();
     }
 
     void stopSubscription() {

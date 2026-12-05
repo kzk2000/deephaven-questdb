@@ -189,12 +189,23 @@ public final class PubSubServer implements AutoCloseable {
             } else {
                 start = Math.max(hub.published(), hub.appliedSeqTxn());
             }
+            if (!c.isStreaming()) {
+                // the snapshot overran this subscriber's pending-row limit (it queued its own
+                // error): never register an ended stream with the hub
+                c.releaseBuffered();
+                c.hub = null;
+                return null;
+            }
             c.setStartSeq(start);
             hub.add(c);
             c.detachFromHub = false;
             LOG.info().$("pubsub subscribed [remote=").$(c.remote()).$(", table=").$(req.table)
                     .$(", filter=").$(req.filterColumn == null ? "none" : req.filterColumn + " in " + req.filterValues.size() + " values").$(", snapshotSeconds=").$(req.snapshotSeconds).$(", since=").$(req.sinceTicks).$(", fromSeqTxn=").$(start).I$();
             return null;
+        } catch (TableHub.SnapshotAborted t) {
+            c.releaseBuffered();
+            c.hub = null;
+            return null; // the subscriber's own error ("subscriber too slow") is already queued
         } catch (Throwable t) {
             c.stopSubscription();
             c.hub = null;
@@ -207,12 +218,18 @@ public final class PubSubServer implements AutoCloseable {
 
     /**
      * Re-authorize every live subscriber's table with the principal's current grants, ending the
-     * stream when a grant was revoked (the token itself is checked at connect).
+     * stream when a grant was revoked (the token's `exp` is enforced too).
      */
     private void recheckAuth() {
         for (int i = 0, n = conns.size(); i < n; i++) {
             QwpConn c = conns.get(i);
             if (c.isClosed() || !c.isStreamingLive()) {
+                continue;
+            }
+            if (GatewayAuth.expired(c.identity, System.currentTimeMillis())) {
+                LOG.info().$("pubsub subscription ended: token expired [remote=").$(c.remote()).$(", principal=")
+                        .$(c.securityContext.getPrincipal()).I$();
+                c.revoke("token expired; reconnect with a fresh token");
                 continue;
             }
             io.questdb.cairo.SecurityContext sc = auth.reauthorize(c.identity);

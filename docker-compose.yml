@@ -50,6 +50,10 @@ services:
       QDB_WAL_APPLY_WORKER_COUNT: 2
       QDB_MAT_VIEW_REFRESH_WORKER_COUNT: 1
       QDB_TELEMETRY_ENABLED: "false"
+      # ENABLED=false still wrote sys.telemetry_wal (~1.2M rows / 70 MB in 30 min, one row per WAL
+      # event); DISABLE_COMPLETELY never creates it. tables() write-amp / tx-size / merge-rate
+      # metrics do not depend on it (measured under write load).
+      QDB_TELEMETRY_DISABLE_COMPLETELY: "true"
       # one INFO line per query and per WAL commit was ~900 log lines/s
       QDB_LOG_SQL_QUERY_PROGRESS_EXE: "false"
       QDB_LOG_W_STDOUT_LEVEL: ERROR
