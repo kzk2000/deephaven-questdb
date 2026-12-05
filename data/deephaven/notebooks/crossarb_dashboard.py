@@ -833,6 +833,7 @@ def ca_app():
             set_fees({**fees, venue: float(value)})
 
     fee_key = tuple(sorted((k, round(float(v), 4)) for k, v in fees.items()))
+
     def push_params():
         ca_write_params(dict(fee_key), stale_s, threshold)  # tables the formulas join against
         ca_engine.set_params(dict(fee_key), stale_s, threshold)  # the episode tracker, at once

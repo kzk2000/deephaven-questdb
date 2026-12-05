@@ -19,5 +19,7 @@ for _attempt in range(1, 6):
             exec(compile(_f.read(), _NOTEBOOK, "exec"), globals())
         break
     except Exception:
-        print(f"[crossarb startup] attempt {_attempt} failed:\n{traceback.format_exc()}", flush=True)
+        print(
+            f"[crossarb startup] attempt {_attempt} failed:\n{traceback.format_exc()}", flush=True
+        )
         time.sleep(5)
