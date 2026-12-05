@@ -18,12 +18,14 @@ use the timestamp column, not row position, for ordering.
 A second kind of feed, `feed_query`, snapshots the result of any SQL (typically a
 materialized view or a LATEST ON query) every poll and publishes only the rows whose values
 changed. The result is a small state table, one row per key, that Deephaven updates in place.
-That is how the dashboard reads QuestDB materialized views: a view rewrites its open bucket
-as trades arrive, which an append-only, position-addressed table cannot represent.
+That is how the dashboard reads QuestDB materialized views: a view can rewrite a bucket after
+it was published, which an append-only, position-addressed table cannot represent. The 10 s and
+1 s views here refresh per CLOSED period (REFRESH IMMEDIATE PERIOD ... DELAY), so a query that needs the
+open bucket UNIONs it from the base table (see perps_dashboard.py `_pd_windows_sql`).
 
     window = feed_query(
         "SELECT exchange, symbol, sum(notional_usd) notional FROM perps_trades_10s "
-        "WHERE timestamp > dateadd('m', -5, now()) GROUP BY exchange, symbol",
+        "WHERE timestamp > dateadd('m', -5, now()) GROUP BY exchange, symbol",  # closed buckets
         key_columns=["exchange", "symbol"])
 
 Limits: rows that become visible more than `overlap_seconds` after their timestamp are not

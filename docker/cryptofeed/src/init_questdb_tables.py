@@ -13,7 +13,7 @@ import perps
 
 # Retention: every table and materialized view without a policy of its own keeps 3 days (QuestDB
 # drops older hourly partitions). Own policies: orderbooks 1 HOURS (orderbooks_1s keeps the
-# downsampled history), bbo 1 DAYS, perps_trades_10s / spot_trades_10s 2 DAYS, ingest_stats 30 DAYS.
+# downsampled history), bbo 1 DAYS, perps_trades_10s 2 DAYS, ingest_stats 30 DAYS.
 RETENTION = os.environ.get("QUESTDB_RETENTION", "3 DAYS")
 
 # Idempotent trades: a replayed trade (Coinbase re-sends its last match on every subscribe, a
@@ -94,24 +94,10 @@ def _perps_trades_view_ddl(name, interval):
 
 
 # 10 s buckets: the dashboard's rolling 1m/5m/15m volume windows and its price/volume series
-# are sums over these, so the browser never touches raw trades
+# are sums over these. Refreshed per closed bucket (ensure_period_refresh); the dashboard adds
+# the newest two buckets from raw trades, so the browser never holds raw trades
 PERPS_TRADES_10S_DDL = _perps_trades_view_ddl("perps_trades_10s", "10s")
 PERPS_TRADES_10S_TTL_SQL = "ALTER MATERIALIZED VIEW perps_trades_10s SET TTL 2 DAYS"
-
-# Spot reference prices / volume in the same 10 s buckets (premium of perps vs spot)
-SPOT_TRADES_10S_DDL = """
-    CREATE MATERIALIZED VIEW IF NOT EXISTS spot_trades_10s AS (
-    SELECT timestamp, exchange, symbol,
-        last(price) AS close,
-        sum(size) AS volume_base,
-        sum(notional_usd) AS notional_usd,
-        count() AS trades
-    FROM trades
-    WHERE contract_type = 'spot'
-    SAMPLE BY 10s
-    ) PARTITION BY HOUR
-"""
-SPOT_TRADES_10S_TTL_SQL = "ALTER MATERIALIZED VIEW spot_trades_10s SET TTL 2 DAYS"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -188,6 +174,51 @@ def ensure_ttl(host, http_port, sql):
     if not ttl_differs(current, value, unit):
         return {"ddl": "OK", "unchanged": True}
     return execute_sql(host, http_port, sql)
+
+
+# View -> (period seconds, delay seconds). A period view writes a bucket once, when its period has
+# closed and `delay` has passed; rows committed later than that are NOT merged into it. Without a
+# delay ~1% of the seconds of orderbooks_1s lacked their last few rows (commits land up to ~100 ms
+# after the row's timestamp), so each view waits for the stragglers. orderbooks_1s: whole 5 s
+# periods (delay must be shorter than the period) and the view lags 6 s behind; perps_trades_10s:
+# 10 s buckets, 2 s delay (the dashboard reads the newest 3 buckets from raw trades).
+PERIOD_REFRESH = {"orderbooks_1s": (5, 1), "perps_trades_10s": (10, 2)}
+PERIOD_REFRESH_SQL = (
+    "ALTER MATERIALIZED VIEW {view} SET REFRESH IMMEDIATE PERIOD (LENGTH {length}s DELAY {delay}s)"
+)
+
+
+def period_differs(rows, length, delay):
+    """rows: [[refresh_type, period_length, period_delay]] from materialized_views() (seconds).
+    True when the view is not 'immediate' with exactly this period and delay (period_length 0 =
+    the default: refresh on every base commit). No row (unknown view / no answer) -> False."""
+    if not rows:
+        return False
+    refresh_type, period_length, period_delay = rows[0][0], rows[0][1], rows[0][2]
+    return not (
+        str(refresh_type).lower() == "immediate"
+        and (period_length or 0) == length
+        and (period_delay or 0) == delay
+    )
+
+
+def ensure_period_refresh(host, http_port, view):
+    """REFRESH IMMEDIATE PERIOD: the view is written once per closed period instead of rewriting
+    the open bucket on every base commit (write amplification 1,200+ -> ~1 on orderbooks_1s).
+    Readers needing the open bucket read it from the base table. ALTERs only when the view's
+    refresh differs (every ALTER ends push subscriptions on it)."""
+    length, delay = PERIOD_REFRESH[view]
+    rows = _rows(
+        host,
+        http_port,
+        "SELECT refresh_type, period_length, period_delay FROM materialized_views() "
+        f"WHERE view_name = '{view}'",
+    )
+    if not period_differs(rows, length, delay):
+        return {"ddl": "OK", "unchanged": True}
+    return execute_sql(
+        host, http_port, PERIOD_REFRESH_SQL.format(view=view, length=length, delay=delay)
+    )
 
 
 def ensure_trades_table(host, http_port, table="trades"):
@@ -301,11 +332,12 @@ def init_perps_liquidity(host, http_port):
         (f"TTL perps_liquidity_1m ({RETENTION})", PERPS_LIQUIDITY_1M_TTL_SQL),
         ("perps_trades_10s view", PERPS_TRADES_10S_DDL),
         ("TTL perps_trades_10s (2 DAYS)", PERPS_TRADES_10S_TTL_SQL),
-        ("spot_trades_10s view", SPOT_TRADES_10S_DDL),
-        ("TTL spot_trades_10s (2 DAYS)", SPOT_TRADES_10S_TTL_SQL),
     )
     for label, sql in steps:
-        if (
+        if label == "perps_trades_10s view":
+            execute_sql(host, http_port, sql)
+            result = ensure_period_refresh(host, http_port, "perps_trades_10s")
+        elif (
             sql.upper().startswith(("ALTER TABLE", "ALTER MATERIALIZED VIEW"))
             and " SET TTL " in sql
         ):
@@ -554,6 +586,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
         print("    ✅ Materialized view created")
 
     ensure_ttl(host, http_port, f"ALTER MATERIALIZED VIEW orderbooks_1s SET TTL {RETENTION}")
+    ensure_period_refresh(host, http_port, "orderbooks_1s")
 
     # Verify schemas
     print("\n  Verifying table schemas...")

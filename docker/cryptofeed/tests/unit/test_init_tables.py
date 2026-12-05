@@ -59,7 +59,6 @@ def test_liquidity_view_exists():
     for ddl in (
         init.PERPS_LIQUIDITY_1M_DDL,
         init.PERPS_TRADES_10S_DDL,
-        init.SPOT_TRADES_10S_DDL,
     ):
         assert ") PARTITION BY HOUR" in ddl
 
@@ -85,8 +84,7 @@ def test_ten_second_views_back_the_dashboard_windows():
     ):
         assert f"AS {column}" in init.PERPS_TRADES_10S_DDL
     assert not hasattr(init, "PERPS_TRADES_1M_DDL")  # dropped: nothing read it
-    assert "contract_type = 'spot'" in init.SPOT_TRADES_10S_DDL
-    assert "SAMPLE BY 10s" in init.SPOT_TRADES_10S_DDL
+    assert not hasattr(init, "SPOT_TRADES_10S_DDL")  # dropped: the dashboard reads raw trades
     assert init.PERPS_TRADES_10S_TTL_SQL.startswith("ALTER MATERIALIZED VIEW perps_trades_10s")
 
 
@@ -182,7 +180,6 @@ def test_orderbooks_1s_gets_the_retention_and_shorter_ttls_are_left_alone(monkey
         "bbo": (1, "DAY"),
         "perps_liquidity": (3, "DAY"),
         "perps_trades_10s": (2, "DAY"),
-        "spot_trades_10s": (2, "DAY"),
     }
     changes = []
 
@@ -284,3 +281,31 @@ def test_scale_tables_no_longer_create_quotes_and_never_drop(monkeypatch):
     assert "ingest_stats" in text and "ingest_health" in text
     assert "quotes" not in text
     assert not any("DROP" in c.upper() for c in seen)
+
+
+def test_period_refresh_only_alters_when_it_differs(monkeypatch):
+    assert init.period_differs([["immediate", 0, 0]], 5, 1)
+    assert init.period_differs([["immediate", None, None]], 5, 1)
+    assert init.period_differs([["timer", 5, 1]], 5, 1)
+    assert init.period_differs([["immediate", 1, 0]], 5, 1)  # plain SAMPLE BY INTERVAL: no delay
+    assert not init.period_differs([["immediate", 5, 1]], 5, 1)
+    assert not init.period_differs([], 5, 1)  # unknown view: nothing to alter
+
+    sent = []
+
+    def fake(host, port, sql):
+        sent.append(sql)
+        if "FROM materialized_views()" in sql:
+            return {"dataset": [state]}
+        return {"ddl": "OK"}
+
+    monkeypatch.setattr(init, "execute_sql", fake)
+    state = ["immediate", 0, 0]
+    init.ensure_period_refresh("h", 1, "orderbooks_1s")
+    assert sent[-1] == (
+        "ALTER MATERIALIZED VIEW orderbooks_1s SET REFRESH IMMEDIATE PERIOD (LENGTH 5s DELAY 1s)"
+    )
+    sent.clear()
+    state = ["immediate", 10, 2]
+    assert init.ensure_period_refresh("h", 1, "perps_trades_10s").get("unchanged")
+    assert not any(q.startswith("ALTER") for q in sent)

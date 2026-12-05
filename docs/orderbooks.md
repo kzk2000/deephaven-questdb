@@ -40,7 +40,7 @@ metrics (`perps_liquidity`) are computed at ingest from the full in-memory book,
 | Object | Partitioning | Retention |
 |---|---|---|
 | `orderbooks` | `PARTITION BY HOUR`, WAL | `TTL 1 HOURS` |
-| `orderbooks_1s` | materialized view, `SAMPLE BY 1s` | kept (downsampled history) |
+| `orderbooks_1s` | materialized view, `SAMPLE BY 1s`, `REFRESH IMMEDIATE PERIOD (LENGTH 5s DELAY 1s)` (closed 5 s periods only, ~6 s behind) | kept (downsampled history) |
 | `bbo` | `PARTITION BY HOUR`, WAL | `TTL 1 DAYS` |
 
 - QuestDB's smallest TTL unit is `HOURS`, and TTL must be a multiple of the partition size, so 1 hour

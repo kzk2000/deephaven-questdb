@@ -48,9 +48,9 @@ Schema creation lives in `docker/cryptofeed/src/init_questdb_tables.py`:
 | `orderbooks` | `bids` and `asks` as `DOUBLE[][]` | HOUR, WAL; 1 HOURS |
 | `perps_liquidity` | Spread, depth, slippage and book coverage | HOUR, WAL; 3 DAYS |
 | `ingest_stats` | Worker/channel counters and lag | DAY, WAL; 30 DAYS |
-| `orderbooks_1s` | One-second book snapshots | HOUR materialized view; 3 DAYS |
+| `orderbooks_1s` | One-second book snapshots (closed 5 s periods only) | HOUR materialized view, `REFRESH IMMEDIATE PERIOD` (5 s, ~6 s behind); 3 DAYS |
 | `perps_liquidity_1m` | Liquidity aggregates | HOUR materialized view; 3 DAYS |
-| `perps_trades_10s`, `spot_trades_10s` | Price/volume/flow aggregates | HOUR materialized views; 2 DAYS |
+| `perps_trades_10s` | Price/volume/flow aggregates (closed 10 s buckets) | HOUR materialized view, `REFRESH IMMEDIATE PERIOD` (10 s + 2 s delay); 2 DAYS |
 | `ingest_health` | Latest metric row per worker/channel | SQL view over `ingest_stats` |
 
 The designated timestamp of `trades` is cryptofeed's receipt time; `orderbooks` and `bbo` are
