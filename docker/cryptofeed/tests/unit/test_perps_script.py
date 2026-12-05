@@ -17,6 +17,7 @@ SRC = Path(__file__).parent.parent.parent / "src"
 sys.path.insert(0, str(SRC))
 
 import perps  # noqa: E402
+import perps_feeds as feeds  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -29,7 +30,7 @@ def script():
     return module
 
 
-def test_trade_callback_normalizes_size_and_keeps_native(script):
+def test_trade_callback_normalizes_size_and_keeps_native():
     writer = MagicMock()
     specs = {"BTC-USD-PERP": perps.INVERSE_USD}
     trade = SimpleNamespace(
@@ -41,7 +42,7 @@ def test_trade_callback_normalizes_size_and_keeps_native(script):
         id="451149552",
         timestamp=1_700_000_000.25,
     )
-    asyncio.run(script.trade_callback(writer, specs)(trade, 1_700_000_000.3))
+    asyncio.run(feeds.trade_callback(writer, specs)(trade, 1_700_000_000.3))
     (data,) = writer.write_trade.call_args.args
     assert data["exchange"] == "DERIBIT" and data["symbol"] == "BTC-USD-PERP"
     assert data["amount"] == pytest.approx(10000 / 83095.5)  # base coin
@@ -53,7 +54,7 @@ def test_trade_callback_normalizes_size_and_keeps_native(script):
     assert data["id"] == "451149552"
 
 
-def test_linear_contract_trade_carries_multiplier_and_notional(script):
+def test_linear_contract_trade_carries_multiplier_and_notional():
     writer = MagicMock()
     specs = {"BTC-USDT-PERP": perps.SizeSpec("base", 0.01, "CONTRACTS")}
     trade = SimpleNamespace(
@@ -65,7 +66,7 @@ def test_linear_contract_trade_carries_multiplier_and_notional(script):
         id="2986406877",
         timestamp=1_700_000_000.25,
     )
-    asyncio.run(script.trade_callback(writer, specs)(trade, 1_700_000_000.3))
+    asyncio.run(feeds.trade_callback(writer, specs)(trade, 1_700_000_000.3))
     (data,) = writer.write_trade.call_args.args
     assert data["amount"] == pytest.approx(1.2)  # base coin
     assert data["size_native"] == 120.0 and data["size_unit"] == "CONTRACTS"
@@ -86,11 +87,11 @@ def _fake_book(bids, asks, exchange="DERIBIT", symbol="BTC-USD-PERP", timestamp=
     )
 
 
-def test_liquidity_callback_writes_one_row_with_metrics(script):
+def test_liquidity_callback_writes_one_row_with_metrics():
     writer = MagicMock()
     specs = {"BTC-USD-PERP": perps.BASE}
     book = _fake_book({Decimal("100"): Decimal("2")}, {Decimal("101"): Decimal("3")})
-    asyncio.run(script.liquidity_callback(writer, specs, interval=1.0)(book, 1.0))
+    asyncio.run(feeds.liquidity_callback(writer, specs, interval=1.0)(book, 1.0))
     args, kwargs = writer.write_row.call_args
     assert args == ("perps_liquidity",)
     assert kwargs["symbols"] == {
@@ -105,21 +106,21 @@ def test_liquidity_callback_writes_one_row_with_metrics(script):
     assert kwargs["timestamp"] == 1_700_000_000.5
 
 
-def test_liquidity_callback_converts_inverse_sizes_to_usd_depth(script):
+def test_liquidity_callback_converts_inverse_sizes_to_usd_depth():
     writer = MagicMock()
     specs = {"BTC-USD-PERP": perps.INVERSE_USD}
     # 10,000 USD at 100 and at 101: base = 100 / 99.0099 coin, depth in USD stays 10,000
     book = _fake_book({Decimal("100"): Decimal("10000")}, {Decimal("101"): Decimal("10000")})
-    asyncio.run(script.liquidity_callback(writer, specs)(book, 1.0))
+    asyncio.run(feeds.liquidity_callback(writer, specs)(book, 1.0))
     cols = writer.write_row.call_args.kwargs["columns"]
     assert cols["bid_usd_100bp"] == pytest.approx(10_000.0)
     assert cols["ask_usd_100bp"] == pytest.approx(10_000.0)
 
 
-def test_liquidity_callback_is_throttled_per_instrument(script):
+def test_liquidity_callback_is_throttled_per_instrument():
     writer = MagicMock()
     clock_values = iter([0.0, 0.2, 0.4, 1.1, 1.2])
-    cb = script.liquidity_callback(
+    cb = feeds.liquidity_callback(
         writer,
         {"BTC-USD-PERP": perps.BASE, "ETH-USD-PERP": perps.BASE},
         interval=1.0,
@@ -141,16 +142,16 @@ def test_liquidity_callback_is_throttled_per_instrument(script):
     assert writer.write_row.call_count == 3
 
 
-def test_liquidity_callback_skips_crossed_books_and_survives_errors(script, capsys):
+def test_liquidity_callback_skips_crossed_books_and_survives_errors(capsys):
     writer = MagicMock()
     specs = {"BTC-USD-PERP": perps.BASE}
     crossed = _fake_book({Decimal("102"): Decimal("1")}, {Decimal("101"): Decimal("1")})
-    asyncio.run(script.liquidity_callback(writer, specs)(crossed, 1.0))
+    asyncio.run(feeds.liquidity_callback(writer, specs)(crossed, 1.0))
     writer.write_row.assert_not_called()
 
     writer.write_row.side_effect = RuntimeError("boom")
     ok = _fake_book({Decimal("100"): Decimal("1")}, {Decimal("101"): Decimal("1")})
-    asyncio.run(script.liquidity_callback(writer, specs)(ok, 1.0))
+    asyncio.run(feeds.liquidity_callback(writer, specs)(ok, 1.0))
     assert "boom" in capsys.readouterr().out
 
 
@@ -175,7 +176,7 @@ def test_quiet_loggers_restores_after_an_exception(script):
     assert log.level == logging.WARNING
 
 
-def test_aliases_rename_the_stored_symbol_everywhere(script):
+def test_aliases_rename_the_stored_symbol_everywhere():
     writer = MagicMock()
     specs = {"BTC-USD-PERP": perps.BASE}
     aliases = {"BTC-USD-PERP": "BTC-USDC-PERP"}
@@ -189,7 +190,7 @@ def test_aliases_rename_the_stored_symbol_everywhere(script):
         id="1",
         timestamp=1.0,
     )
-    asyncio.run(script.trade_callback(writer, specs, aliases)(trade, 1.0))
+    asyncio.run(feeds.trade_callback(writer, specs, aliases)(trade, 1.0))
     (data,) = writer.write_trade.call_args.args
     assert data["symbol"] == "BTC-USDC-PERP"
     assert data["amount"] == 0.5  # base coin, not divided by price
@@ -201,50 +202,50 @@ def test_aliases_rename_the_stored_symbol_everywhere(script):
         exchange="HYPERLIQUID",
         symbol="BTC-USD-PERP",
     )
-    asyncio.run(script.book_callback(writer, specs, aliases)(book, 1.0))
+    asyncio.run(feeds.book_callback(writer, specs, aliases)(book, 1.0))
     assert writer.write_orderbook.call_args.kwargs["symbol"] == "BTC-USDC-PERP"
 
-    asyncio.run(script.liquidity_callback(writer, specs, aliases=aliases)(book, 1.0))
+    asyncio.run(feeds.liquidity_callback(writer, specs, aliases=aliases)(book, 1.0))
     assert writer.write_row.call_args.kwargs["symbols"]["symbol"] == "BTC-USDC-PERP"
 
 
-def test_trade_callback_ignores_unlisted_symbols(script):
+def test_trade_callback_ignores_unlisted_symbols():
     writer = MagicMock()
     trade = SimpleNamespace(
         exchange="OKX", symbol="DOGE-USDT-PERP", side="buy", price=1, amount=1, id="1", timestamp=1
     )
-    asyncio.run(script.trade_callback(writer, {})(trade, 1.0))
+    asyncio.run(feeds.trade_callback(writer, {})(trade, 1.0))
     writer.write_trade.assert_not_called()
 
 
-def test_book_callback_passes_the_size_transform(script):
+def test_book_callback_passes_the_size_transform():
     writer = MagicMock()
     spec = perps.SizeSpec("base", 0.01, "CONTRACTS")
     book = SimpleNamespace(exchange="OKX", symbol="BTC-USDT-PERP")
-    asyncio.run(script.book_callback(writer, {"BTC-USDT-PERP": spec})(book, 5.0))
+    asyncio.run(feeds.book_callback(writer, {"BTC-USDT-PERP": spec})(book, 5.0))
     args, kwargs = writer.write_orderbook.call_args
     assert args == (book, 5.0)
-    assert kwargs["depth"] == script.ORDERBOOK_DEPTH
+    assert kwargs["depth"] == feeds.ORDERBOOK_DEPTH
     sizes = kwargs["size_fn"](np.array([1.0]), np.array([120.0]))
     assert sizes[0] == pytest.approx(1.2)
 
 
-def test_book_callback_survives_a_write_error(script, capsys):
+def test_book_callback_survives_a_write_error(capsys):
     writer = MagicMock()
     writer.write_orderbook.side_effect = RuntimeError("boom")
     book = SimpleNamespace(exchange="OKX", symbol="BTC-USDT-PERP")
-    asyncio.run(script.book_callback(writer, {"BTC-USDT-PERP": perps.BASE})(book, 5.0))
+    asyncio.run(feeds.book_callback(writer, {"BTC-USDT-PERP": perps.BASE})(book, 5.0))
     assert "boom" in capsys.readouterr().out
 
 
-def test_aggregated_feed_subscribes_with_n_sig_figs(script):
+def test_aggregated_feed_subscribes_with_n_sig_figs():
     import json
 
     class FakeFeed:
         def _reset(self):
             pass
 
-    feed_class = script.aggregated_feed_class(FakeFeed, 3)
+    feed_class = feeds.aggregated_feed_class(FakeFeed, 3)
     assert feed_class.__name__ == "FakeFeedAgg3"
     sent = []
 
@@ -262,7 +263,7 @@ def test_aggregated_feed_subscribes_with_n_sig_figs(script):
     assert all(m["method"] == "subscribe" for m in sent)
 
 
-def test_liquidity_callback_extends_the_raw_book_with_deep_books(script):
+def test_liquidity_callback_extends_the_raw_book_with_deep_books():
     writer = MagicMock()
     specs = {"BTC-USD-PERP": perps.BASE}
     deep = perps.DeepBooks()
@@ -278,7 +279,7 @@ def test_liquidity_callback_extends_the_raw_book_with_deep_books(script):
     book = _fake_book(
         {Decimal("83000"): Decimal("1")}, {Decimal("83010"): Decimal("1")}, symbol="BTC-USD-PERP"
     )
-    asyncio.run(script.liquidity_callback(writer, specs, deep_books=deep)(book, 1.0))
+    asyncio.run(feeds.liquidity_callback(writer, specs, deep_books=deep)(book, 1.0))
     cols = writer.write_row.call_args.kwargs["columns"]
     assert cols["bid_levels"] == 2 and cols["ask_levels"] == 2
     mid = 83_005.0
@@ -292,7 +293,7 @@ def test_liquidity_callback_extends_the_raw_book_with_deep_books(script):
 
     # without deep books the same raw book is unchanged
     writer.reset_mock()
-    asyncio.run(script.liquidity_callback(writer, specs)(book, 1.0))
+    asyncio.run(feeds.liquidity_callback(writer, specs)(book, 1.0))
     assert writer.write_row.call_args.kwargs["columns"]["bid_levels"] == 1
 
 
@@ -310,9 +311,9 @@ def _bbo(bid, ask):
     )
 
 
-def test_bbo_callback_writes_bbo_rows_throttled_per_symbol(script):
+def test_bbo_callback_writes_bbo_rows_throttled_per_symbol():
     writer = MagicMock()
-    cb = script.bbo_callback(
+    cb = feeds.bbo_callback(
         writer,
         {"SOL-USD-PERP": perps.BASE},
         aliases={"SOL-USD-PERP": "SOL-USDC-PERP"},
@@ -336,9 +337,9 @@ def test_bbo_callback_writes_bbo_rows_throttled_per_symbol(script):
     assert first.args[2:6] == (56.9, 10.0, 57.0, 20.0)
 
 
-def test_bbo_callback_burst_ends_with_the_last_state_written(script):
+def test_bbo_callback_burst_ends_with_the_last_state_written():
     writer = MagicMock()
-    cb = script.bbo_callback(writer, {"SOL-USD-PERP": perps.BASE}, interval=0.05)
+    cb = feeds.bbo_callback(writer, {"SOL-USD-PERP": perps.BASE}, interval=0.05)
 
     async def feed():
         for i in range(10):

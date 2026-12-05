@@ -18,10 +18,7 @@ from cryptofeed.defines import TRADES
 from cryptofeed.exchanges import Bitstamp, Coinbase, Kraken
 from questdb_writer import QuestDBWriter
 
-questdb_host = os.environ.get("QUESTDB_HOST") or (
-    "questdb" if os.environ.get("IS_DOCKER") else "127.0.0.1"
-)
-questdb_writer = QuestDBWriter(host=questdb_host)
+questdb_writer = QuestDBWriter()
 # drop replays (Coinbase re-sends its last match on subscribe) of trades already stored
 print(f"seeded {questdb_writer.seed_seen_trades()} recent trade ids")
 

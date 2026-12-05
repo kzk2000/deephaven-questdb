@@ -15,6 +15,7 @@ import time
 
 from src.ingest.books_channel import DEFAULT_SOCKET
 from src.ingest.config import BOOKS_WRITER_MODES, LEGACY_SCRIPTS, build_plan, load
+from src.questdb_writer import default_host
 
 PLAN_PATH = os.environ.get("INGEST_PLAN", "/tmp/ingest-plan.json")
 
@@ -50,9 +51,7 @@ class Child:
 
 
 def init_tables():
-    host = os.environ.get("QUESTDB_HOST") or (
-        "questdb" if os.environ.get("IS_DOCKER") else "127.0.0.1"
-    )
+    host = default_host()
     subprocess.run([sys.executable, "src/init_questdb_tables.py", host], check=False)
 
 

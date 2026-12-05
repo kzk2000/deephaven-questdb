@@ -10,8 +10,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "src"))
 
+import liquidity  # noqa: E402
 import perps  # noqa: E402
-from perps import compute_liquidity  # noqa: E402
+from liquidity import compute_liquidity  # noqa: E402
 
 # bids 100 / 99 / 98, asks 101 / 102 / 103; sizes in base coin
 BIDS = ([100.0, 99.0, 98.0], [1.0, 2.0, 3.0])
@@ -99,8 +100,8 @@ def test_zero_size_levels_are_ignored():
 
 
 def test_default_buckets_match_the_requested_set():
-    assert perps.DEPTH_BPS == (1, 2, 3, 5, 10, 25, 50, 100)
-    assert [perps.notional_label(n) for n in perps.SLIPPAGE_NOTIONALS] == [
+    assert liquidity.DEPTH_BPS == (1, 2, 3, 5, 10, 25, 50, 100)
+    assert [liquidity.notional_label(n) for n in liquidity.SLIPPAGE_NOTIONALS] == [
         "10k",
         "50k",
         "100k",
@@ -112,7 +113,7 @@ def test_default_buckets_match_the_requested_set():
 
 
 def test_label_formats():
-    assert [perps.notional_label(n) for n in (50, 999, 1000, 10_000, 250_000, 1_000_000)] == [
+    assert [liquidity.notional_label(n) for n in (50, 999, 1000, 10_000, 250_000, 1_000_000)] == [
         "50",
         "999",
         "1k",
@@ -124,7 +125,7 @@ def test_label_formats():
 
 def test_column_names_cover_every_metric_the_function_returns():
     m = book()
-    expected = set(perps.LIQUIDITY_DOUBLE_COLUMNS) | set(perps.LIQUIDITY_LONG_COLUMNS)
+    expected = set(liquidity.LIQUIDITY_DOUBLE_COLUMNS) | set(liquidity.LIQUIDITY_LONG_COLUMNS)
     assert set(m) == expected
 
 

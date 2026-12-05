@@ -77,11 +77,7 @@ async def amain(plan, index):
 
     shards = plan.workers[index]
     name = f"{os.environ.get('INGEST_NAME') or socket.gethostname()}-w{index}"
-    host = os.environ.get("QUESTDB_HOST") or (
-        "questdb" if os.environ.get("IS_DOCKER") else "127.0.0.1"
-    )
     writer = QuestDBWriter(
-        host=host,
         auto_flush_interval_ms=plan.settings.get("flush_ms"),
         sender_id=f"ingest-w{index}",
     )

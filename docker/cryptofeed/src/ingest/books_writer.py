@@ -37,24 +37,24 @@ class Sink(asyncio.Protocol):
                 self._apply(kind, f)
             except Exception as e:  # one bad row must not stop the stream
                 print(f"[books-writer] row failed: {e}", flush=True)
-                self.stats.channel("orderbooks" if kind == "book" else "bbo").skipped += 1
+                (self.books if kind == "book" else self.bbo).skipped += 1
 
     def _apply(self, kind, f):
         w = self.writer
-        if kind == "book":
-            st = self.books
-            args = (f["exchange"], f["symbol"], f["bids"], f["asks"], f["receipt"])
-            write = lambda: w.write_orderbook_arrays(*args, f["exchange_ts"])  # noqa: E731
-        else:
-            st = self.bbo
-            write = lambda: w.write_bbo(  # noqa: E731
-                f["exchange"], f["symbol"], f["bid"], f["bid_size"], f["ask"], f["ask_size"],
-                f["exchange_ts"], f["receipt"],
-            )  # fmt: skip
+        st = self.books if kind == "book" else self.bbo
         st.msgs += 1
         if f["exchange_ts"]:
             st.delay(f["receipt"] - f["exchange_ts"])
-        if write() is False:
+        if kind == "book":
+            ok = w.write_orderbook_arrays(
+                f["exchange"], f["symbol"], f["bids"], f["asks"], f["receipt"], f["exchange_ts"]
+            )
+        else:
+            ok = w.write_bbo(
+                f["exchange"], f["symbol"], f["bid"], f["bid_size"], f["ask"], f["ask_size"],
+                f["exchange_ts"], f["receipt"],
+            )  # fmt: skip
+        if ok is False:
             st.skipped += 1
         else:
             st.rows += 1
@@ -63,11 +63,8 @@ class Sink(asyncio.Protocol):
 async def amain(path):
     from src.questdb_writer import QuestDBWriter
 
-    host = os.environ.get("QUESTDB_HOST") or (
-        "questdb" if os.environ.get("IS_DOCKER") else "127.0.0.1"
-    )
     name = f"{os.environ.get('INGEST_NAME') or socket.gethostname()}-books"
-    writer = QuestDBWriter(host=host, sender_id="ingest-books")
+    writer = QuestDBWriter(sender_id="ingest-books")
     stats = Stats(name, "all", 0, writer, interval=float(os.environ.get("STATS_SECONDS", 10)))
     loop = asyncio.get_running_loop()
     tmp = f"{path}.{os.getpid()}"
