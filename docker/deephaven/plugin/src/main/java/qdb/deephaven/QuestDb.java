@@ -104,7 +104,7 @@ public final class QuestDb {
         return BlinkTableTools.blinkToAppendOnly(subscription(host, port, table, snapshot, 0, where, true).table());
     }
 
-    /** {@code column IN ('v1','v2',...)} with quotes escaped, for the {@code where} arguments */
+    /** {@code "column" IN ('v1','v2',...)} with quotes escaped, for the {@code where} arguments */
     public static String symbolFilter(String column, String... values) {
         StringBuilder sb = new StringBuilder("\"").append(column.replace("\"", "\"\"")).append("\" IN (");
         for (int i = 0; i < values.length; i++) {

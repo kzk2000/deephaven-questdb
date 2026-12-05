@@ -36,8 +36,8 @@ sees the table through Barrage, whose minimum update interval is 100 ms in compo
   call (a re-run gets its snapshot rows instead of an empty table; the old one runs until Deephaven releases
   its table). A subscription removes itself from the registry when it closes, so a closed one is never
   handed out again. `QuestDb.close(table)` closes every subscription of a table, `closeAll()` every one.
-  It reconnects by itself: it resubscribes
-  `SINCE max(ts) - 5 s` and drops re-sent rows it already delivered (row hashes), so the table is exact across reconnects.
+- **Reconnects by itself**: a subscription resubscribes `SINCE max(ts) - 5 s` and drops re-sent rows it
+  already delivered (row hashes), so the table is exact across reconnects.
 - **Schema check on every (re)subscribe.** The first batch of each connection (with or without rows) is
   matched against the table's definition by column name and type: an added column is ignored and the rest
   resumes exactly (a column added by ALTER used to shift the column indexes and misread the batch); a
@@ -45,7 +45,8 @@ sees the table through Barrage, whose minimum update interval is 100 ms in compo
   table` in `lastProblem` and the log.
 - **Stall watchdog.** A stream silent for `-Dqdb.stall.seconds` (default 30; 0 disables) is cancelled and
   resubscribed (hub stuck, half-open socket). Counters: `stalls`, `resubscribes`, `lastProblem`,
-  `millisSinceLastBatch()`; `qdb_java.stats()` returns them per subscription.
+  `millisSinceLastBatch()` are fields / methods of `QuestDbSubscription`; `qdb_java.stats()` prints
+  rows, batches, resubscribes and skippedOnResume per subscription.
 - **Retries** back off 1, 2, 4, 8 s and stay at 8 s (`QuestDbSubscription.java`); the log gets an error line
   every 2^n consecutive failures from 16 (16, 32, 64, ...), otherwise a warning per failure.
 - Types: numeric, bool, char, timestamps (as Instant), symbol and varchar (as String), DOUBLE[] / DOUBLE[][] (as double[] / double[][]). Other types arrive as text.

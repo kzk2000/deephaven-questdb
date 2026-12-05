@@ -8,7 +8,7 @@ QuestDB push subscriptions as Deephaven tables, ingested in Java (qdb-deephaven 
     btc = push_table("bbo", symbols=["BTC-USD", "BTC-USDT"])   # only these symbols (filtered in QuestDB)
 
 No Python on the data path: the plugin's Java thread decodes QWP batches into Deephaven chunks
-and asks the update graph for an immediate cycle, so rows tick ~1 ms after QuestDB pushes them
+and asks the update graph for an immediate cycle, so rows tick a few ms after QuestDB pushes them
 (independent of PeriodicUpdateGraph.targetCycleDurationMillis). QuestDB's DEDUP has already
 dropped exact re-sends; updates arrive as new rows (qdb_op = 1): use last_by(keys).
 """

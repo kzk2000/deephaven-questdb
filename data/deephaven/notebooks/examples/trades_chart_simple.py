@@ -1,14 +1,10 @@
 """
-Simple TradingView-Style Data Display for Deephaven
-
-This demonstrates live trade data visualization using Deephaven's native components.
-For full TradingView Lightweight Charts integration, a custom JS plugin is required.
+Simple interactive trades viewer with Deephaven's native ui components (no charts): symbol and
+exchange filters, window size, summary statistics, over a static snapshot of the last 5000
+trades (qdb.get_trades). For candles and live ticks see ../trades_chart_live.py.
 
 Usage:
     exec(open('/data/storage/notebooks/examples/trades_chart_simple.py').read())
-
-Author: Claude Code
-Version: 1.0 (Working Demo)
 """
 
 import deephaven.ui as ui
@@ -22,23 +18,21 @@ from qdb import get_trades
 DEFAULT_SYMBOL = "BTC-USD"
 DEFAULT_WINDOW_ROWS = 1000
 
-EXCHANGE_COLORS = {"Coinbase": "#0088CC", "Bitstamp": "#00AA44", "Kraken": "#FF6600"}
-
 # =============================================================================
-# Working Interactive Component
+# Interactive component
 # =============================================================================
 
 
 @ui.component
 def live_trades_viewer():
     """
-    Live trades viewer using Deephaven native components.
+    Trades viewer (static snapshot) using Deephaven native components.
 
     Features:
     - Symbol selector
     - Exchange filters
     - Window size control
-    - Live updating table
+    - Filtered table
     - Summary statistics
     """
 
@@ -202,16 +196,7 @@ def live_trades_viewer():
 # Create Component
 # =============================================================================
 
-# Create the live viewer
+# Create the viewer
 viewer = live_trades_viewer()
 
-print("[OK] Static trades viewer created!")
-print("   - Variable: 'viewer'")
-print("   - Features: Symbol selector, exchange toggles, window size control")
-print("   - Data: Last 5000 trades from QuestDB (static snapshot)")
-print("")
-print("[NOTE] This version uses static tables from qdb.get_trades()")
-print("   - Testing if standard Deephaven tables work with ui.table()")
-print("   - If this works, we know the issue is with create_live_table() custom backend")
-print("")
-print("[INFO] This demo uses Deephaven's native table component")
+print("[OK] Static trades viewer created: variable 'viewer' (last 5000 trades from QuestDB)")

@@ -1,3 +1,9 @@
+"""Static QuestDB snapshots as Deephaven tables: run_query, get_trades, get_candles, get_orderbooks.
+
+Live tables are in qdb_backend / qdb_java / qdb_feed. get_engine() serves only the transport="pg"
+path of qdb_backend; get_connection() only the transport="pg" path of run_query.
+"""
+
 import threading
 
 import deephaven.arrow as dhpa
@@ -59,7 +65,7 @@ def to_table(arrow_table):
 _CONNECTORX_STRING = "redshift://admin:quest@questdb:8812/qdb"
 _POSTGRES_STRING = "postgresql+psycopg2://admin:quest@questdb:8812/qdb"
 
-# Lazy-initialized SQLAlchemy engine for qdb_backend.py
+# Lazy-initialized SQLAlchemy engine (see get_engine)
 _engine = None
 
 
@@ -72,8 +78,8 @@ def get_connection():
 
 def get_engine():
     """
-    Returns a SQLAlchemy engine for qdb_backend.py.
-    Used by live notebooks (trades_live_via_questdb_wal.py, etc).
+    Returns a SQLAlchemy engine (Postgres wire) for qdb_backend.py's transport="pg" source.
+    The default QWP transport does not use it.
 
     Creates engine lazily on first call.
     """
@@ -176,7 +182,7 @@ def get_orderbooks(last_n=1000, verbose=False):
     """
     Get orderbook snapshots from QuestDB.
     Uses orderbooks_1s view (1-second sampled data, kept after the raw
-    orderbooks table expires via its 1 hour TTL).
+    orderbooks table expires via its 1 hour TTL; the view's own TTL is 3 days).
 
     Args:
         last_n: Number of most recent snapshots to fetch

@@ -1,19 +1,18 @@
 """
-Deephaven notebook: Real-time Orderbooks from QuestDB
+Deephaven notebook: static Orderbooks snapshot from QuestDB
 
-This notebook reads orderbook data from QuestDB materialized view
-(1-second snapshots) and creates Deephaven tables for analysis.
+This notebook reads orderbook data from the QuestDB materialized view
+orderbooks_1s (1-second snapshots) and creates Deephaven tables for analysis.
 
 Data source: orderbooks_1s (materialized view with 1s sampling)
 
 Tables created:
-- orderbooks_static: Full orderbook snapshots with 2D arrays (1-second resolution,
+- orderbooks_static: orderbook snapshots with price and size arrays (1-second resolution,
   static snapshot; the live table is 'orderbooks')
 - orderbooks_btc: Bitcoin orderbooks only
-- orderbooks_latest: Latest snapshot per exchange/symbol
 
-Note: Uses JPY to convert Python lists to Java Double[][] arrays
-Each orderbook has bids/asks as 2D arrays: [[prices...], [volumes...]]
+qdb.get_orderbooks splits the stored bids/asks (2D arrays [[prices...], [sizes...]]) into the
+columns bid_prices, bid_sizes, ask_prices, ask_sizes.
 """
 
 import importlib

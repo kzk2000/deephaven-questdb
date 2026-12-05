@@ -7,7 +7,7 @@ QuestDB backend for Deephaven's TableDataService: QuestDB keeps the data, Deepha
 
 How rows stay correct. TableDataService addresses rows by position and fetches each column
 lazily, at different moments, and may re-read pages later; the size it is told may only grow.
-QuestDB orders rows by their (exchange) timestamp, so a row that arrives late is inserted in the
+QuestDB orders rows by their designated timestamp, so a row that arrives late is inserted in the
 middle and shifts every later position: with plain `ORDER BY timestamp LIMIT lo,hi` paging,
 0.9% of live rows had columns glued from different rows. So the table exposes only a *settled
 prefix* (see qdb_prefix.py):
@@ -47,11 +47,13 @@ from deephaven.liveness_scope import LivenessScope
 DEFAULT_ORDER_BY_COL = "timestamp"
 DEFAULT_PAGE_SIZE = 64_000
 DEFAULT_TRANSPORT = "qwp"
-# How far the watermark trails min(max(timestamp), now). `timestamp` is the time cryptofeed
-# received the row (the exchange's own time is exchange_timestamp), so a row commits within
-# one client flush interval (QUESTDB_AUTO_FLUSH_MS, 50 ms) plus WAL apply of it: measured on
-# the live feeds the latest row was 0.096 s behind max(timestamp) (trades and orderbooks, 5 min,
-# 8.5k and 40k rows). Tables stamped with the exchange time instead need ~3 s (1-2 s tails).
+# How far the watermark trails min(max(timestamp), now). The designated `timestamp` is when the
+# row reached us, not the exchange's time (exchange_timestamp): cryptofeed's receipt time for
+# trades, QuestDB's own receipt time of the frame for orderbooks and bbo. A row therefore commits
+# within one client flush interval (QUESTDB_AUTO_FLUSH_MS, 50 ms) plus WAL apply of its
+# timestamp. Measured on the live feeds with client-side stamps (before orderbooks moved to
+# server stamps): the latest row was 0.096 s behind max(timestamp), trades and orderbooks, 5 min,
+# 8.5k and 40k rows. A table stamped with the exchange time instead needs ~3 s (1-2 s tails).
 DEFAULT_SETTLE_SECONDS = 0.3
 POLL_SECONDS = 0.05
 

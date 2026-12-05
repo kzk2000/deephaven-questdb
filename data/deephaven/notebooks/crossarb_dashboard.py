@@ -28,7 +28,7 @@ reach Deephaven ~ms after the commit) instead of a polled feed (0.25 s+) or the 
 addressed TableDataService table (~0.4 s). Only the best level is needed, so the book arrays
 are reduced to scalars at once and Deephaven keeps small state:
     push (blink, snapshot 2 m)  ->  best bid/ask view  ->  last_by(exchange, symbol)   ~20 rows
-    (orderbooks and bbo each; per key the row with the newest `timestamp` wins)
+    (orderbooks and bbo merged; per key the row with the newest receipt time wins)
     latest x latest on symbol   ->  every ordered pair                                  ~50 rows
     pairs sampled every 0.2 s   ->  the live matrix / ladder / pairs tables (fees, staleness
                                      and threshold are applied per sample, so editing them is
@@ -177,7 +177,7 @@ with _ca_persist.open():
         _ca_registry["base_hash"] = _ca_lib_hash
 ca_latest_base = _ca_registry["latest_base"]
 
-# keep only the linear perps of the four venues and rename them to (underlying, venue label)
+# keep only the linear perps of the five venues and rename them to (underlying, venue label)
 # (crossarb_lib.perp_membership is the definition; this join table is built from it)
 with _ca_persist.open():
     if "latest_ext" not in _ca_registry or _ca_registry.get("ext_lib_hash") != _ca_lib_hash:

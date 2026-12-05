@@ -1,5 +1,5 @@
 """
-Deephaven notebook: Real-time Trades from QuestDB
+Deephaven notebook: static Trades snapshot from QuestDB
 
 This notebook reads trade data from QuestDB and creates Deephaven tables
 for analysis and visualization.

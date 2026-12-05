@@ -2,7 +2,7 @@
 Client recovery: the Deephaven subscription must resubscribe and resume after QuestDB ends the
 stream (ALTER here), without loss or duplicates, and the stats must show it.
 
-Also checks the registry (M4) and the schema check on resubscribe (M5):
+Also checks the subscription registry and the schema check on resubscribe:
   * `QuestDb.blink` calls share one live subscription; `QuestDb.ring` / `appendOnly` start their own, so a
     re-run gets its snapshot rows; a closed subscription is dropped from the registry and the next call
     starts a new one
@@ -76,10 +76,10 @@ assert row[0]["S"] == sum(range(900)), f"values misread after ALTER ADD COLUMN: 
 s.run_script(
     "assert sub_resume.resubscribes.get() >= 1 and sub_resume.lastProblem is None, str(sub_resume.lastProblem)"
 )
-print("M5 add column: exact, resubscribes counted")
+print("add column: exact, resubscribes counted")
 
 
-# ---- M4: registry. blink shares; ring / appendOnly start their own subscription (snapshot on a re-run);
+# ---- registry. blink shares; ring / appendOnly start their own subscription (snapshot on a re-run);
 # a closed subscription leaves the registry
 def wait_rows(var, n, what):
     """poll from the client: the update graph does not cycle while a script runs"""
@@ -112,11 +112,11 @@ s.run_script(
     f"assert Q.close('{T}') == 0\n"
     "del r1, r2, b1, b2, s1, s2"
 )
-print("M4 registry: blink shared, ring re-run gets the snapshot, closed ones are dropped")
+print("registry: blink shared, ring re-run gets the snapshot, closed ones are dropped")
 s.run_script("sub_resume.close()\ndel t_resume_n\ndel t_resume\ndel sub_resume")
 sql(f"drop table {T}")
 
-# ---- M5: ALTER DROP COLUMN: the resubscribe must say so, not misread the batch
+# ---- ALTER DROP COLUMN: the resubscribe must say so, not misread the batch
 T2 = "test_dh_resume2"
 sql(f"drop table if exists {T2}")
 sql(
@@ -139,7 +139,7 @@ for _ in range(30):
         time.sleep(1)
 else:
     raise AssertionError("ALTER DROP COLUMN was not reported by the subscription")
-print("M5 drop column: reported as a schema problem")
+print("drop column: reported as a schema problem")
 s.run_script("sub_drop.close()\ndel sub_drop")
 sql(f"drop table {T2}")
 print("OK")
