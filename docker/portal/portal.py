@@ -255,10 +255,10 @@ class ProxyUsers:
 
     def observe(self, name, groups):
         st = self.state.setdefault(name, {})
-        changed = st.get("groups") != groups
+        old = st.get("groups")  # None on a first sign-in: no earlier groups, nothing to revoke
         st["groups"] = groups
         st["last_seen"] = time.time()
-        return changed
+        return old != groups, old
 
     def get(self, name):
         st = self.state.get(name)
@@ -782,8 +782,9 @@ class Handler(BaseHTTPRequestHandler):
         if not NAME_RE.match(name) or name in RESERVED or name.startswith("app-"):
             return None, f"The user name {name!r} cannot be used here (lower case letters, digits, _ . -)."
         groups = self.app.users.map_groups((self.headers.get("X-Auth-Request-Groups") or "").split(","))
-        if self.app.users.observe(name, groups):
-            self.app.groups_changed(name)
+        changed, old = self.app.users.observe(name, groups)
+        if changed:
+            self.app.groups_changed(name, old)
         if groups and self.app.apps is not None:
             self.app.apps.unblock(name)
         if not groups:
@@ -1220,9 +1221,11 @@ You can revoke it at any time on the <a href="/connect">Connect Claude</a> page.
         user = self._query().get("user", "")
         if not NAME_RE.match(user):
             return self._send(400, b"bad user", "text/plain")
-        n, napps = self.app.offboard(user)
-        return self._send(200, f"{user}: {n} Claude grant(s) revoked, {napps} app(s) stopped, server stopped\n".encode(),
-                          "text/plain")
+        n, napps, failures = self.app.offboard(user)
+        msg = f"{user}: {n} Claude grant(s) revoked, {napps} app(s) stopped, server stopped\n"
+        if failures:
+            msg += "app key rotation failed (those apps may still accept old keys): " + "; ".join(failures) + "\n"
+        return self._send(200, msg.encode(), "text/plain")
 
     def _home(self, user):
         u = self.app.users.get(user)
@@ -1310,18 +1313,29 @@ class App:
         self.mcp = mcpserver.McpServer(self, lambda user: chat_mod.guide(self, user))
 
     def offboard(self, user):
-        """The user left: revoke every Claude grant, forget their groups, stop their server."""
+        """The user left: revoke every Claude grant, forget their groups, stop their server.
+        Returns (grants revoked, apps stopped, app rotation failures); the server always stops."""
         n = self.oauth.revoke_user(user)
         st = self.servers.state.get(user)
+        old = list(st.get("groups") or []) if st is not None else []
+        if not old:
+            u = self.users.get(user)
+            old = list(u.groups) if u is not None else []
         if st is not None and self.cfg.auth == "proxy":
             st["groups"] = []
         try:
             self.executor.reset(user)
         except Exception:
             pass
-        napps = self.apps.offboard(user) if self.apps is not None else 0
-        self.servers.stop(user)
-        return n, napps
+        napps, failures = 0, []
+        try:
+            if self.apps is not None:
+                napps, failures = self.apps.offboard(user, old)
+        except Exception as e:
+            failures.append(str(e))
+        finally:
+            self.servers.stop(user)
+        return n, napps, failures
 
     def mcp_user_ok(self, user):
         """MCP calls act with the groups seen at the user's last portal sign-in; refuse when that is old
@@ -1333,16 +1347,20 @@ class App:
         seen = (self.servers.state.get(user) or {}).get("last_seen") or 0
         return time.time() - seen < self.cfg.mcp_stale_days * 86400
 
-    def groups_changed(self, user):
-        """The IdP changed a user's groups: a running server gets a token with the new ones now."""
+    def groups_changed(self, user, old_groups=None):
+        """The IdP changed a user's groups: apps they lost access to get new keys (in the background; a
+        first sign-in, old_groups None, revokes nothing) and a running server gets a token with the new ones."""
         if self.apps is not None:
-            self.apps.revoke_viewer_sessions(user)
-        u = self.users.get(user)
-        c = self.docker.inspect(self.servers.name(user))
-        if u is not None and c is not None and c["State"].get("Running"):
-            with self.servers.lock(user):
-                self.servers.push_token(u)
-            print(f"{user}: groups now {u.groups}, token re-issued", flush=True)
+            self.apps.groups_changed(user, old_groups)
+        try:
+            u = self.users.get(user)
+            c = self.docker.inspect(self.servers.name(user))
+            if u is not None and c is not None and c["State"].get("Running"):
+                with self.servers.lock(user):
+                    self.servers.push_token(u)
+                print(f"{user}: groups now {u.groups}, token re-issued", flush=True)
+        except Exception as e:  # never fail the sign-in; the sweep refreshes tokens anyway
+            print(f"{user}: token re-issue failed: {e}", flush=True)
 
     def authenticate(self, user, password, ip):
         key = (user, ip)

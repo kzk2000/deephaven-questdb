@@ -171,10 +171,14 @@ A user (or Claude, `app_publish`) publishes a notebook as an always-on app; view
   `PORTAL_APPS_STALE_DAYS` (30); it restarts at the owner's next sign-in. Choose viewers accordingly: they
   see what the owner's grants allow the app to show.
 - Changing the viewer list stops/redeploys a running app with a new shared key.
-  Group changes and offboarding rotate the keys of other running apps too, because
-  old keys are not tracked per recipient. Expect a brief interruption; a failed
-  redeployment leaves the stopped app stopped. These paths have focused unit
-  coverage; full runtime revocation testing remains outstanding.
+  A group change rotates only the apps whose viewer access that user lost (viewable under the old groups,
+  not under the new; previews and the user's own apps excluded); a first sign-in, or gaining groups,
+  rotates nothing. Offboarding rotates every app the user could view. Issued keys are not tracked per
+  recipient, hence the rotation. Group-change rotation runs in a background thread (marked `rotate_pending`
+  in `apps.json`, so the sweep finishes it after a restart or a failed stop) and never fails the sign-in;
+  offboarding rotates synchronously, always stops the user's server and reports failed rotations. A failed
+  redeployment leaves the app stopped. Unit tests cover this; full runtime revocation testing remains
+  outstanding.
 - From another user's notebook: `from qdb_apps import published; t = published("btc-desk", "positions")`
   (Barrage subscription; the portal's `/internal/apps/connect` checks the caller's server token and the
   viewer list). Tables only; figures and ui components are opened from the app page.

@@ -73,9 +73,34 @@ def context(app, user, widget, notebook=''):
             'include': app.apps._version(previous, previous['current']).get('include', []) if previous else []}
 
 
+def _text(body, key, default=''):
+    value = body.get(key, default)
+    if value is None:
+        return default
+    if not isinstance(value, str):
+        raise tools.ToolError(f'"{key}" must be a string.')
+    return value
+
+
+def _checked(body):
+    if not isinstance(body, dict):
+        raise tools.ToolError('The request body must be a JSON object.')
+    for key in ('name', 'widget', 'source_hash', 'notebook', 'title', 'id'):
+        _text(body, key)
+    viewers = body.get('viewers', '')
+    if viewers is not None and not isinstance(viewers, str) and not (
+            isinstance(viewers, list) and all(isinstance(v, str) for v in viewers)):
+        raise tools.ToolError('"viewers" must be a string or a list of strings.')
+    include = body.get('include')
+    if include is not None and not (isinstance(include, list) and all(isinstance(p, str) for p in include)):
+        raise tools.ToolError('"include" must be a list of file path strings.')
+    return body
+
+
 def prepare(app, user, body):
     if not can_publish(app, user):
         raise tools.ToolError('Publishing is not enabled for your account.')
+    body = _checked(body)
     name = body.get('name', '')
     if not apps_mod.APP_RE.fullmatch(name):
         raise tools.ToolError('Use an app name of 3–32 lowercase letters, digits, or hyphens, starting with a letter.')
@@ -192,7 +217,7 @@ def post(h, path, user):
         h._json(403, {'error': 'Request not allowed'})
         return True
     try:
-        body = h._body_json()
+        body = _checked(h._body_json())
         if path == '/api/publish/prepare':
             h._json(200, prepare(h.app, user, body))
         elif path == '/api/publish/promote':

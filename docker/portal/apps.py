@@ -136,6 +136,8 @@ class Apps:
         self.dir = cfg.apps_dir
         self.path = os.path.join(self.dir, "apps.json")
         self.lock = threading.RLock()
+        self._wake = threading.Event()
+        self._worker = None
         self.db = self._load()
         self._status_cache = {}
 
@@ -294,7 +296,16 @@ class Apps:
             a["versions"] = a["versions"][-KEEP_VERSIONS:]
             self.db[name] = a
             self._save()
-        self.deploy(name)
+        try:
+            self.deploy(name)
+        except Exception:
+            if _preview_for is not None:
+                # A preview that never started must not hold a quota slot or keep a container around.
+                try:
+                    self.delete(name)
+                except Exception as e:
+                    print(f"app {name}: preview cleanup failed: {e}", flush=True)
+            raise
         return self.db[name]
 
     def _version(self, a, n):
@@ -411,6 +422,7 @@ class Apps:
             a["desired"] = "running"
             a["deployed"] = time.time()
             a.pop("stopped_reason", None)
+            a.pop("rotate_pending", None)  # a fresh key was just issued
             self._status_cache.pop(name, None)
             self._save()
             print(f"app {name}: v{v['n']} started for {u.name} ({mem >> 20} MiB, {cpus:g} cpu)", flush=True)
@@ -470,18 +482,95 @@ class Apps:
         self.stop(name, "viewer access changed")
         self.deploy(name)
 
-    def revoke_viewer_sessions(self, user):
-        # Previously issued keys are not tracked per recipient. Rotate all other
-        # running apps when group membership changes or a user is offboarded.
+    # Viewers know the shared key, and issued keys are not tracked per recipient. When a user
+    # loses viewer access (group change) or leaves, the keys of the apps they could view are
+    # rotated. Rotation is best-effort and never raises into a request; an app whose redeploy
+    # fails stays stopped.
+    def _viewer_match(self, a, user, groups):
+        if a.get("preview"):
+            return False
+        if "admin" in groups:
+            return True
+        return any(v == "all" or v == f"user:{user}" or (v.startswith("group:") and v[6:] in groups)
+                   for v in a.get("viewers", []))
+
+    def viewable_under(self, user, groups):
+        """Names of running, published apps owned by others that `user` could view with `groups`."""
+        if not groups:
+            return []
+        return [n for n, a in self.db.items()
+                if a["owner"] != user and not a.get("preview") and a.get("desired") == "running"
+                and self._viewer_match(a, user, groups)]
+
+    def lost_access(self, user, old_groups):
+        """Apps the user could view under old_groups but cannot under their current groups."""
+        u = self.app.users.get(user)
+        now = list(u.groups) if u is not None else []
+        return [n for n in self.viewable_under(user, old_groups) if not self._viewer_match(self.db[n], user, now)]
+
+    def rotate_now(self, names):
+        """Rotate each app; returns failure strings, never raises."""
         failures = []
-        for name, a in list(self.db.items()):
-            if a["owner"] != user and a.get("desired") == "running":
-                try:
-                    self._rotate_key(name)
-                except Exception as e:
-                    failures.append(f"{name}: {e}")
-        if failures:
-            raise ToolError("app key rotation failed: " + "; ".join(failures))
+        for name in names:
+            try:
+                self._rotate_one(name)
+            except Exception as e:
+                failures.append(f"{name}: {e}")
+                print(f"app {name}: key rotation failed: {e}", flush=True)
+        return failures
+
+    def _rotate_one(self, name):
+        with self.lock:
+            a = self.db.get(name)
+            if a is None or a.get("preview") or a.get("desired") != "running":
+                if a is not None and a.pop("rotate_pending", None):
+                    self._save()
+                return
+        self.stop(name, "viewer access changed")  # the old key dies here; a failure keeps it pending
+        with self.lock:
+            if name in self.db and self.db[name].pop("rotate_pending", None):
+                self._save()
+        self.deploy(name)
+
+    def queue_rotation(self, names):
+        """Mark apps for rotation (persisted, so a restart or the sweep finishes it) and wake the worker."""
+        names = [n for n in names if n in self.db]
+        if not names:
+            return
+        with self.lock:
+            for n in names:
+                self.db[n]["rotate_pending"] = True
+            self._save()
+        self._wake.set()
+        with self.lock:
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(target=self._rotation_loop, daemon=True, name="app-rotation")
+                self._worker.start()
+
+    def drain_rotations(self):
+        names = [n for n, a in list(self.db.items()) if a.get("rotate_pending")]
+        return self.rotate_now(names)
+
+    def _rotation_loop(self):
+        while True:
+            self._wake.wait(30)
+            self._wake.clear()
+            try:
+                self.drain_rotations()
+            except Exception as e:
+                print(f"app rotation: {e}", flush=True)
+
+    def groups_changed(self, user, old_groups):
+        """A user's groups changed. old_groups None = first sign-in: nothing to revoke."""
+        if old_groups is None:
+            return []
+        try:
+            lost = self.lost_access(user, old_groups)
+            self.queue_rotation(lost)
+            return lost
+        except Exception as e:
+            print(f"app rotation for {user}: {e}", flush=True)
+            return []
 
     # ---------------------------------------------------------------- status & logs
     def status(self, name):
@@ -547,6 +636,7 @@ class Apps:
     def sweep(self):
         """Keep desired-running apps running with fresh tokens; stop apps whose owner lost access."""
         now = time.time()
+        self.drain_rotations()
         for name, a in list(self.db.items()):
             try:
                 if a.get("preview") and now > a.get("expires", 0):
@@ -592,14 +682,24 @@ class Apps:
                 except Exception as e:
                     print(f"app {name}: restart failed: {e}", flush=True)
 
-    def offboard(self, user):
-        n = 0
+    def offboard(self, user, groups=None):
+        """Stop the user's apps and rotate the keys of apps they could view (groups as they were before
+        offboarding; unknown groups rotate every other running app). Returns (stopped, failures)."""
+        n, failures = 0, []
         for name, a in list(self.db.items()):
             if a["owner"] == user:
-                self.stop(name, "the owner was offboarded", desired="blocked")
-                n += 1
-        self.revoke_viewer_sessions(user)
-        return n
+                try:
+                    self.stop(name, "the owner was offboarded", desired="blocked")
+                    n += 1
+                except Exception as e:
+                    failures.append(f"{name}: {e}")
+        if groups:
+            names = self.viewable_under(user, groups)
+        else:
+            names = [m for m, a in self.db.items() if a["owner"] != user and not a.get("preview")
+                     and a.get("desired") == "running"]
+        failures += self.rotate_now(names)
+        return n, failures
 
     # ---------------------------------------------------------------- views
     def summary(self, user, name):

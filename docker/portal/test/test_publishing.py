@@ -54,6 +54,28 @@ class PublishingTest(unittest.TestCase):
         self.assertEqual(out['version'], 1)
         self.assertNotIn(draft, self.app.apps.db)
 
+    def test_failed_preview_deploy_is_not_stranded(self):
+        real_delete = apps.Apps.delete.__get__(self.app.apps)
+        self.app.apps.delete = Mock(side_effect=real_delete)
+        self.app.docker.call = Mock()
+        self.app.apps.deploy = Mock(side_effect=RuntimeError('docker down'))
+        for _ in range(3):  # more attempts than the two-preview cap
+            with self.assertRaises(RuntimeError):
+                publishing.prepare(self.app, 'alice', self.body)
+        self.assertEqual([n for n, a in self.app.apps.db.items() if a.get('preview')], [])
+        self.assertEqual(self.app.apps.delete.call_count, 3)
+
+    def test_malformed_post_bodies_return_400(self):
+        sent = []
+        for body in ([], 'text', 5, {'include': 'helper.py'}, {'include': [1]}, {'name': 7},
+                     {'viewers': {'a': 1}}, {'notebook': ['x']}):
+            h = SimpleNamespace(headers={'X-Qdb-Publish': '1'}, app=self.app, _body_json=lambda body=body: body,
+                                _json=lambda code, payload: sent.append((code, payload)))
+            self.assertTrue(publishing.post(h, '/api/publish/prepare', 'alice'))
+        self.assertEqual([c for c, _ in sent], [400] * 8)
+        self.assertIn('include', sent[3][1]['error'])
+        self.assertIn('JSON object', sent[0][1]['error'])
+
     def test_failed_preview_never_promotes(self):
         draft = publishing.prepare(self.app, 'alice', self.body)['id']
         self.app.apps.status.return_value = {'state': 'error', 'error': 'broken notebook'}
