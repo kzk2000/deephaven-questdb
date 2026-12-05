@@ -271,6 +271,26 @@ def pair_columns_expr(stale_s: float, threshold: float, fees: dict) -> list:
     ]
 
 
+def pair_columns_dyn(default_fee: float = FALLBACK_FEE_BPS) -> list:
+    """Like `pair_columns_expr`, but fees, staleness and threshold are read from columns of the
+    row instead of being baked into the formulas: the table must carry FeeBuyJ / FeeSellJ (null
+    for a venue without a fee), StaleS and ThrBps, joined from a small live parameter table. A
+    parameter edit then only updates that table; no derived table or chart is rebuilt."""
+    d = repr(float(default_fee))
+    out = []
+    for c in pair_columns_expr(0.0, 0.0, {}):
+        if c.startswith("FeeBuy ="):
+            c = f"FeeBuy = isNull(FeeBuyJ) ? {d} : FeeBuyJ"
+        elif c.startswith("FeeSell ="):
+            c = f"FeeSell = isNull(FeeSellJ) ? {d} : FeeSellJ"
+        elif c.startswith("Stale ="):
+            c = "Stale = Age > StaleS"
+        elif c.startswith("Open ="):
+            c = "Open = !Stale && NetBps > ThrBps && Size > 0"
+        out.append(c)
+    return out
+
+
 # =============================================================================
 # Opportunity episodes
 # =============================================================================

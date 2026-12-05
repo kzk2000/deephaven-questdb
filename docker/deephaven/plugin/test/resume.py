@@ -23,12 +23,12 @@ def sql(q):
 
 
 def send(sock, lo, hi):
-    sock.sendall("".join(f"{T},k=a seq={i}i {time.time_ns()}\n" for i in range(lo, hi)).encode())
+    sock.sendall("".join(f"{T},grp=a seq={i}i {time.time_ns()}\n" for i in range(lo, hi)).encode())
     time.sleep(0.5)
 
 
 sql(f"drop table if exists {T}")
-sql(f"create table {T} (ts timestamp_ns, k symbol, seq long) timestamp(ts) partition by HOUR WAL")
+sql(f"create table {T} (ts timestamp_ns, grp symbol, seq long) timestamp(ts) partition by HOUR WAL")
 s = Session(host="localhost", port=10000)
 s.run_script(
     "import jpy\n"

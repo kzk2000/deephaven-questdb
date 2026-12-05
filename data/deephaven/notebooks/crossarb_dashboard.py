@@ -242,6 +242,30 @@ with _ca_persist.open():
         _ca_registry["engine"] = (_ca_lib_hash, CaEngine(ca_lib, ca_latest))
 ca_engine = _ca_registry["engine"][1]
 
+# Live parameters (fees per venue, stale-after, threshold) are rows of two tiny tables that the
+# pair formulas join against, so editing a parameter updates ~7 rows and recomputes the sampled
+# edge columns in place: no derived table, sampler or chart figure is rebuilt. The writers persist
+# across re-runs (the last edit by any browser tab wins, like the episode tracker).
+with _ca_persist.open():
+    if "params" not in _ca_registry:
+        _fw = DynamicTableWriter({"Venue": dtypes.string, "Fee": dtypes.double})
+        _ow = DynamicTableWriter(
+            {"K": dtypes.int32, "StaleS": dtypes.double, "ThrBps": dtypes.double}
+        )
+        for _v, _f in ca_lib.preset_fees(ca_lib.DEFAULT_PRESET, list(ca_lib.PERP_LABELS)).items():
+            _fw.write_row(_v, float(_f))
+        _ow.write_row(1, CA_DEFAULT_STALE_S, CA_DEFAULT_THRESHOLD_BPS)
+        _ca_registry["params"] = (_fw, _ow)
+ca_fee_writer, ca_opt_writer = _ca_registry["params"]
+
+
+def ca_write_params(fees, stale_s, threshold_bps):
+    """Publish the parameters to the formulas (visible within one update cycle, ~0.25 s)."""
+    for venue, fee in fees.items():
+        ca_fee_writer.write_row(str(venue), float(fee))
+    ca_opt_writer.write_row(1, float(stale_s), float(threshold_bps))
+
+
 # =============================================================================
 # Derived tables (rebuilt on every run, released with ca_scope)
 # =============================================================================
@@ -295,18 +319,16 @@ with ca_scope.open():
     )
 
 
-def ca_apply(table, fees, stale_s, threshold_bps):
-    """Edge columns for a pairs sample table (fees: {venue label: bps})."""
-    return table.update(ca_lib.pair_columns_expr(stale_s, threshold_bps, fees))
-
-
-def ca_build_all(symbols, fees, stale_s, threshold_bps):
-    """The tables of every underlying for one parameter set. Built together (the expensive
-    shared steps once) and cached by the component, so switching the underlying only picks a
-    different entry: no table, sampler or chart figure is created on a switch."""
-    all_pairs = ca_apply(ca_samples, fees, stale_s, threshold_bps)
-    hist_all = ca_apply(ca_hist_raw, fees, stale_s, threshold_bps).where(["!Stale"])
-    return {s: ca_build(s, all_pairs, hist_all) for s in symbols}
+def ca_apply(table):
+    """Edge columns for a pairs sample table. Fees, staleness and threshold come from the live
+    parameter tables (joined, not baked into the formulas), so the result never needs a rebuild."""
+    return (
+        table.update("K = 1")
+        .natural_join(ca_opts, on=["K"], joins=["StaleS", "ThrBps"])
+        .natural_join(ca_fees, on=["BuyEx = Venue"], joins=["FeeBuyJ = Fee"])
+        .natural_join(ca_fees, on=["SellEx = Venue"], joins=["FeeSellJ = Fee"])
+        .update(ca_lib.pair_columns_dyn())
+    )
 
 
 def ca_build(symbol, all_pairs, hist_all):
@@ -771,6 +793,16 @@ def ca_chart(hist):
     )
 
 
+with ca_scope.open():
+    # parameter tables + every underlying's tables and chart: built once per run of the notebook,
+    # never on a selection or parameter change
+    ca_fees = ca_fee_writer.table.last_by(["Venue"])
+    ca_opts = ca_opt_writer.table.last_by(["K"])
+    _ca_all_pairs = ca_apply(ca_samples)
+    _ca_hist_all = ca_apply(ca_hist_raw).where(["!Stale"])
+    ca_views = {s: ca_build(s, _ca_all_pairs, _ca_hist_all) for s in ca_lib.UNDERLYINGS}
+
+
 # =============================================================================
 # App
 # =============================================================================
@@ -801,25 +833,23 @@ def ca_app():
             set_fees({**fees, venue: float(value)})
 
     fee_key = tuple(sorted((k, round(float(v), 4)) for k, v in fees.items()))
-    ui.use_effect(
-        lambda: ca_engine.set_params(dict(fee_key), stale_s, threshold),
-        [fee_key, stale_s, threshold],
-    )
+    def push_params():
+        ca_write_params(dict(fee_key), stale_s, threshold)  # tables the formulas join against
+        ca_engine.set_params(dict(fee_key), stale_s, threshold)  # the episode tracker, at once
 
-    # all underlyings are built once per parameter set (not per selection): a switch is a lookup
-    built_all = ui.use_memo(
-        lambda: ca_build_all(symbols, dict(fee_key), float(stale_s), float(threshold)),
-        [fee_key, stale_s, threshold],
-    )
-    built = built_all.get(symbol)
+    ui.use_effect(push_params, [fee_key, stale_s, threshold])
+
+    # the tables and figure of every underlying exist once (ca_views): selecting one only swaps
+    # the references; fees / threshold / stale-after are table rows, not table definitions
+    built = ca_views.get(symbol) if symbol else None
     if symbol is None or built is None:
         return ui.view(
             ui.text("Waiting for order book quotes from QuestDB ...", color=CA_MUTED),
             padding="size-300",
         )
     # every component (and the containers of the tables / chart, so the client remounts them
-    # instead of briefly showing the previous underlying's data) is keyed by its parameters
-    key = f"{symbol}|{hash(fee_key)}|{stale_s}|{threshold}"
+    # instead of briefly showing the previous underlying's data) is keyed by the underlying only
+    key = symbol
     sym_venues = ca_lib.venue_order(r["Venue"] for r in venue_rows if r["Symbol"] == symbol)
     n_ven = max(len(sym_venues), 2)
 
@@ -860,9 +890,8 @@ def ca_app():
                 step=0.1,
                 format_options=CA_FMT,
                 min_value=0,
-                width="size-1400",
-                flex_grow=1,
-                max_width="size-2000",
+                width="size-1000",  # values like 2.5: compact, so the row fits at ~1900 px
+                flex="none",
                 key=f"fee-{v}",
             )
             for v in sym_venues

@@ -69,6 +69,14 @@ def test_presets_and_expressions():
     assert "Stale = Age > 2.0" in cols and "Open = !Stale && NetBps > 0.5 && Size > 0" in cols
 
 
+def test_pair_columns_dyn_matches_static_names():
+    static = lib.pair_columns_expr(2.0, 0.5, {"A": 1.0})
+    dyn = lib.pair_columns_dyn()
+    assert [c.split(" =")[0] for c in dyn] == [c.split(" =")[0] for c in static]
+    assert "Stale = Age > StaleS" in dyn and "Open = !Stale && NetBps > ThrBps && Size > 0" in dyn
+    assert "FeeBuy = isNull(FeeBuyJ) ? 2.0 : FeeBuyJ" in dyn
+
+
 def test_formatting():
     assert lib.fmt_bps(1.234) == "+1.23" and lib.fmt_bps(None) == "-"
     assert lib.fmt_usd(-1234.5) == "-$1,234.50" and lib.fmt_usd(3) == "$3.00"
