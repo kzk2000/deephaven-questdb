@@ -3,6 +3,7 @@ Integration tests for SQL query execution via REST API
 """
 
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -67,8 +68,21 @@ def test_init_script_is_idempotent_and_leaves_contract_columns(writer):
     import init_questdb_tables as init
 
     table = writer.trades_table
+
+    def applied():
+        """Wait until the WAL has applied every ALTER: table_columns shows the applied state,
+        so reading it earlier makes init see a stale schema and (rightly) ALTER again."""
+        for _ in range(100):
+            row = writer.execute_sql(
+                f"SELECT writerTxn, sequencerTxn FROM wal_tables() WHERE name = '{table}'"
+            )["dataset"]
+            if row and row[0][0] == row[0][1]:
+                return
+            time.sleep(0.1)
+
     for _ in range(2):
         init.ensure_trades_table("localhost", 9000, table=table)
+        applied()
     columns = {
         row[0]: row[1]
         for row in writer.execute_sql(f"SELECT \"column\", type FROM table_columns('{table}')")[
@@ -83,8 +97,10 @@ def test_init_script_is_idempotent_and_leaves_contract_columns(writer):
     version = lambda: writer.execute_sql(  # noqa: E731
         f"SELECT sequencerTxn FROM wal_tables() WHERE name = '{table}'"
     )["dataset"][0][0]
+    applied()
     before = version()
     init.ensure_trades_table("localhost", 9000, table=table)
+    applied()
     assert version() == before
 
 
