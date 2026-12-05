@@ -189,6 +189,9 @@ Storage policies and cold storage are **off by default**: no table has a policy 
 | `make ps`, `make logs`, `make test` | Base status, logs and health/data checks |
 | `make pytest` | Pinned Python suite; some tests need a running QuestDB |
 | `python -m unittest discover -s docker/portal/test` | Portal tests (37: rotation, preview, publishing, claude) |
+| `make backup` | Consistent copy of `data/questdb` into `backups/questdb-<timestamp>.tar` (gitignored) |
+| `make restore BACKUP=backups/<file>.tar` | Replace `data/questdb` from a backup (asks; `FORCE=1` skips) |
+| `make clean` | Stop the stack and remove its compose volumes (asks; `FORCE=1` skips); `data/questdb` stays |
 | `make cold-up`, `make cold-down` | Base stack with the optional cold-storage overlay |
 
 For a routine image update, use `make build && make up`. **`make rebuild` runs
@@ -200,6 +203,25 @@ also stops custom review deployments. Preview it with
 `python3 -B scripts/stack_down.py --dry-run`. Other checkouts are excluded.
 `make up` still starts the default base deployment; use the original Compose
 project/override arguments to restart a custom deployment.
+
+Backup and restore (`make backup` / `make restore`) use QuestDB's `CHECKPOINT CREATE` /
+`CHECKPOINT RELEASE` around a plain `tar` of `data/questdb`. QuestDB keeps every rewritten
+partition version while a checkpoint is held, so the checkpoint is released as soon as the
+(uncompressed) copy is done (measured: ~1 minute for 2 GB, during which the live write load adds
+~9 GB of partition versions that are purged afterwards and partly end up in the tar; `docker
+compose stop cryptofeed` first gives a lean backup); compress the tar afterwards. Restore stops QuestDB, moves the
+current contents of `data/questdb` aside into `data/questdb/.pre-restore-<timestamp>/` (delete it
+once the restore is verified), unpacks the backup, places QuestDB's `_restore` marker and starts
+QuestDB again; the directory itself is kept (it carries the Dropbox ignore attribute). Rows
+written after the backup are lost.
+
+CI (`.github/workflows/ci.yml`, on push and pull request): `ruff` format and check on
+`docker/cryptofeed`, `docker/portal`, `data/deephaven/notebooks/lib` and `scripts` (not
+`docker/questdb/plugin/test/tier/*`, which has pre-existing errors, nor the other plugin test
+scripts); the cryptofeed unit tests on Python 3.13 with cryptofeed installed (no QuestDB; the
+Binance, Bybit and Coinbase subclass tests run there); the notebook library tests on Python
+3.12; the portal unit tests. Docker base images are pinned as exact tag plus `@sha256` digest
+(the digest is what is pulled); the Maven `questdb-client` jar is checked against a sha256.
 
 ## Verification and documentation
 

@@ -31,3 +31,6 @@ docker/portal/frontend/node_modules/
 docker/portal/frontend/dist/
 docker/portal/frontend/test-results/
 docker/portal/frontend/playwright-report/
+
+# make backup output
+backups/

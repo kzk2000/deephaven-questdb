@@ -3,7 +3,7 @@
 # bash is required for `read -n` and `[[ ]]` in the clean target
 SHELL := /bin/bash
 
-.PHONY: help build build_with_drop up down restart clean rebuild ps logs logs-dh logs-qdb logs-cf test pytest urls format lock-cryptofeed lock-deephaven cold-up cold-down
+.PHONY: help backup restore build build_with_drop up down restart clean rebuild ps logs logs-dh logs-qdb logs-cf test pytest urls format lock-cryptofeed lock-deephaven cold-up cold-down
 
 help:
 	@echo "Deephaven-QuestDB Development Commands"
@@ -18,7 +18,9 @@ help:
 	@echo "Management:"
 	@echo "  make down      - Stop this checkout's running deployments (keep data)"
 	@echo "  make restart   - Restart all services"
-	@echo "  make clean     - Stop and remove all data (destructive!)"
+	@echo "  make clean     - Stop and remove the compose volumes (asks; FORCE=1 skips)"
+	@echo "  make backup    - Consistent copy of data/questdb into backups/ (CHECKPOINT CREATE/RELEASE)"
+	@echo "  make restore BACKUP=backups/<file>.tar - Replace data/questdb from a backup (asks; FORCE=1 skips)"
 	@echo ""
 	@echo "Monitoring:"
 	@echo "  make ps        - Show service status"
@@ -78,6 +80,8 @@ down:
 	python3 -B scripts/stack_down.py
 
 # Clean build and start (recommended for first setup)
+# `down -v` removes the compose named volumes (the cryptofeed spool: rows QuestDB has not yet
+# acknowledged) but not ./data/questdb, which is a bind mount. `make backup` first if in doubt.
 rebuild:
 	@echo "Stopping services..."
 	docker compose down -v
@@ -98,17 +102,67 @@ restart:
 	docker compose down
 	docker compose up -d
 
-# Clean everything (removes data!)
+# Clean everything: stop the stack and remove its compose volumes (`down -v`: the cryptofeed
+# spool, i.e. rows not yet acknowledged by QuestDB). ./data/questdb is a bind mount and stays;
+# `make restore` replaces it. Asks first; FORCE=1 skips the question.
 clean:
-	@echo "WARNING: This will delete all data!"
-	@read -p "Are you sure? [y/N] " -n 1 -r; \
-	echo; \
-	if [[ $$REPLY =~ ^[Yy]$$ ]]; then \
+	@echo "WARNING: this stops all services and removes the compose volumes (unsent ingest spool)."
+	@echo "         data/questdb is kept; run 'make backup' first if you want a copy."
+	@if [ "$(FORCE)" = "1" ]; then ok=1; else read -p "Type 'clean' to continue: " REPLY; [ "$$REPLY" = "clean" ] && ok=1; fi; \
+	if [ "$$ok" = "1" ]; then \
 		docker compose down -v; \
-		echo "✓ All services and data removed"; \
+		echo "✓ All services and volumes removed"; \
 	else \
 		echo "Cancelled"; \
 	fi
+
+# Consistent backup of the running QuestDB: CHECKPOINT CREATE pauses housekeeping (WAL purge,
+# purge of old partition versions) so the files copied meanwhile can be restored, and
+# CHECKPOINT RELEASE always runs. QuestDB keeps every rewritten partition version while the
+# checkpoint is held, so it is held only while tar copies the files, uncompressed (seconds): a
+# checkpoint held ~10 minutes (a slow compressing copy) grew data/questdb from 2 GB to 42 GB
+# under this stack's write load, and even the ~1 minute copy of 2 GB (measured) adds ~9 GB that
+# QuestDB purges again afterwards and tar partly picks up. For a lean backup stop the writers
+# first (docker compose stop cryptofeed). Result: backups/questdb-<timestamp>.tar of data/questdb (incl.
+# .checkpoint); compress it afterwards if wanted (gzip, zstd). QDB_URL and QDB_TOKEN (bearer, if
+# access control is on) override the defaults.
+QDB_URL ?= http://localhost:9000
+backup:
+	@set -e; mkdir -p backups; \
+	out="backups/questdb-$$(date +%Y%m%d-%H%M%S).tar"; \
+	sql() { if [ -n "$$QDB_TOKEN" ]; then curl -fsS -H "Authorization: Bearer $$QDB_TOKEN" -G "$(QDB_URL)/exec" --data-urlencode "query=$$1" >/dev/null; \
+		else curl -fsS -G "$(QDB_URL)/exec" --data-urlencode "query=$$1" >/dev/null; fi; }; \
+	released=0; release() { if [ $$released = 0 ]; then released=1; echo "CHECKPOINT RELEASE"; sql "CHECKPOINT RELEASE"; fi; }; \
+	echo "CHECKPOINT CREATE"; sql "CHECKPOINT CREATE"; trap release EXIT; \
+	rc=0; tar -C data/questdb -cf "$$out.part" . || rc=$$?; \
+	release; \
+	if [ $$rc -gt 1 ]; then echo "tar failed ($$rc)"; exit $$rc; fi; \
+	if [ $$rc = 1 ]; then echo "note: tar saw files change while reading (QuestDB's own non-WAL sys.* tables; WAL tables are covered by the checkpoint)"; fi; \
+	mv "$$out.part" "$$out"; \
+	tar -tf "$$out" >/dev/null; \
+	echo "✓ $$out ($$(du -h "$$out" | cut -f1))"
+
+# Replace the contents of data/questdb with a backup (the directory itself stays: it carries the
+# Dropbox ignore attribute). Stops questdb, moves the current contents aside into
+# data/questdb/.pre-restore-<timestamp>/ (delete it by hand once the restore is verified),
+# extracts the backup, places the _restore marker QuestDB acts on at startup (it uses the
+# .checkpoint inside the backup), starts questdb. Rows written since the backup are not in the
+# restored database. BACKUP=backups/questdb-<timestamp>.tar[.gz] [FORCE=1]
+restore:
+	@set -e; test -n "$(BACKUP)" || { echo "usage: make restore BACKUP=backups/questdb-<timestamp>.tar"; exit 2; }; \
+	test -f "$(BACKUP)" || { echo "no such file: $(BACKUP)"; exit 2; }; \
+	tar -tf "$(BACKUP)" > /dev/null || { echo "$(BACKUP) is not a readable archive"; exit 2; }; \
+	tar -tf "$(BACKUP)" | grep -q '^\./\.checkpoint' || { echo "$(BACKUP) has no .checkpoint: not made by make backup"; exit 2; }; \
+	case "$(BACKUP)" in *.gz) unpack="gzip -dc";; *) unpack=cat;; esac; \
+	echo "WARNING: this replaces data/questdb with $(BACKUP) (the current files are moved aside)."; \
+	if [ "$(FORCE)" != "1" ]; then read -p "Type 'restore' to continue: " REPLY; [ "$$REPLY" = "restore" ] || { echo Cancelled; exit 1; }; fi; \
+	docker compose stop questdb; \
+	$$unpack "$(BACKUP)" | docker compose run --rm --no-deps -T --user 0 --entrypoint sh questdb -c \
+		'set -e; d=/var/lib/questdb; old=$$d/.pre-restore-$$(date +%Y%m%d-%H%M%S); mkdir $$old; \
+		 find $$d -mindepth 1 -maxdepth 1 ! -name ".pre-restore-*" -exec mv -t $$old {} +; \
+		 tar -xf - -C $$d; touch $$d/_restore'; \
+	docker compose up -d questdb; \
+	echo "✓ restored from $(BACKUP); watch: docker compose logs -f questdb"
 
 # Show service status
 ps:
