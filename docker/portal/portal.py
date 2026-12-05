@@ -263,6 +263,28 @@ NAME_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,31}$")
 RESERVED = {"auth", "keycloak", "sso", "portal", "www", "traefik", "mcp", "apps"}
 
 
+# Owner code runs as root in the user and app containers: drop every capability but the few a
+# root process needs to manage its own files and processes. Docker's default set also has NET_RAW
+# (ARP/ICMP spoofing on the shared network), NET_BIND_SERVICE, MKNOD, SETFCAP, SETPCAP,
+# SYS_CHROOT and AUDIT_WRITE, none of which Deephaven needs.
+CONTAINER_CAPS = {
+    "CapDrop": ["ALL"],
+    "CapAdd": ["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID"],
+    "SecurityOpt": ["no-new-privileges"],
+}
+
+
+def host_label(user):
+    """DNS label of a user's server. Injective: a name made only of [a-z0-9-] (no '--', no trailing
+    '-') is its own label; any other name (with '.' or '_', which a host cannot hold) becomes
+    <name with those as '-'>--<16 hex of sha256(name)>. Every hashed label contains '--' and no
+    plain one does, so a.b, a_b and a-b get three different hosts (and Traefik router names)."""
+    if re.fullmatch(r"[a-z0-9-]+", user) and "--" not in user and not user.endswith("-"):
+        return user
+    tag = hashlib.sha256(user.encode()).hexdigest()[:16]
+    return f"{re.sub(r'[^a-z0-9]+', '-', user).strip('-')}--{tag}"
+
+
 def limits_for(cfg, groups):
     mems = [mem_bytes(cfg.group_limits[g][0]) for g in groups if g in cfg.group_limits]
     cpus = [cfg.group_limits[g][1] for g in groups if g in cfg.group_limits]
@@ -676,6 +698,7 @@ class Servers:
                 "LogConfig": {"Type": "json-file", "Config": {"max-size": "50m", "max-file": "3"}},
                 "NetworkMode": self.cfg.network,
                 "Init": True,
+                **CONTAINER_CAPS,
             },
         }
         try:
@@ -702,7 +725,7 @@ class Servers:
     def _route_labels(self, user):
         if self.cfg.routing != "subdomain":
             return {}
-        r = f"dh-{user}".replace(".", "-")
+        r = f"dh-{host_label(user)}"
         labels = {
             "traefik.enable": "true",
             "traefik.docker.network": self.cfg.network,
@@ -717,10 +740,7 @@ class Servers:
         return labels
 
     def host_of(self, user):
-        # Known limit: '.' and '_' both map to '-', so a.b, a_b and a-b share one host name
-        # (a.b and a-b also one Traefik router name), and the owner check in _authz compares host
-        # names, so each of them passes it for the others' server.
-        return f"{user.replace('.', '-').replace('_', '-')}.{self.cfg.domain}"
+        return f"{host_label(user)}.{self.cfg.domain}"
 
     def url(self, user, st, request_host=None):
         """Browser URL of a running server, PSK included (the link logs straight in)."""

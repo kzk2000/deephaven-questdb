@@ -518,6 +518,7 @@ class Apps:
                     },
                     "NetworkMode": cfg.network,
                     "Init": True,
+                    **portal.CONTAINER_CAPS,
                 },
             }
             docker.call("POST", f"/containers/create?name={cname}", body)

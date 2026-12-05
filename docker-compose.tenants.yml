@@ -179,8 +179,8 @@ services:
       OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
       OAUTH2_PROXY_COOKIE_SECRET: ${OAUTH2_PROXY_COOKIE_SECRET:?run docker/portal/setup.sh}
       OAUTH2_PROXY_COOKIE_NAME: _qdb_sso
-      # the cookie is valid for every <user>.<domain> and so is sent to user servers too (known gap,
-      # docker/portal/README.md, Security notes)
+      # valid for every <user>.<domain> (forward-auth needs it there); Traefik's qdb-nocookie
+      # middleware removes it before a request reaches a user or app server
       OAUTH2_PROXY_COOKIE_DOMAINS: .${PORTAL_DOMAIN:-dh.localhost}
       OAUTH2_PROXY_WHITELIST_DOMAINS: .${PORTAL_DOMAIN:-dh.localhost}:*,${PORTAL_DOMAIN:-dh.localhost}:*
       OAUTH2_PROXY_COOKIE_SECURE: ${QDB_COOKIE_SECURE:-false}
@@ -208,8 +208,12 @@ services:
       # 4. user servers: owner (or admin) only; the proof is not passed on to the server
       - traefik.http.middlewares.qdb-owner.forwardauth.address=http://portal:8080/authz
       - traefik.http.middlewares.qdb-unsecret.headers.customrequestheaders.X-Qdb-Proxy-Secret=
+      # the SSO cookie (domain .<domain>) must reach Traefik for the checks above, but not the
+      # servers, which run owner code: Traefik cannot remove one cookie, and Deephaven's own login
+      # is the PSK (no cookies), so the whole Cookie header is dropped after qdb-owner
+      - traefik.http.middlewares.qdb-nocookie.headers.customrequestheaders.Cookie=
       - traefik.http.middlewares.qdb-portal-auth.chain.middlewares=qdb-strip,qdb-oidc,qdb-secret
-      - traefik.http.middlewares.qdb-server-auth.chain.middlewares=qdb-strip,qdb-oidc,qdb-secret,qdb-owner,qdb-unsecret
+      - traefik.http.middlewares.qdb-server-auth.chain.middlewares=qdb-strip,qdb-oidc,qdb-secret,qdb-owner,qdb-unsecret,qdb-nocookie
     networks:
       - quest_ntw
 

@@ -202,13 +202,20 @@ A user (or Claude, `app_publish`) publishes a notebook as an always-on app; view
 - Never publish QuestDB's 9000 / 9010 / 8812 beyond the host; users reach data only through
   their server's token.
 - oauth2-proxy keeps sessions in a cookie: a copied cookie stays valid until its next
-  5-minute refresh with the IdP. Known gap: the cookie (`_qdb_sso`, domain `.<PORTAL_DOMAIN>`)
-  is also sent to every user server and app, and only `X-Qdb-Proxy-Secret` is stripped, so code
-  running in a user's server can read the cookies of anyone who opens it (an admin, or a viewer
-  of a published app).
-- Known gaps: user names that differ only in `.`, `_`, `-` (`a.b`, `a_b`, `a-b`) map to the same
-  server host name (`portal.py` `host_of`), so they can open each other's server; use distinct
-  names. An OAuth client-metadata document is fetched following redirects (`oauth.py`).
+  5-minute refresh with the IdP. The cookie (`_qdb_sso`, domain `.<PORTAL_DOMAIN>`) has to reach
+  Traefik on every host for forward-auth, so its domain cannot be narrowed; the Traefik middleware
+  `qdb-nocookie` drops the whole `Cookie` header after the checks, so user servers and apps (which
+  run owner code) never see it (Deephaven logs in with the PSK, not cookies). User and app
+  containers also run with `CapDrop ALL` plus a few file/process capabilities (no `NET_RAW`) and
+  `no-new-privileges` (`portal.CONTAINER_CAPS`); existing containers pick this up when recreated.
+- Server host names are injective (`portal.host_label`): names of `[a-z0-9-]` are used as is, any
+  name with `.` or `_` becomes `<name>--<16 hex of sha256>`, so `a.b`, `a_b` and `a-b` have separate
+  servers (hosts of such users changed from the earlier `a-b` form). Users `app-*` and reserved
+  names are refused at sign-in.
+- OAuth client-metadata documents (`oauth.fetch_metadata`) are fetched over https only, without
+  redirects, from a checked public address (the connection goes to the resolved IP, certificate
+  verified for the host name), at most 64 KiB and 10 s.
+- Tool calls (chat and MCP) are all logged with their outcome, including errors and unknown tools.
 - Postgres wire (8812) is admin-only in this mode; notebooks use QWP and the push gateway.
 - Without an IdP, `PORTAL_AUTH=local` runs the portal with its own users file (PBKDF2 passwords,
   `portal.py hash-password`), e.g. for a single-host trial; the compose setup uses SSO.
