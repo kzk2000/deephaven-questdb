@@ -11,6 +11,10 @@ removed (with table sizes and columns), and writes that report as JSON to a file
 container (``RESULT_DIR``), which the portal then reads through the Docker API. Nothing is added
 to the user's scope (the helper deletes itself).
 
+There is no sandbox: the code runs as the Deephaven process of that user's container, with the
+user's own rights (their files, their QuestDB token), exactly like code typed in the IDE console.
+Only the user's own server is reachable: the target is ``dh-<user>``, taken from the caller.
+
 ``FakeExecutor`` (tests) runs the same wrapper in a local namespace.
 """
 

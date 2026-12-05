@@ -3,7 +3,8 @@
 The Community edition's answer to Enterprise persistent queries, run by the portal:
 - publish = copy the notebook (and helper files it names) into a new version, start `app-<name>`
   from the same image as user servers, in Application Mode with the console disabled, so viewers
-  can open and filter its objects but cannot run code. Its top-level tables, figures and
+  can open and filter its objects without a console
+  (console.disable; not a complete sandbox: the shared key is a Deephaven login). Its top-level tables, figures and
   deephaven.ui components become application fields (and query-scope variables for the embed URL).
 - viewers: the owner, admins, and the groups / users the owner lists (or every signed-in user).
   Traefik routes app-<name>.<domain> through the same single sign-on + portal /authz check as
@@ -246,6 +247,12 @@ class Apps:
         _preview_for=None,
         expected_hash=None,
     ):
+        """Freeze `notebook` (+ `include`d files) of `user` as the next version of app `name` and deploy it.
+
+        Owner or admin only for an existing name; limits: apps_per_user, apps_groups. `_snapshot`
+        (publishing.py) supplies already-frozen source for previews (`_preview_for`: private,
+        owner/admin only, expires after 30 minutes, at most 2 per user, no quota slot).
+        `expected_hash`: sha256 of the source the caller ran; a mismatch is refused."""
         if not APP_RE.match(name or ""):
             raise ToolError(
                 "app name: 3-32 characters, lower case letters, digits and '-', starting with a letter"
@@ -1130,7 +1137,8 @@ tools.register(
 )
 tools.register(
     "app_settings",
-    "Change a published app's title, description or viewers (no restart).",
+    "Change a published app's title, description or viewers. A changed viewer list restarts a running "
+    "app with a new key (old viewer sessions end); title and description do not.",
     t_app_settings,
     properties={
         "name": NAME,

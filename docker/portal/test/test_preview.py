@@ -90,9 +90,9 @@ class PreviewTest(unittest.TestCase):
         code, _, body = self.request("/preview/", user=None)
         self.assertEqual(code, 200)
         self.assertIn(b'value="/preview/"', body)
-        self.assertEqual(
-            self.request("/preview/assets/file.js", user=None)[0], 200
-        )  # login, never asset
+        code, _, body = self.request("/preview/assets/file.js", user=None)
+        self.assertEqual(code, 200)  # the login page, never an asset
+        self.assertIn(b'value="/preview/"', body)
 
     def test_assets_and_traversal(self):
         self.assertEqual(self.request("/preview")[0], 303)

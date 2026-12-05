@@ -4,6 +4,9 @@ React + TypeScript frontend for the existing Python portal. The initial release
 covers the overview and navigation at **`/preview/`**. The original `/` page and
 existing Apps, Chat, Connections, and administration screens remain available.
 
+The same bundle also renders the IDE's publishing dialog (`/publish`, `src/Publish.tsx`; see
+`../ide-patch/README.md`); `main.tsx` picks the page by path.
+
 ## Build and run
 
 Use Node 24 and npm:

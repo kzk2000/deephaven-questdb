@@ -90,7 +90,9 @@ def register(name, description, handler, **kw):
 
 
 def call(ctx, name, args):
-    """Run a tool: {"text": str, "data": dict, "is_error": bool}."""
+    """Run a tool: {"text": str, "data": dict, "is_error": bool}. Only a handler that returns is
+    logged (and counts as activity for the idle sweep); unknown tools, missing arguments and raised
+    errors are returned to the caller unlogged."""
     t = TOOLS.get(name)
     if t is None:
         return {"text": f"unknown tool {name}", "data": {}, "is_error": True}
@@ -363,6 +365,8 @@ class NotebookStore:
 
 # ------------------------------------------------------------------------------------ QuestDB
 
+# A pre-filter for questdb_query (first keyword, no ';'), not the security boundary: QuestDB's own
+# grants for the user's token decide what is readable, and only service accounts hold `insert`.
 READ_ONLY_SQL = re.compile(
     r"^\s*(select|with|show|explain|describe|tables\s*\(|table_columns\s*\(|"
     r"table_partitions\s*\(|materialized_views\s*\(|wal_tables\s*\()",
@@ -790,7 +794,7 @@ def _questdb_tables(ctx, args):
 
 @tool(
     "questdb_query",
-    "Run a read-only SQL query (SELECT / WITH / SHOW / EXPLAIN, QuestDB dialect: "
+    "Run a read-only SQL query (SELECT / WITH / SHOW / EXPLAIN / DESCRIBE, QuestDB dialect: "
     "SAMPLE BY, LATEST ON, ...) on QuestDB as the user; returns up to `limit` rows.",
     {
         "sql": {"type": "string"},

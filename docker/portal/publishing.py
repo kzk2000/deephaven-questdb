@@ -38,6 +38,10 @@ def run_sources(app, user):
 
 
 def context(app, user, widget, notebook=""):
+    """Prefill for the publish dialog: the source notebook (the one the full run recorded for
+    `widget`, else the user's own app that shows it), its sha256, whether that matches the run
+    hint, and the user's existing app of that source (name, title, viewers). Never reads
+    `shared/` or another owner's app."""
     if not can_publish(app, user):
         raise tools.ToolError("Publishing is not enabled for your account.")
     hint = run_sources(app, user).get(widget, {})
@@ -126,6 +130,9 @@ def _checked(body):
 
 
 def prepare(app, user, body):
+    """Validate the dialog and start a private preview app (`preview-<hex>`, owner/admin only,
+    30 minutes, max 2 per user) from the saved source; refused when its sha256 differs from
+    `source_hash` or from the full run the IDE recorded. Returns {"id": preview name}."""
     if not can_publish(app, user):
         raise tools.ToolError("Publishing is not enabled for your account.")
     body = _checked(body)
@@ -186,6 +193,9 @@ def own_preview(app, user, name, allow_expired=False):
 
 
 def promote(app, user, name):
+    """Publish the frozen source of a running preview as the next version of its destination app
+    (same owner; refused if that app changed or was deleted since the preview), then delete the
+    preview. Briefly restarts the destination app."""
     if not can_publish(app, user):
         raise tools.ToolError("Publishing is not enabled for your account.")
     # Serialize promotions with registry updates and quota/ownership checks.

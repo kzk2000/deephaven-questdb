@@ -136,7 +136,8 @@ def catalog_page(user, summaries, can_publish, msg="", chat=False, publish_name=
             )
             + """
 <div class="meta">The notebook runs in its own always-on server with your QuestDB access; viewers see its top-level
-tables, figures and ui components, and cannot run code."""
+tables, figures and ui components; the console is disabled for them (this is not a full sandbox: the
+shared key is also a Deephaven login)."""
             + (
                 ' Or ask Claude in the chat: "publish my desk notebook '
                 'as btc-desk for group quant".'
@@ -181,6 +182,7 @@ iframe.on{display:block}.note{margin:auto;padding:40px;color:var(--mut);text-ali
 <script>
 const CFG = __CFG__;
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// hand the app's shared key only to the app's own origin (the iframe asks for login options)
 window.addEventListener('message', e => {
   if (e.origin !== CFG.origin || !e.data || e.data.message !== 'io.deephaven.message.LoginOptions.request') return;
   e.source.postMessage({id: e.data.id, payload: {type: 'io.deephaven.authentication.psk.PskAuthenticationHandler', token: CFG.psk}}, e.origin);

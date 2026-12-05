@@ -3,6 +3,9 @@
 Needs the tenants stack with the bundled Keycloak and these users (password = name + "pw"):
   ops (admin), alice (quant), bob (research), eve (marketing), mallory (no qdb-* group; create
   it in the Keycloak console). Usage: python3 docker/portal/test/e2e_sso.py <screenshot dir>
+CHROME_BIN selects the browser. Asserts: bob's server is 403 for alice, an admin can open alice's,
+mallory gets "No access", sign-out ends the session. The rest is printed for review. Screenshots
+and alice's session cookies (alice-cookies.json: a live login, delete it) go to the directory.
 """
 
 import json

@@ -2,7 +2,6 @@
 the tables and figures it builds as live views right under the messages (Deephaven's embedded
 widget pages, signed in by this page over postMessage with the server's pre-shared key)."""
 
-import html
 import json
 
 CHAT_PAGE = r"""<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -252,7 +251,3 @@ SUGGESTIONS = [
 
 def chat_page(cfg_json):
     return CHAT_PAGE.replace("__CFG__", json.dumps(cfg_json).replace("</", "<\\/")).encode()
-
-
-def escape(s):
-    return html.escape(s)

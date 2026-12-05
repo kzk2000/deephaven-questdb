@@ -151,7 +151,7 @@ in the portal. One tool registry (`tools.py`) serves both entry points:
   at once (`POST /internal/offboard`, accepted only from inside the portal container) and stops the server.
 - Not exposed: other users' servers or files, admin actions, QuestDB writes. Code Claude runs has the same
   power as code the user types in the Code Studio (the user's own container and grants), and every tool call
-  is logged (`tool <chat|mcp> <user> <tool> ...`).
+  that returns is logged (`tool <chat|mcp> <user> <tool> ...`, arguments cut to 80 characters; calls that raise are not).
 - Tests: the full portal suite is `python -m unittest discover -s docker/portal/test` (37 tests: rotation, preview, publishing, claude; no Docker). `test_claude.py` alone covers OAuth, MCP protocol, tools and chat. Bad input to the portal's JSON endpoints returns 400. App keys rotate only when a user loses access, asynchronously, and the sweep retries (`rotate_pending`).
 
 ## Published apps (persistent queries for Community)

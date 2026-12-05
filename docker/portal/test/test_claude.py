@@ -178,6 +178,9 @@ class ToolsTest(unittest.TestCase):
         for bad in ("../x.py", "a/../../x.py", ".hidden/x.py"):
             with self.assertRaises(tools.ToolError):
                 tools.norm_path(bad, write=True)
+        with self.assertRaisesRegex(tools.ToolError, "read-only"):
+            tools.norm_path("shared/x.py", write=True)  # the repo copy is never writable
+        self.assertEqual(tools.norm_path("shared/x.py"), "shared/x.py")  # but readable
         ctx = tools.Context(FakeApp(), "alice", "chat")
         r = tools.call(ctx, "run_code", {"code": "1/0"})
         self.assertIn("ZeroDivisionError", r["text"])
