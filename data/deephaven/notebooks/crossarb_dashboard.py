@@ -300,11 +300,18 @@ def ca_apply(table, fees, stale_s, threshold_bps):
     return table.update(ca_lib.pair_columns_expr(stale_s, threshold_bps, fees))
 
 
-def ca_build(symbol, fees, stale_s, threshold_bps):
-    """Every table one parameter set needs; called from use_memo, so edits rebuild only this."""
-    sel = f"Symbol == `{symbol}`"
+def ca_build_all(symbols, fees, stale_s, threshold_bps):
+    """The tables of every underlying for one parameter set. Built together (the expensive
+    shared steps once) and cached by the component, so switching the underlying only picks a
+    different entry: no table, sampler or chart figure is created on a switch."""
     all_pairs = ca_apply(ca_samples, fees, stale_s, threshold_bps)
     hist_all = ca_apply(ca_hist_raw, fees, stale_s, threshold_bps).where(["!Stale"])
+    return {s: ca_build(s, all_pairs, hist_all) for s in symbols}
+
+
+def ca_build(symbol, all_pairs, hist_all):
+    """Every table one underlying needs."""
+    sel = f"Symbol == `{symbol}`"
     hist_sel = hist_all.where([sel]).view(["SampleTs", "Pair", "NetBps"])
     pairs_sel = all_pairs.where([sel]).update_view(
         ["Basis = (" + ca_lib.cross_quote_expr("BuyEx", "SellEx") + ") ? `USDC/USDT` : `-`"]
@@ -799,12 +806,12 @@ def ca_app():
         [fee_key, stale_s, threshold],
     )
 
-    built = ui.use_memo(
-        lambda: (
-            ca_build(symbol, dict(fee_key), float(stale_s), float(threshold)) if symbol else None
-        ),
-        [symbol, fee_key, stale_s, threshold],
+    # all underlyings are built once per parameter set (not per selection): a switch is a lookup
+    built_all = ui.use_memo(
+        lambda: ca_build_all(symbols, dict(fee_key), float(stale_s), float(threshold)),
+        [fee_key, stale_s, threshold],
     )
+    built = built_all.get(symbol)
     if symbol is None or built is None:
         return ui.view(
             ui.text("Waiting for order book quotes from QuestDB ...", color=CA_MUTED),
