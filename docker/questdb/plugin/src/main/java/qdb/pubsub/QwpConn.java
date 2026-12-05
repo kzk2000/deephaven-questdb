@@ -26,9 +26,6 @@ import java.io.IOException;
 import java.nio.channels.SelectionKey;
 import java.nio.channels.SocketChannel;
 import java.nio.charset.StandardCharsets;
-import java.util.HashMap;
-import java.util.Locale;
-import java.util.Map;
 
 /**
  * One client connection speaking QWP egress (QuestDB's WebSocket read protocol):
@@ -147,21 +144,13 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
         for (int i = 0; i < end; i++) {
             raw[i] = Unsafe.getByte(in.addr + i);
         }
-        String[] lines = new String(raw, StandardCharsets.ISO_8859_1).split("\r\n");
-        Map<String, String> h = new HashMap<>();
-        for (int i = 1; i < lines.length; i++) {
-            int c = lines[i].indexOf(':');
-            if (c > 0) {
-                h.put(lines[i].substring(0, c).trim().toLowerCase(Locale.ROOT), lines[i].substring(c + 1).trim());
-            }
-        }
+        HttpUpgrade req = HttpUpgrade.parse(raw);
         consumeIn(end);
-        String wsKey = h.get("sec-websocket-key");
-        if (!lines[0].startsWith("GET ") || wsKey == null || !"websocket".equalsIgnoreCase(h.get("upgrade"))) {
+        if (!req.isWebSocketUpgrade()) {
             rejectHttp("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         }
-        identity = server.auth.identify(h.get("authorization"));
+        identity = server.auth.identify(req.header("authorization"));
         securityContext = server.auth.required && identity == null ? null : server.auth.reauthorize(identity);
         if (securityContext == null) {
             rejectHttp("HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"questdb-pubsub\"\r\n"
@@ -169,13 +158,13 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
             LOG.info().$("pubsub client rejected: authentication failed [remote=").$(remote()).I$();
             return;
         }
-        int clientMax = parseInt(h.get("x-qwp-max-version"), 1);
+        int clientMax = req.intHeader("x-qwp-max-version", 1);
         version = (byte) Math.max(1, Math.min(clientMax, QwpConstants.VERSION));
-        int mbr = parseInt(h.get("x-qwp-max-batch-rows"), 0);
+        int mbr = req.intHeader("x-qwp-max-batch-rows", 0);
         if (mbr > 0) {
             maxBatchRows = Math.min(mbr, cfg.maxBatchRows);
         }
-        byte[] accept = QwpIngressHttpProcessor.computeAcceptKey(new Utf8String(wsKey));
+        byte[] accept = QwpIngressHttpProcessor.computeAcceptKey(new Utf8String(req.webSocketKey()));
         int respLen = QwpIngressHttpProcessor.writeResponse(out.addr + outEnd, accept, version);
         outEnd += respLen;
         // Unsolicited SERVER_INFO frame right after the 101, exactly like the built-in egress endpoint.
@@ -198,17 +187,6 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
         }
         outEnd += r.length;
         closeAfterFlush = true;
-    }
-
-    private static int parseInt(String s, int def) {
-        if (s == null) {
-            return def;
-        }
-        try {
-            return Integer.parseInt(s.trim());
-        } catch (NumberFormatException e) {
-            return def;
-        }
     }
 
     private void consumeIn(int n) {
@@ -321,9 +299,9 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
             batch.clearConnKeyMaps();
             cacheResetPending = true;
         }
-        if (decoder.sql.length() >= 9 && decoder.sql.subSequence(0, 9).toString().equalsIgnoreCase("HISTOGRAM")) {
+        if (HistogramQuery.matches(decoder.sql)) {
             requestId = rid;
-            histogram(rid, decoder.initialCredit);
+            HistogramQuery.run(server.engine, securityContext, decoder.sql.toString(), rid, decoder.initialCredit, finiteSink);
             return;
         }
         Subscribe req;
@@ -341,69 +319,36 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
         }
     }
 
-    /**
-     * {@code HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width>} (table timestamp units): exact
-     * row counts per bucket as of one WAL transaction (see {@link Histogram}). Columns
-     * bucket, n, seq_txn; a final row (bucket NULL, n = total) carries the transaction even
-     * when every bucket is empty. A finite result: ends with RESULT_END.
-     */
-    private void histogram(long rid, long initialCredit) {
-        String[] t = decoder.sql.toString().trim().replaceAll(";$", "").split("\\s+");
-        Histogram h;
-        try {
-            if (t.length != 8 || !t[2].equalsIgnoreCase("FROM") || !t[4].equalsIgnoreCase("TO") || !t[6].equalsIgnoreCase("BUCKET")) {
-                throw new IllegalArgumentException("usage: HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width>");
-            }
-            io.questdb.cairo.TableToken token = server.engine.getTableTokenIfExists(t[1].replace("\"", "").replace("'", ""));
-            if (token == null) {
-                throw new IllegalArgumentException("table does not exist: " + t[1]);
-            }
-            String denied = GatewayAuth.authorizeCounts(securityContext, token, t[1]);
-            if (denied != null) {
-                throw new IllegalArgumentException(denied);
-            }
-            h = Histogram.compute(server.engine, token, Long.parseLong(t[3]), Long.parseLong(t[5]), Long.parseLong(t[7]));
-        } catch (Throwable e) {
-            queueError(rid, QwpConstants.STATUS_PARSE_ERROR, "HISTOGRAM failed: " + e.getMessage());
-            return;
+    /** The connection's side of a finite query result (see {@link HistogramQuery}). */
+    private final HistogramQuery.Sink finiteSink = new HistogramQuery.Sink() {
+        @Override
+        public void error(long rid, byte status, String message) {
+            queueError(rid, status, message);
         }
-        ObjList<QwpEgressColumnDef> d = new ObjList<>();
-        for (String name : new String[]{"bucket", "n", "seq_txn"}) {
-            QwpEgressColumnDef def = new QwpEgressColumnDef();
-            def.of(name, io.questdb.cairo.ColumnType.LONG);
-            d.add(def);
-        }
-        defs = d;
-        batchSeq = 0;
-        streaming = true;
-        finite = true;
-        firstBatchPending = true;
-        creditLimited = initialCredit > 0;
-        credit = initialCredit;
-        batch.resetForNewQuery();
-        batch.beginBatch(defs, null, dict);
-        LongRecord rec = new LongRecord();
-        for (int i = 0, n = h.buckets.size(); i < n; i += 2) {
-            rec.v0 = h.buckets.getQuick(i);
-            rec.v1 = h.buckets.getQuick(i + 1);
-            rec.v2 = h.seqTxn;
-            batch.appendRow(rec);
-        }
-        rec.v0 = Long.MIN_VALUE;
-        rec.v1 = h.total;
-        rec.v2 = h.seqTxn;
-        batch.appendRow(rec);
-        finiteRows = h.buckets.size() / 2 + 1;
-    }
-
-    private static final class LongRecord implements Record {
-        long v0, v1, v2;
 
         @Override
-        public long getLong(int col) {
-            return col == 0 ? v0 : col == 1 ? v1 : v2;
+        public void beginFinite(ObjList<QwpEgressColumnDef> d, long initialCredit) {
+            defs = d;
+            batchSeq = 0;
+            streaming = true;
+            finite = true;
+            firstBatchPending = true;
+            creditLimited = initialCredit > 0;
+            credit = initialCredit;
+            batch.resetForNewQuery();
+            batch.beginBatch(defs, null, dict);
         }
-    }
+
+        @Override
+        public void appendRow(Record row) {
+            batch.appendRow(row);
+        }
+
+        @Override
+        public void endFinite(long rows) {
+            finiteRows = rows;
+        }
+    };
 
     // ------------------------------------------------------- subscription API
 
