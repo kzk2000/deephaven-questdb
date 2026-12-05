@@ -1,7 +1,7 @@
 # Storage policies: old partitions move to Parquet by themselves
 
 The QuestDB in this image is built from source with `questdb-patches/0001-storage-policies.patch`
-(currently rebased onto QuestDB 10.1.0). This repository implements storage-policy syntax
+(currently rebased onto QuestDB 10.2.0). This repository implements storage-policy syntax
 in its custom build; this is not the upstream Enterprise implementation. Set
 a policy once, and a background job keeps converting partitions to Parquet as they age. Queries,
 late (O3) rows, DEDUP and the pub/sub plugin keep working on converted partitions. With cold
@@ -41,11 +41,15 @@ SHOW CREATE TABLE trades;                    -- includes STORAGE POLICY(...)
   `storage.policy.check.interval` (default 5 min; `QDB_STORAGE_POLICY_CHECK_INTERVAL=60000` in the
   compose environment for 1 min) and right after a `SET` / `CREATE` / `ENABLE`. Failed tables are
   retried after `storage.policy.retry.interval` (10 s). `storage.policy.worker.count=0` turns it off.
-- WAL tables: the Parquet file is encoded off the table writer, from a reader. Only three short
-  steps take the writer (prepare, mark ready, switch); when WAL apply holds it, they are queued as
-  writer commands that apply runs between batches, so neither side starves the other. Before the
-  switch the partition is re-checked (size, version, transactions); if ingest changed it meanwhile
-  (O3 rows), the encode is dropped and retried later. Non-WAL tables convert under the writer.
+- WAL tables (since 10.2.0): the job hands each aged partition to QuestDB's own partition
+  compaction job (`PartitionCompactionRequestQueue.tryRequestParquetConversion`, the hook the
+  Enterprise policy uses). That job encodes the logical partition off a reader snapshot (split and
+  composite folders folded into one file) and has the writer swap it in only if no source folder
+  changed meanwhile; otherwise the next pass asks again. WAL apply never waits for the encode.
+  `storage_policies().converted_partitions` counts a WAL partition on the pass after its swap (up
+  to one retry interval later). Up to 10.1.0 the patch ran its own three-step encode (prepare,
+  mark ready, switch), whose `TableWriter` methods 10.2.0 removed. Non-WAL tables convert under
+  the writer, as before.
 - The policy is a small `_storage_policy` file in the table's directory: it follows `RENAME TABLE`
   and goes with `DROP TABLE`.
 
@@ -70,7 +74,8 @@ inside `docker compose build`) was not run here: no Maven Central access.
 
 ## Current validation
 
-The October 26 review passed all 31 functional checks on the 10.1.0 custom image,
-using the short check/retry intervals specified in `questdb-patches/test/storage_policy.sh`.
-The script now exits nonzero when a check fails. The older results above remain
-historical. See the [review report](../../docs/review-2026-10-26/report.txt).
+10.2.0 (2026-12-05): all 31 checks of `questdb-patches/test/storage_policy.sh` pass on the
+`questdb-pubsub:10.2.0-test` image (the "status counts conversions" check now polls, see the
+lag above). The October 26 review passed all 31 functional checks on the 10.1.0 custom image.
+The script exits nonzero when a check fails. The older results above remain historical. See the
+[review report](../../docs/review-2026-10-26/report.txt).

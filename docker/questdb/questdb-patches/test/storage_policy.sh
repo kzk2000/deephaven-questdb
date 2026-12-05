@@ -17,6 +17,9 @@ ok() { echo "PASS  $1"; PASS=$((PASS+1)); }
 ko() { echo "FAIL  $1 :: $2"; FAIL=$((FAIL+1)); }
 val() { Q "$1" | tail -1; }
 expect() { local got; got=$(val "$2"); [ "$got" == "$3" ] && ok "$1" || ko "$1" "got [$got] want [$3]"; }
+# like expect, but polls up to 10 s (status counters for WAL tables lag the conversion by one job pass)
+expect_soon() { local got; for i in $(seq 20); do got=$(val "$2"); [ "$got" == "$3" ] && break; sleep 0.5; done
+  [ "$got" == "$3" ] && ok "$1" || ko "$1" "got [$got] want [$3]"; }
 expect_err() { local got; got=$(Q "$2"); echo "$got" | grep -q "ERROR: .*$3" && ok "$1" || ko "$1" "$got"; }
 wait_parquet() { # table, expected parquet partition count, timeout s
   for i in $(seq 1 $3); do [ "$(val "select count() from table_partitions('$1') where isParquet")" == "$2" ] && return 0; sleep 1; done; return 1; }
@@ -45,7 +48,7 @@ sleep 2; before=$(csv t_wal)
 wait_parquet t_wal 12 30 && ok "WAL table converts aged partitions" || ko "WAL convert" "$(Q "select name,isParquet from table_partitions('t_wal')")"
 expect "active and young partitions stay native" "select count() from table_partitions('t_wal') where not isParquet" "2"
 [ "$(csv t_wal)" == "$before" ] && ok "WAL data identical after conversion" || ko "WAL data identical" "checksum differs"
-expect "status counts conversions" "select converted_partitions from storage_policies() where table_name='t_wal'" "12"
+expect_soon "status counts conversions" "select converted_partitions from storage_policies() where table_name='t_wal'" "12"
 
 # --- later data ages more partitions over time
 Q "insert into t_wal select ('2026-10-14T22:00'::timestamp + x*60000000)::timestamp, 100000 + x, rnd_double() from long_sequence(1500)" >/dev/null
