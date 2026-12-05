@@ -16,48 +16,24 @@ import pyarrow.compute as pc
 DEFAULT_TRANSPORT = "qwp"
 
 
+def _deephaven_field(field):
+    """Type Deephaven reads for an Arrow field: timestamp[us] -> timestamp[ns, tz=UTC] (Deephaven
+    needs nanoseconds with a timezone, as qdb_backend's live tables have), large_list -> list."""
+    if pa.types.is_timestamp(field.type) and field.type.unit == "us":
+        return pa.field(field.name, pa.timestamp("ns", tz="UTC"))
+    if pa.types.is_large_list(field.type):
+        return pa.field(field.name, pa.list_(field.type.value_type))
+    return field
+
+
 def to_table(arrow_table):
-    """
-    Custom conversion from Arrow table to Deephaven table.
-    Adds timezone to timestamp[us] and converts large_list to list.
-
-    The key is using timezone-aware timestamps: timestamp[us, tz=UTC]
-    This matches what qdb_backend.py does for live tables.
-    """
-    schema = arrow_table.schema
-    new_columns = []
-    new_fields = []
-
-    for i, field in enumerate(schema):
-        col = arrow_table.column(i)
-
-        if pa.types.is_timestamp(field.type):
-            # Convert timestamp[us] to timestamp[ns, tz=UTC]
-            # Deephaven requires nanosecond precision with timezone
-            if field.type.unit == "us":
-                # Convert us to ns (multiply by 1000) and add UTC timezone
-                new_field = pa.field(field.name, pa.timestamp("ns", tz="UTC"))
-                new_col = pc.cast(col, new_field.type)
-                new_columns.append(new_col)
-                new_fields.append(new_field)
-            else:
-                new_columns.append(col)
-                new_fields.append(field)
-        elif pa.types.is_large_list(field.type):
-            # Convert large_list to regular list for Deephaven compatibility
-            value_type = field.type.value_type
-            new_field = pa.field(field.name, pa.list_(value_type))
-            new_col = pc.cast(col, new_field.type)
-            new_columns.append(new_col)
-            new_fields.append(new_field)
-        else:
-            new_columns.append(col)
-            new_fields.append(field)
-
-    # Create new Arrow table with converted types
-    converted_table = pa.table(new_columns, schema=pa.schema(new_fields))
-
-    return dhpa.to_table(converted_table)
+    """Deephaven table from an Arrow table, with the column types of `_deephaven_field`."""
+    fields = [_deephaven_field(f) for f in arrow_table.schema]
+    columns = [
+        col if new == old else pc.cast(col, new.type)
+        for col, old, new in zip(arrow_table.columns, arrow_table.schema, fields)
+    ]
+    return dhpa.to_table(pa.table(columns, schema=pa.schema(fields)))
 
 
 # Connection strings for QuestDB
