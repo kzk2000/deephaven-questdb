@@ -90,7 +90,7 @@ CA_NUM = {"fontVariantNumeric": "tabular-nums"}
 _ca_registry = qdb_feed.__dict__.setdefault("_ca_state", {})
 _ca_persist = qdb_feed.__dict__.setdefault("_ca_persist_scope", LivenessScope())
 # the sources of the latest-quote table are part of the version: a change rebuilds the engine too
-CA_SOURCES = b"orderbooks+bbo"
+CA_SOURCES = b"orderbooks+bbo,receipt_timestamp,sorted_last"
 _ca_lib_hash = hashlib.md5(Path(ca_lib.__file__).read_bytes() + CA_SOURCES).hexdigest()
 
 
@@ -108,7 +108,9 @@ def _ca_quote_view(push, bid, bid_sz, ask, ask_sz):
     return (
         push.view(
             [
-                "Ts = timestamp",
+                # receipt_timestamp (cryptofeed's clock) is the quote time: `timestamp` is the server's
+                # arrival time, shared by every row of a frame and fresh even for a spool replay
+                "Ts = isNull(receipt_timestamp) ? timestamp : receipt_timestamp",
                 "Exchange = exchange",
                 "Symbol = symbol",
                 f"Bid = {bid}",
@@ -124,30 +126,38 @@ def _ca_quote_view(push, bid, bid_sz, ask, ask_sz):
 
 
 with _ca_persist.open():
-    if "quotes" not in _ca_registry:
-        # blink table: only rows of the current cycle are held, last_by keeps one row per key
+    # blink tables: only rows of the current cycle are held; the aggregation below keeps one row
+    # per key. Each is subscribed once for the life of the server (a re-run reuses it).
+    if "books_q" not in _ca_registry:
+        # a new subscription: one made before receipt_timestamp existed lacks that column
         _ca_push = qdb_java.push_table("orderbooks", snapshot=CA_SNAPSHOT, capacity=0)
-        _ca_quotes = _ca_quote_view(
+        _ca_registry["books_q"] = (
             _ca_push,
-            _ca_best("bids", 0),
-            _ca_best("bids", 1),
-            _ca_best("asks", 0),
-            _ca_best("asks", 1),
+            _ca_quote_view(
+                _ca_push,
+                _ca_best("bids", 0),
+                _ca_best("bids", 1),
+                _ca_best("asks", 0),
+                _ca_best("asks", 1),
+            ),
         )
-        _ca_registry["quotes"] = (_ca_push, _ca_quotes.last_by(["Symbol", "Venue"]))
-    if "bbo" not in _ca_registry:  # one subscription for the life of the server, like orderbooks
+    if "bbo_q" not in _ca_registry:
         _ca_bbo_push = qdb_java.push_table("bbo", snapshot=CA_SNAPSHOT, capacity=0)
-        _ca_bbo = _ca_quote_view(_ca_bbo_push, "bid", "bid_size", "ask", "ask_size")
-        _ca_registry["bbo"] = (_ca_bbo_push, _ca_bbo.last_by(["Symbol", "Venue"]))
-ca_push, ca_books_latest = _ca_registry["quotes"]
-ca_bbo_push, ca_bbo_latest = _ca_registry["bbo"]
+        _ca_registry["bbo_q"] = (
+            _ca_bbo_push,
+            _ca_quote_view(_ca_bbo_push, "bid", "bid_size", "ask", "ask_size"),
+        )
+ca_push, ca_books_q = _ca_registry["books_q"]
+ca_bbo_push, ca_bbo_q = _ca_registry["bbo_q"]
 
-# the freshest of the 20-level book row and the 1-level bbo row wins per (symbol, venue)
+# Per (symbol, venue) the quote with the newest receipt time of the 20-level book rows and the
+# 1-level bbo rows. Not last_by: rows of one frame share a server timestamp and commit order is
+# not receipt order, so the last row of a cycle can be an older book.
 with _ca_persist.open():
     if "latest_base" not in _ca_registry or _ca_registry.get("base_hash") != _ca_lib_hash:
         # (the order-by column is not part of the result, so TsNs is carried under an alias)
         _ca_registry["latest_base"] = (
-            merge([ca_books_latest, ca_bbo_latest])
+            merge([ca_books_q, ca_bbo_q])
             .agg_by(
                 [agg.sorted_last("TsNs", ["Ts", "TsN = TsNs", "Bid", "BidSz", "Ask", "AskSz"])],
                 by=["Symbol", "Venue"],

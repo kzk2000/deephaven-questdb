@@ -178,3 +178,27 @@ def test_bbo_table_is_created_idempotently_and_never_dropped(monkeypatch):
     for col in ("BID_SIZE", "ASK_SIZE", "EXCHANGE_TIMESTAMP", "RECEIPT_TIMESTAMP"):
         assert col in ddl
     assert not any("DROP" in c.upper() for c in changes)
+
+
+def test_init_waits_for_the_wal_before_deciding_to_alter(monkeypatch):
+    """table_columns shows applied state: while a DEDUP ALTER is still pending, re-reading it
+    must wait instead of issuing the ALTER again."""
+    seen = {"polls": 0}
+    changes = []
+
+    def fake(host, port, sql):
+        up = sql.upper()
+        if "FROM WAL_TABLES" in up:
+            seen["polls"] += 1
+            return {"dataset": [[5, 5] if seen["polls"] > 2 else [4, 5]]}  # applied on 3rd poll
+        if "FROM TABLE_COLUMNS" in up:
+            return {"dataset": _trades_columns()}  # up to date once the WAL caught up
+        if up.startswith(("ALTER", "CREATE")):
+            changes.append(sql)
+        return {"ddl": "OK"}
+
+    monkeypatch.setattr(init, "execute_sql", fake)
+    monkeypatch.setattr(init.time, "sleep", lambda s: None)
+    init.ensure_trades_table("h", 1, table="test_trades")
+    assert seen["polls"] >= 3
+    assert [c for c in changes if c.upper().startswith("ALTER")] == []

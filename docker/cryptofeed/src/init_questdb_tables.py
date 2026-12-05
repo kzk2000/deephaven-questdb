@@ -147,12 +147,33 @@ def _rows(host, http_port, sql):
     return (res or {}).get("dataset") if res and "error" not in res else None
 
 
+def wait_applied(host, http_port, table, timeout=10.0):
+    """Block until the WAL has applied every transaction of `table` (writerTxn == sequencerTxn).
+
+    table_columns() and tables() show the *applied* state, so reading them right after an
+    ALTER (also one from an earlier run) would make us ALTER again for nothing, and every
+    ALTER ends the push subscriptions on the table. Returns False when it did not settle."""
+    deadline = time.monotonic() + timeout
+    while True:
+        rows = _rows(
+            host,
+            http_port,
+            f"SELECT writerTxn, sequencerTxn FROM wal_tables() WHERE name = '{table}'",
+        )
+        if not rows or rows[0][0] == rows[0][1]:  # unknown / not a WAL table: nothing to wait for
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
 def ensure_ttl(host, http_port, sql):
     """Run an ALTER ... SET TTL statement only if the table's TTL differs. Returns a result dict."""
     parsed = parse_ttl_sql(sql)
     if parsed is None:
         return execute_sql(host, http_port, sql)
     table, value, unit = parsed
+    wait_applied(host, http_port, table)
     rows = _rows(
         host, http_port, f"SELECT ttlValue, ttlUnit FROM tables() WHERE table_name = '{table}'"
     )
@@ -185,6 +206,7 @@ def ensure_trades_table(host, http_port, table="trades"):
     result = execute_sql(host, http_port, ddl)
     if not (result and "error" not in result):
         print(f"    ⚠️  {table}: {'no response' if result is None else result.get('error', result)}")
+    wait_applied(host, http_port, table)
     rows = (
         _rows(host, http_port, f"SELECT \"column\", type, upsertKey FROM table_columns('{table}')")
         or []
@@ -236,6 +258,7 @@ def _bbo_ddl(table="bbo"):
 def ensure_columns(host, http_port, table, wanted):
     """ADD COLUMN for every wanted (name, type) the table lacks; no ALTER when nothing differs.
     Returns the list of columns added."""
+    wait_applied(host, http_port, table)
     rows = _rows(host, http_port, f"SELECT \"column\" FROM table_columns('{table}')") or []
     if not rows:  # unknown table or no answer: nothing to alter
         return []
