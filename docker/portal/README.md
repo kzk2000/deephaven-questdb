@@ -152,7 +152,7 @@ in the portal. One tool registry (`tools.py`) serves both entry points:
 - Not exposed: other users' servers or files, admin actions, QuestDB writes. Code Claude runs has the same
   power as code the user types in the Code Studio (the user's own container and grants), and every tool call
   that returns is logged (`tool <chat|mcp> <user> <tool> ...`, arguments cut to 80 characters; calls that raise are not).
-- Tests: the full portal suite is `python -m unittest discover -s docker/portal/test` (37 tests: rotation, preview, publishing, claude; no Docker). `test_claude.py` alone covers OAuth, MCP protocol, tools and chat. Bad input to the portal's JSON endpoints returns 400. App keys rotate only when a user loses access, asynchronously, and the sweep retries (`rotate_pending`).
+- Tests: the full portal suite is `python -m unittest discover -s docker/portal/test` (55 tests: audit fixes, rotation, preview, publishing, claude; no Docker). `test_claude.py` alone covers OAuth, MCP protocol, tools and chat. Bad input to the portal's JSON endpoints returns 400. App keys rotate only when a user loses access, asynchronously, and the sweep retries (`rotate_pending`).
 
 ## Published apps (persistent queries for Community)
 
@@ -308,3 +308,13 @@ own dashboard layout.
 The implementation lives under `docker/portal/`. See the
 [version-pinned IDE patch](ide-patch/README.md) for frontend build and upgrade
 requirements. The existing app catalog publishing form remains available.
+
+## Code layout
+
+`portal.py` is the entry point (`main`, `hash-password`, `mint`); the rest is flat modules (the Dockerfile copies `*.py`):
+
+- `config.py` (environment), `auth.py` (JWT, passwords, users, group limits), `app.py` (the `App` object: sessions, offboarding, reaper).
+- `dockerapi.py` (Docker Engine API, `CONTAINER_CAPS`), `containers.py` (host labels, Traefik labels, the create-container request, token write: shared by user servers and apps), `servers.py` (one container per user).
+- `handler.py` (sign-in, home, forward-auth) with `routes_claude.py` (chat, Connect Claude, OAuth consent) and `routes_apps.py` (app pages, `/internal/apps/connect`) mixed in; `pages.py` (HTML), `apps_ui.py`, `chat_ui.py`; `mcp_http.py` (the MCP/OAuth port).
+- `apps.py` (published apps), `apprunner.py` (the in-app script), `apps_tools.py` (app_* tools), `publishing.py`, `preview.py`.
+- `tools.py` (tool registry and notebook/QuestDB tools), `chat.py`, `mcpserver.py`, `oauth.py`, `dhexec.py`.
