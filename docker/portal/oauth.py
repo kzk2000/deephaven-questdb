@@ -73,7 +73,12 @@ def redirect_matches(registered, given):
         return False
     for r in registered:  # loopback: any port (RFC 8252 7.3; Claude Code uses localhost too)
         u = urllib.parse.urlsplit(r)
-        if LOOPBACK.match(r) and u.hostname == g.hostname and u.path == g.path and u.query == g.query:
+        if (
+            LOOPBACK.match(r)
+            and u.hostname == g.hostname
+            and u.path == g.path
+            and u.query == g.query
+        ):
             return True
     return False
 
@@ -117,9 +122,13 @@ class OAuthServer:
 
     # ---------------------------------------------------------------- metadata
     def resource_metadata(self):
-        return {"resource": self.resource, "authorization_servers": [self.issuer],
-                "scopes_supported": [SCOPE], "bearer_methods_supported": ["header"],
-                "resource_name": "Deephaven on QuestDB"}
+        return {
+            "resource": self.resource,
+            "authorization_servers": [self.issuer],
+            "scopes_supported": [SCOPE],
+            "bearer_methods_supported": ["header"],
+            "resource_name": "Deephaven on QuestDB",
+        }
 
     def server_metadata(self):
         return {
@@ -147,8 +156,12 @@ class OAuthServer:
         if not isinstance(meta, dict):
             raise OAuthError("invalid_client_metadata", "JSON object expected")
         uris = meta.get("redirect_uris")
-        if not isinstance(uris, list) or not uris or len(uris) > 10 or not all(
-                isinstance(u, str) and valid_redirect(u) for u in uris):
+        if (
+            not isinstance(uris, list)
+            or not uris
+            or len(uris) > 10
+            or not all(isinstance(u, str) and valid_redirect(u) for u in uris)
+        ):
             raise OAuthError("invalid_redirect_uri", "redirect_uris: HTTPS or loopback http URLs")
         name = str(meta.get("client_name") or "MCP client")[:80]
         with self.lock:
@@ -156,18 +169,31 @@ class OAuthServer:
             if len(self.db["clients"]) >= MAX_CLIENTS:
                 raise OAuthError("temporarily_unavailable", "too many registered clients", 503)
             cid = "mcp-" + secrets.token_urlsafe(16)
-            c = {"client_id": cid, "client_name": name, "redirect_uris": uris,
-                 "client_uri": meta.get("client_uri") if isinstance(meta.get("client_uri"), str) else None,
-                 "created": int(time.time())}
+            c = {
+                "client_id": cid,
+                "client_name": name,
+                "redirect_uris": uris,
+                "client_uri": meta.get("client_uri")
+                if isinstance(meta.get("client_uri"), str)
+                else None,
+                "created": int(time.time()),
+            }
             self.db["clients"][cid] = c
             self._save()
-        return {**c, "client_id_issued_at": c["created"], "token_endpoint_auth_method": "none",
-                "grant_types": ["authorization_code", "refresh_token"], "response_types": ["code"]}
+        return {
+            **c,
+            "client_id_issued_at": c["created"],
+            "token_endpoint_auth_method": "none",
+            "grant_types": ["authorization_code", "refresh_token"],
+            "response_types": ["code"],
+        }
 
     def _prune_clients(self):
         used = {g["client_id"] for g in self.db["grants"].values()}
         cutoff = time.time() - 86400
-        for cid in [k for k, c in self.db["clients"].items() if k not in used and c["created"] < cutoff]:
+        for cid in [
+            k for k, c in self.db["clients"].items() if k not in used and c["created"] < cutoff
+        ]:
             del self.db["clients"][cid]
 
     def client(self, client_id):
@@ -186,7 +212,9 @@ class OAuthServer:
     def _cimd(self, url):
         u = urllib.parse.urlsplit(url)
         if u.scheme != "https" or not u.hostname or u.path in ("", "/") or u.fragment:
-            raise OAuthError("invalid_client", "client_id metadata URL must be HTTPS with a path", 401)
+            raise OAuthError(
+                "invalid_client", "client_id metadata URL must be HTTPS with a path", 401
+            )
         hit = self.cimd_cache.get(url)
         if hit and hit[0] > time.time():
             return hit[1]
@@ -195,11 +223,20 @@ class OAuthServer:
         except Exception as e:
             raise OAuthError("invalid_client", f"cannot fetch client metadata: {e}", 401) from None
         uris = doc.get("redirect_uris") if isinstance(doc, dict) else None
-        if not isinstance(doc, dict) or doc.get("client_id") != url or not isinstance(uris, list) or not all(
-                isinstance(x, str) and valid_redirect(x) for x in uris):
+        if (
+            not isinstance(doc, dict)
+            or doc.get("client_id") != url
+            or not isinstance(uris, list)
+            or not all(isinstance(x, str) and valid_redirect(x) for x in uris)
+        ):
             raise OAuthError("invalid_client", "client metadata document invalid", 401)
-        c = {"client_id": url, "client_name": str(doc.get("client_name") or u.hostname)[:80],
-             "redirect_uris": uris, "client_uri": doc.get("client_uri"), "cimd": True}
+        c = {
+            "client_id": url,
+            "client_name": str(doc.get("client_name") or u.hostname)[:80],
+            "redirect_uris": uris,
+            "client_uri": doc.get("client_uri"),
+            "cimd": True,
+        }
         self.cimd_cache[url] = (time.time() + 3600, c)
         return c
 
@@ -209,30 +246,59 @@ class OAuthServer:
         (bad client or redirect URI) raise OAuthError; others are returned to the client."""
         cid = q.get("client_id") or ""
         client = self.client(cid)
-        redirect = q.get("redirect_uri") or (client["redirect_uris"][0] if len(client["redirect_uris"]) == 1 else "")
+        redirect = q.get("redirect_uri") or (
+            client["redirect_uris"][0] if len(client["redirect_uris"]) == 1 else ""
+        )
         if not redirect or not redirect_matches(client["redirect_uris"], redirect):
             raise OAuthError("invalid_request", "redirect_uri is not registered for this client")
-        p = {"client_id": cid, "redirect_uri": redirect, "state": q.get("state") or "",
-             "code_challenge": q.get("code_challenge") or "", "scope": q.get("scope") or SCOPE,
-             "resource": q.get("resource") or self.resource}
+        p = {
+            "client_id": cid,
+            "redirect_uri": redirect,
+            "state": q.get("state") or "",
+            "code_challenge": q.get("code_challenge") or "",
+            "scope": q.get("scope") or SCOPE,
+            "resource": q.get("resource") or self.resource,
+        }
         if q.get("response_type") != "code":
             p["error"] = ("unsupported_response_type", "response_type must be code")
-        elif q.get("code_challenge_method") != "S256" or not re.fullmatch(r"[A-Za-z0-9_-]{43,128}", p["code_challenge"]):
+        elif q.get("code_challenge_method") != "S256" or not re.fullmatch(
+            r"[A-Za-z0-9_-]{43,128}", p["code_challenge"]
+        ):
             p["error"] = ("invalid_request", "PKCE with code_challenge_method=S256 is required")
         elif p["resource"].rstrip("/") != self.resource.rstrip("/"):
             p["error"] = ("invalid_target", "unknown resource")
         return client, p
 
     def consent_token(self, user, p):
-        msg = json.dumps([user, p["client_id"], p["redirect_uri"], p["code_challenge"], p["state"],
-                          int(time.time()) // 600], separators=(",", ":"))
+        msg = json.dumps(
+            [
+                user,
+                p["client_id"],
+                p["redirect_uri"],
+                p["code_challenge"],
+                p["state"],
+                int(time.time()) // 600,
+            ],
+            separators=(",", ":"),
+        )
         return _b64(hmac.new(self.key, msg.encode(), hashlib.sha256).digest())
 
     def check_consent(self, user, p, token):
         for skew in (0, 1):
-            msg = json.dumps([user, p["client_id"], p["redirect_uri"], p["code_challenge"], p["state"],
-                              int(time.time()) // 600 - skew], separators=(",", ":"))
-            if hmac.compare_digest(token or "", _b64(hmac.new(self.key, msg.encode(), hashlib.sha256).digest())):
+            msg = json.dumps(
+                [
+                    user,
+                    p["client_id"],
+                    p["redirect_uri"],
+                    p["code_challenge"],
+                    p["state"],
+                    int(time.time()) // 600 - skew,
+                ],
+                separators=(",", ":"),
+            )
+            if hmac.compare_digest(
+                token or "", _b64(hmac.new(self.key, msg.encode(), hashlib.sha256).digest())
+            ):
                 return True
         return False
 
@@ -242,9 +308,14 @@ class OAuthServer:
             now = time.time()
             for k in [k for k, v in self.codes.items() if v["exp"] < now]:
                 del self.codes[k]
-            self.codes[_h(code)] = {"user": user, "client_id": client["client_id"],
-                                    "client_name": client["client_name"], "redirect_uri": p["redirect_uri"],
-                                    "challenge": p["code_challenge"], "exp": now + CODE_TTL}
+            self.codes[_h(code)] = {
+                "user": user,
+                "client_id": client["client_id"],
+                "client_name": client["client_name"],
+                "redirect_uri": p["redirect_uri"],
+                "challenge": p["code_challenge"],
+                "exp": now + CODE_TTL,
+            }
         q = {"code": code, "iss": self.issuer}
         if p["state"]:
             q["state"] = p["state"]
@@ -276,12 +347,19 @@ class OAuthServer:
             raise OAuthError("invalid_grant", "redirect_uri mismatch")
         verifier = f.get("code_verifier") or ""
         if not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier) or not hmac.compare_digest(
-                _b64(hashlib.sha256(verifier.encode()).digest()), c["challenge"]):
+            _b64(hashlib.sha256(verifier.encode()).digest()), c["challenge"]
+        ):
             raise OAuthError("invalid_grant", "PKCE verification failed")
         gid = secrets.token_urlsafe(12)
         with self.lock:
-            self.db["grants"][gid] = {"user": c["user"], "client_id": c["client_id"], "client_name": c["client_name"],
-                                      "kind": "oauth", "created": int(time.time()), "last_used": int(time.time())}
+            self.db["grants"][gid] = {
+                "user": c["user"],
+                "client_id": c["client_id"],
+                "client_name": c["client_name"],
+                "kind": "oauth",
+                "created": int(time.time()),
+                "last_used": int(time.time()),
+            }
             out = self._tokens(gid)
             self._save()
         return out
@@ -312,12 +390,21 @@ class OAuthServer:
             g["old_refresh"] = (g.get("old_refresh", []) + [g["refresh"]])[-5:]
         g["refresh"] = _h(refresh)
         g["refresh_exp"] = int(time.time()) + REFRESH_TTL
-        return {"access_token": self.sign(g["user"], gid, ACCESS_TTL), "token_type": "Bearer",
-                "expires_in": ACCESS_TTL, "refresh_token": refresh, "scope": SCOPE}
+        return {
+            "access_token": self.sign(g["user"], gid, ACCESS_TTL),
+            "token_type": "Bearer",
+            "expires_in": ACCESS_TTL,
+            "refresh_token": refresh,
+            "scope": SCOPE,
+        }
 
     def sign(self, user, gid, ttl):
-        payload = _b64(json.dumps({"sub": user, "gid": gid, "aud": self.resource,
-                                   "exp": int(time.time()) + int(ttl)}, separators=(",", ":")).encode())
+        payload = _b64(
+            json.dumps(
+                {"sub": user, "gid": gid, "aud": self.resource, "exp": int(time.time()) + int(ttl)},
+                separators=(",", ":"),
+            ).encode()
+        )
         sig = _b64(hmac.new(self.key, payload.encode(), hashlib.sha256).digest())
         return f"qdbm.{payload}.{sig}"
 
@@ -328,7 +415,8 @@ class OAuthServer:
         except ValueError:
             return None
         if prefix != "qdbm" or not hmac.compare_digest(
-                sig, _b64(hmac.new(self.key, payload.encode(), hashlib.sha256).digest())):
+            sig, _b64(hmac.new(self.key, payload.encode(), hashlib.sha256).digest())
+        ):
             return None
         try:
             c = json.loads(_unb64(payload))
@@ -358,21 +446,37 @@ class OAuthServer:
     def personal_token(self, user, label, days):
         gid = secrets.token_urlsafe(12)
         with self.lock:
-            self.db["grants"][gid] = {"user": user, "client_id": "pat", "client_name": label[:60] or "token",
-                                      "kind": "pat", "created": int(time.time()), "last_used": 0,
-                                      "expires": int(time.time() + days * 86400)}
+            self.db["grants"][gid] = {
+                "user": user,
+                "client_id": "pat",
+                "client_name": label[:60] or "token",
+                "kind": "pat",
+                "created": int(time.time()),
+                "last_used": 0,
+                "expires": int(time.time() + days * 86400),
+            }
             self._save()
         return self.sign(user, gid, days * 86400)
 
     def grants_of(self, user):
         now = time.time()
         with self.lock:
-            for gid in [k for k, g in self.db["grants"].items()
-                        if g.get("expires", now + 1) < now or (g["kind"] == "oauth" and g.get("refresh_exp", now + 1) < now)]:
+            for gid in [
+                k
+                for k, g in self.db["grants"].items()
+                if g.get("expires", now + 1) < now
+                or (g["kind"] == "oauth" and g.get("refresh_exp", now + 1) < now)
+            ]:
                 del self.db["grants"][gid]
-            return [{"id": k, **{x: g[x] for x in ("client_name", "kind", "created", "last_used") if x in g},
-                     "expires": g.get("expires")}
-                    for k, g in self.db["grants"].items() if g["user"] == user]
+            return [
+                {
+                    "id": k,
+                    **{x: g[x] for x in ("client_name", "kind", "created", "last_used") if x in g},
+                    "expires": g.get("expires"),
+                }
+                for k, g in self.db["grants"].items()
+                if g["user"] == user
+            ]
 
     def revoke(self, user, gid):
         with self.lock:

@@ -14,16 +14,28 @@ def overview(app, user):
         for name in app.apps.visible(user):
             a = app.apps.get(name)
             status = app.apps.status(name)
-            entries.append({"name": name, "title": a.get("title") or name,
-                            "description": a.get("description") or "",
-                            "owner": a["owner"], "state": status["state"],
-                            "version": a.get("current"),
-                            "can_manage": app.apps.can_manage(user, name)})
-    return {"user": {"name": user, "is_admin": bool(u and u.is_admin)},
-            "workspace": {"state": st["state"]}, "apps": entries,
-            "features": {"apps": app.apps is not None, "assistant": app.chat.enabled,
-                         "connections": app.cfg.mcp_enabled},
-            "logout_url": app.cfg.logout_url if app.cfg.auth == "proxy" else None}
+            entries.append(
+                {
+                    "name": name,
+                    "title": a.get("title") or name,
+                    "description": a.get("description") or "",
+                    "owner": a["owner"],
+                    "state": status["state"],
+                    "version": a.get("current"),
+                    "can_manage": app.apps.can_manage(user, name),
+                }
+            )
+    return {
+        "user": {"name": user, "is_admin": bool(u and u.is_admin)},
+        "workspace": {"state": st["state"]},
+        "apps": entries,
+        "features": {
+            "apps": app.apps is not None,
+            "assistant": app.chat.enabled,
+            "connections": app.cfg.mcp_enabled,
+        },
+        "logout_url": app.cfg.logout_url if app.cfg.auth == "proxy" else None,
+    }
 
 
 def get(handler, path, user, login_page):
@@ -39,18 +51,22 @@ def get(handler, path, user, login_page):
         try:
             handler._json(200, overview(handler.app, user))
         except Exception:
-            handler._json(503, {"error": "Workspace status is temporarily unavailable. Please retry."})
+            handler._json(
+                503, {"error": "Workspace status is temporarily unavailable. Please retry."}
+            )
         return True
     if path == "/preview":
         handler._redirect("/preview/")
         return True
-    relative = path[len("/preview/"):]
+    relative = path[len("/preview/") :]
     if relative and not relative.startswith("assets/"):
         handler._send(404, b"Not found", "text/plain")
         return True
     target = (DIST / (relative or "index.html")).resolve()
     if not target.is_relative_to(DIST.resolve()) or not target.is_file():
-        handler._send(404, b"Preview asset unavailable. Build docker/portal/frontend first.", "text/plain")
+        handler._send(
+            404, b"Preview asset unavailable. Build docker/portal/frontend first.", "text/plain"
+        )
         return True
     mime = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
     handler._send(200, target.read_bytes(), mime)
@@ -68,5 +84,8 @@ def post(handler, path, user):
         handler.app.servers.ensure(user)
         handler._json(200, {"state": handler.app.servers.status(user)["state"]})
     except Exception:
-        handler._json(503, {"error": "Could not start your workspace. Please retry or contact an administrator."})
+        handler._json(
+            503,
+            {"error": "Could not start your workspace. Please retry or contact an administrator."},
+        )
     return True

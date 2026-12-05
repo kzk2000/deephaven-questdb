@@ -28,7 +28,7 @@ PSK_AUTH = "io.deephaven.authentication.psk.PskAuthenticationHandler"
 
 # Runs inside Deephaven's Python. Keep it dependency-free (deephaven modules imported lazily)
 # and Python 3.9+ compatible.
-WRAPPER = r'''
+WRAPPER = r"""
 def _qdb_assistant(_G, _mode, _code, _arg, _path, _limit):
     import ast, contextlib, io, json, os, time, traceback
 
@@ -152,16 +152,18 @@ def _qdb_assistant(_G, _mode, _code, _arg, _path, _limit):
 
 _qdb_assistant(globals(), @MODE@, @CODE@, @ARG@, @PATH@, @LIMIT@)
 del _qdb_assistant
-'''
+"""
 
 
 def build_script(mode, code="", arg=None, path=None, limit=DEFAULT_LIMIT):
     """The script sent to Deephaven. json.dumps produces valid Python string literals."""
-    return (WRAPPER.replace("@MODE@", json.dumps(mode))
-            .replace("@ARG@", json.dumps(json.dumps(arg) if arg is not None else ""))
-            .replace("@PATH@", json.dumps(path))
-            .replace("@LIMIT@", str(int(limit)))
-            .replace("@CODE@", json.dumps(code or "")))  # last: the code may contain @...@
+    return (
+        WRAPPER.replace("@MODE@", json.dumps(mode))
+        .replace("@ARG@", json.dumps(json.dumps(arg) if arg is not None else ""))
+        .replace("@PATH@", json.dumps(path))
+        .replace("@LIMIT@", str(int(limit)))
+        .replace("@CODE@", json.dumps(code or ""))
+    )  # last: the code may contain @...@
 
 
 class NotReady(Exception):
@@ -173,7 +175,9 @@ class Executor:
 
     def __init__(self, timeout=120):
         self.timeout = timeout
-        self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=16, thread_name_prefix="dhexec")
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=16, thread_name_prefix="dhexec"
+        )
         self._pending = {}  # run_id -> (user, future, path)
 
     def run(self, user, mode, code="", arg=None, timeout=None):
@@ -185,8 +189,12 @@ class Executor:
             res = fut.result(timeout=timeout or self.timeout)
         except concurrent.futures.TimeoutError:
             self._pending[run_id] = (user, fut, path)
-            return {"ok": True, "status": "running", "run_id": run_id,
-                    "message": f"still running after {timeout or self.timeout} s; ask for run_result('{run_id}') later"}
+            return {
+                "ok": True,
+                "status": "running",
+                "run_id": run_id,
+                "message": f"still running after {timeout or self.timeout} s; ask for run_result('{run_id}') later",
+            }
         res["run_id"] = run_id
         return res
 
@@ -229,7 +237,9 @@ class DeephavenExecutor(Executor):
             raise RuntimeError("pydeephaven is not installed in the portal image") from e
         c = self.docker.inspect(self.servers.name(user))
         if c is None or not c["State"].get("Running"):
-            raise NotReady("your Deephaven server is not running; start it first (server_control start)")
+            raise NotReady(
+                "your Deephaven server is not running; start it first (server_control start)"
+            )
         psk = c["Config"]["Labels"].get("io.qdb.portal.psk")
         nets = c["NetworkSettings"].get("Networks") or {}
         ip = (nets.get(self.servers.cfg.network) or {}).get("IPAddress") or self.servers.name(user)
@@ -243,10 +253,18 @@ class DeephavenExecutor(Executor):
             except Exception:
                 pass
         try:
-            s = Session(host=ip, port=10000, auth_type=PSK_AUTH, auth_token=psk,
-                        session_type="python", never_timeout=True)
+            s = Session(
+                host=ip,
+                port=10000,
+                auth_type=PSK_AUTH,
+                auth_token=psk,
+                session_type="python",
+                never_timeout=True,
+            )
         except Exception as e:
-            raise NotReady(f"your Deephaven server is starting or unreachable ({type(e).__name__}); try again shortly") from e
+            raise NotReady(
+                f"your Deephaven server is starting or unreachable ({type(e).__name__}); try again shortly"
+            ) from e
         self._sessions[user] = (key, s)
         return s
 
@@ -289,6 +307,7 @@ class FakeExecutor(Executor):
     def _execute(self, user, script, path):
         import os
         import tempfile
+
         g = self.scopes.setdefault(user, {"__name__": "__main__"})
         local = os.path.join(tempfile.gettempdir(), "qdb-fake", user) + path
         exec(compile(script.replace(json.dumps(path), json.dumps(local)), "<string>", "exec"), g)

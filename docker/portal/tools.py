@@ -40,27 +40,49 @@ class ToolError(Exception):
 TOOLS = {}
 
 
-def tool(name, description, properties=None, required=(), read_only=False, destructive=False,
-         idempotent=False, title=None, requires=None):
+def tool(
+    name,
+    description,
+    properties=None,
+    required=(),
+    read_only=False,
+    destructive=False,
+    idempotent=False,
+    title=None,
+    requires=None,
+):
     def deco(fn):
         TOOLS[name] = {
             "name": name,
             "title": title or name.replace("_", " ").capitalize(),
             "description": description.strip(),
-            "input_schema": {"type": "object", "properties": properties or {}, "required": list(required),
-                             "additionalProperties": False},
-            "annotations": {"readOnlyHint": read_only, "destructiveHint": destructive,
-                            "idempotentHint": idempotent, "openWorldHint": False},
+            "input_schema": {
+                "type": "object",
+                "properties": properties or {},
+                "required": list(required),
+                "additionalProperties": False,
+            },
+            "annotations": {
+                "readOnlyHint": read_only,
+                "destructiveHint": destructive,
+                "idempotentHint": idempotent,
+                "openWorldHint": False,
+            },
             "handler": fn,
             "requires": requires,  # an optional App service (e.g. "apps"): hidden when it is off
         }
         return fn
+
     return deco
 
 
 def available(app):
     """The tools this portal offers (optional services that are off are left out)."""
-    return [t for t in TOOLS.values() if not t["requires"] or getattr(app, t["requires"], None) is not None]
+    return [
+        t
+        for t in TOOLS.values()
+        if not t["requires"] or getattr(app, t["requires"], None) is not None
+    ]
 
 
 def register(name, description, handler, **kw):
@@ -105,9 +127,15 @@ class Context:
 
     def log(self, name, args, out):
         self.app.servers.state.setdefault(self.user, {})["last_tool"] = time.time()  # idle sweep
-        brief = {k: (v if not isinstance(v, str) or len(v) < 80 else v[:77] + "...") for k, v in args.items()}
-        print(f"tool {self.via} {self.user} {name} {json.dumps(brief)[:300]} -> "
-              f"{'error' if out.get('is_error') else 'ok'}", flush=True)
+        brief = {
+            k: (v if not isinstance(v, str) or len(v) < 80 else v[:77] + "...")
+            for k, v in args.items()
+        }
+        print(
+            f"tool {self.via} {self.user} {name} {json.dumps(brief)[:300]} -> "
+            f"{'error' if out.get('is_error') else 'ok'}",
+            flush=True,
+        )
 
 
 # ---------------------------------------------------------------------------------- notebooks
@@ -116,7 +144,7 @@ class Context:
 def norm_path(path, write=False):
     p = (path or "").strip().replace("\\", "/").lstrip("/")
     if p.startswith("notebooks/"):
-        p = p[len("notebooks/"):]
+        p = p[len("notebooks/") :]
     p = posixpath.normpath(p) if p else ""
     if p in (".", ""):
         if write:
@@ -124,10 +152,14 @@ def norm_path(path, write=False):
         return ""
     parts = p.split("/")
     if any(x in ("..", "") or x.startswith(".") for x in parts):
-        raise ToolError(f"bad path {path!r}: relative to the notebooks folder, no '..' or hidden parts")
+        raise ToolError(
+            f"bad path {path!r}: relative to the notebooks folder, no '..' or hidden parts"
+        )
     if write and parts[0] == "shared":
-        raise ToolError("notebooks/shared is the read-only repo copy; write your own file (e.g. "
-                        f"{parts[-1]}) instead")
+        raise ToolError(
+            "notebooks/shared is the read-only repo copy; write your own file (e.g. "
+            f"{parts[-1]}) instead"
+        )
     return p
 
 
@@ -138,7 +170,9 @@ class NotebookStore:
     def _container(self, user):
         name = self.servers.name(user)
         if self.docker.inspect(name) is None:
-            raise ToolError("your Deephaven server does not exist yet: start it first (server_control start)")
+            raise ToolError(
+                "your Deephaven server does not exist yet: start it first (server_control start)"
+            )
         return name
 
     def _members(self, container, path, limit=5000):
@@ -174,12 +208,17 @@ class NotebookStore:
         entries = []
         for m in members:
             name = m.name
-            name = name[len(base):].lstrip("/") if name.startswith(base) else name
+            name = name[len(base) :].lstrip("/") if name.startswith(base) else name
             if not name or any(x.startswith(".") for x in name.split("/")):
                 continue
-            entries.append({"path": posixpath.join(rel, name) if rel else name, "dir": m.isdir(),
-                            "size": m.size if m.isfile() else None,
-                            "modified": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(m.mtime))})
+            entries.append(
+                {
+                    "path": posixpath.join(rel, name) if rel else name,
+                    "dir": m.isdir(),
+                    "size": m.size if m.isfile() else None,
+                    "modified": time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(m.mtime)),
+                }
+            )
         return sorted(entries, key=lambda e: e["path"])
 
     def read(self, user, path, container=None):
@@ -216,7 +255,13 @@ class NotebookStore:
                     if d not in made:
                         made.add(d)
                         ti = tarfile.TarInfo(d)
-                        ti.type, ti.mode, ti.mtime, ti.uid, ti.gid = tarfile.DIRTYPE, 0o755, now, uid, gid
+                        ti.type, ti.mode, ti.mtime, ti.uid, ti.gid = (
+                            tarfile.DIRTYPE,
+                            0o755,
+                            now,
+                            uid,
+                            gid,
+                        )
                         tar.addfile(ti)
                 ti = tarfile.TarInfo(rel)
                 ti.size, ti.mode, ti.mtime, ti.uid, ti.gid = len(data), 0o644, now, uid, gid
@@ -242,13 +287,21 @@ class NotebookStore:
         version = None
         files = [(rel, data)]
         if old is not None:
-            version = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + hashlib.sha256(
-                old.encode()).hexdigest()[:8]
+            version = (
+                time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+                + "-"
+                + hashlib.sha256(old.encode()).hexdigest()[:8]
+            )
             self._put(c, [(f"{rel}/{version}", old.encode("utf-8"))], base=HISTORY)
         self._put(c, files)
         self._prune(c, rel)
-        return {"path": rel, "changed": True, "created": old is None, "previous_version": version,
-                "bytes": len(data)}
+        return {
+            "path": rel,
+            "changed": True,
+            "created": old is None,
+            "previous_version": version,
+            "bytes": len(data),
+        }
 
     def history(self, user, path):
         c = self._container(user)
@@ -265,7 +318,9 @@ class NotebookStore:
         if not re.fullmatch(r"\d{8}T\d{6}Z-[0-9a-f]{8}", version or ""):
             raise ToolError("version: one of the names notebook_history lists")
         try:
-            raw = self.docker.get_archive(c, posixpath.join(HISTORY, rel, version), max_bytes=MAX_FILE + 65536)
+            raw = self.docker.get_archive(
+                c, posixpath.join(HISTORY, rel, version), max_bytes=MAX_FILE + 65536
+            )
         except FileNotFoundError:
             raise ToolError(f"no version {version} of {rel}") from None
         with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
@@ -279,7 +334,11 @@ class NotebookStore:
         old = self.read(user, rel, container=c)
         if old is None:
             raise ToolError(f"no such notebook: {rel}")
-        version = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()) + "-" + hashlib.sha256(old.encode()).hexdigest()[:8]
+        version = (
+            time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+            + "-"
+            + hashlib.sha256(old.encode()).hexdigest()[:8]
+        )
         self._put(c, [(f"{rel}/{version}", old.encode("utf-8"))], base=HISTORY)
         code, out = self.docker.exec_run(c, ["rm", "-f", "--", posixpath.join(ROOT, rel)])
         if code != 0:
@@ -295,15 +354,20 @@ class NotebookStore:
         old = versions[:-KEEP_VERSIONS]
         if old:
             try:
-                self.docker.exec_run(c, ["rm", "-f", "--"] + [posixpath.join(HISTORY, rel, v) for v in old])
+                self.docker.exec_run(
+                    c, ["rm", "-f", "--"] + [posixpath.join(HISTORY, rel, v) for v in old]
+                )
             except Exception:
                 pass  # server stopped: pruned next time
 
 
 # ------------------------------------------------------------------------------------ QuestDB
 
-READ_ONLY_SQL = re.compile(r"^\s*(select|with|show|explain|describe|tables\s*\(|table_columns\s*\(|"
-                           r"table_partitions\s*\(|materialized_views\s*\(|wal_tables\s*\()", re.I)
+READ_ONLY_SQL = re.compile(
+    r"^\s*(select|with|show|explain|describe|tables\s*\(|table_columns\s*\(|"
+    r"table_partitions\s*\(|materialized_views\s*\(|wal_tables\s*\()",
+    re.I,
+)
 
 
 def strip_sql_comments(sql):
@@ -322,7 +386,9 @@ class QuestDb:
     def query(self, user, sql, limit=100, timeout=30):
         token, _ = self.mint(self.cfg.jwt_secret, user.name, user.groups, 120)
         params = urllib.parse.urlencode({"query": sql, "limit": f"0,{int(limit)}", "count": "true"})
-        req = urllib.request.Request(f"{self.base}/exec?{params}", headers={"Authorization": f"Bearer {token}"})
+        req = urllib.request.Request(
+            f"{self.base}/exec?{params}", headers={"Authorization": f"Bearer {token}"}
+        )
         try:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 return json.loads(r.read())
@@ -342,7 +408,7 @@ def fmt_rows(res, max_width=40):
 
     def cell(v):
         s = json.dumps(v) if isinstance(v, (list, dict)) else ("" if v is None else str(v))
-        return s if len(s) <= max_width else s[:max_width - 1] + "…"
+        return s if len(s) <= max_width else s[: max_width - 1] + "…"
 
     table = [cols] + [[cell(v) for v in r] for r in rows]
     widths = [max(len(r[i]) for r in table) for i in range(len(cols))]
@@ -400,12 +466,19 @@ def displayable(res):
 
 # -------------------------------------------------------------------------------------- tools
 
-PATH = {"type": "string", "description": "Notebook path relative to the notebooks folder, e.g. "
-        "'analysis/btc_vwap.py'. 'shared/...' is the read-only repo copy."}
+PATH = {
+    "type": "string",
+    "description": "Notebook path relative to the notebooks folder, e.g. "
+    "'analysis/btc_vwap.py'. 'shared/...' is the read-only repo copy.",
+}
 
 
-@tool("server_status", "Status of your Deephaven server: running or not, resources, data access groups.",
-      read_only=True, idempotent=True)
+@tool(
+    "server_status",
+    "Status of your Deephaven server: running or not, resources, data access groups.",
+    read_only=True,
+    idempotent=True,
+)
 def _server_status(ctx, args):
     st = ctx.app.servers.status(ctx.user)
     u = ctx.user_obj
@@ -418,9 +491,14 @@ def _server_status(ctx, args):
     return {"text": json.dumps(st, indent=1, default=str), "data": st}
 
 
-@tool("server_control", "Start, restart or stop your Deephaven server. Restart clears every variable in "
-      "the console (notebook files are kept); use it only when the server is stuck or the user asks.",
-      {"action": {"type": "string", "enum": ["start", "restart", "stop"]}}, ["action"], destructive=True)
+@tool(
+    "server_control",
+    "Start, restart or stop your Deephaven server. Restart clears every variable in "
+    "the console (notebook files are kept); use it only when the server is stuck or the user asks.",
+    {"action": {"type": "string", "enum": ["start", "restart", "stop"]}},
+    ["action"],
+    destructive=True,
+)
 def _server_control(ctx, args):
     a = args["action"]
     s = ctx.app.servers
@@ -442,9 +520,14 @@ def _server_control(ctx, args):
     return "Server starting (not ready after 90 s; check server_status in a moment)."
 
 
-@tool("notebook_list", "List notebook files (path, size, last modified) in your server's notebook folder, "
-      "the same files the Deephaven IDE's File Explorer shows.",
-      {"path": {"type": "string", "description": "Sub-folder (default: all)."}}, read_only=True, idempotent=True)
+@tool(
+    "notebook_list",
+    "List notebook files (path, size, last modified) in your server's notebook folder, "
+    "the same files the Deephaven IDE's File Explorer shows.",
+    {"path": {"type": "string", "description": "Sub-folder (default: all)."}},
+    read_only=True,
+    idempotent=True,
+)
 def _notebook_list(ctx, args):
     entries = ctx.app.notebooks.list(ctx.user, args.get("path", ""))
     files = [e for e in entries if not e["dir"]]
@@ -456,7 +539,14 @@ def _notebook_list(ctx, args):
     return {"text": "\n".join(lines), "data": {"entries": files}}
 
 
-@tool("notebook_read", "Read a notebook file.", {"path": PATH}, ["path"], read_only=True, idempotent=True)
+@tool(
+    "notebook_read",
+    "Read a notebook file.",
+    {"path": PATH},
+    ["path"],
+    read_only=True,
+    idempotent=True,
+)
 def _notebook_read(ctx, args):
     text = ctx.app.notebooks.read(ctx.user, args["path"])
     if text is None:
@@ -464,11 +554,14 @@ def _notebook_read(ctx, args):
     return {"text": text if text else "(empty file)", "data": {"path": norm_path(args["path"])}}
 
 
-@tool("notebook_write", "Create or overwrite a notebook file with the full content. The previous content "
-      "is kept as a version (notebook_history / notebook_restore). For small changes to an existing "
-      "file prefer notebook_edit.",
-      {"path": PATH, "content": {"type": "string", "description": "The complete file content."}},
-      ["path", "content"])
+@tool(
+    "notebook_write",
+    "Create or overwrite a notebook file with the full content. The previous content "
+    "is kept as a version (notebook_history / notebook_restore). For small changes to an existing "
+    "file prefer notebook_edit.",
+    {"path": PATH, "content": {"type": "string", "description": "The complete file content."}},
+    ["path", "content"],
+)
 def _notebook_write(ctx, args):
     r = ctx.app.notebooks.write(ctx.user, args["path"], args["content"])
     if not r["changed"]:
@@ -476,15 +569,25 @@ def _notebook_write(ctx, args):
     msg = f"{'Created' if r.get('created') else 'Saved'} {r['path']} ({r['bytes']:,} bytes)."
     if r.get("previous_version"):
         msg += f" Previous content kept as version {r['previous_version']}."
-    msg += " If it is open in the Deephaven IDE, the user should close and reopen it (an open editor tab " \
-           "keeps its old text and would save it back)."
+    msg += (
+        " If it is open in the Deephaven IDE, the user should close and reopen it (an open editor tab "
+        "keeps its old text and would save it back)."
+    )
     return {"text": msg, "data": r}
 
 
-@tool("notebook_edit", "Replace text in a notebook: old_text must occur exactly once (or set replace_all). "
-      "Keeps the previous content as a version.",
-      {"path": PATH, "old_text": {"type": "string"}, "new_text": {"type": "string"},
-       "replace_all": {"type": "boolean", "default": False}}, ["path", "old_text", "new_text"])
+@tool(
+    "notebook_edit",
+    "Replace text in a notebook: old_text must occur exactly once (or set replace_all). "
+    "Keeps the previous content as a version.",
+    {
+        "path": PATH,
+        "old_text": {"type": "string"},
+        "new_text": {"type": "string"},
+        "replace_all": {"type": "boolean", "default": False},
+    },
+    ["path", "old_text", "new_text"],
+)
 def _notebook_edit(ctx, args):
     store = ctx.app.notebooks
     text = store.read(ctx.user, args["path"])
@@ -492,101 +595,180 @@ def _notebook_edit(ctx, args):
         raise ToolError(f"no such notebook: {norm_path(args['path'])}")
     n = text.count(args["old_text"])
     if n == 0:
-        raise ToolError("old_text not found (it must match exactly, whitespace included); read the file first")
+        raise ToolError(
+            "old_text not found (it must match exactly, whitespace included); read the file first"
+        )
     if n > 1 and not args.get("replace_all"):
         raise ToolError(f"old_text occurs {n} times; give more context or set replace_all")
-    new = text.replace(args["old_text"], args["new_text"]) if args.get("replace_all") else \
-        text.replace(args["old_text"], args["new_text"], 1)
+    new = (
+        text.replace(args["old_text"], args["new_text"])
+        if args.get("replace_all")
+        else text.replace(args["old_text"], args["new_text"], 1)
+    )
     r = store.write(ctx.user, args["path"], new)
-    return {"text": f"Edited {r['path']} ({n if args.get('replace_all') else 1} replacement(s)); previous "
-                    f"content kept as version {r.get('previous_version')}.", "data": r}
+    return {
+        "text": f"Edited {r['path']} ({n if args.get('replace_all') else 1} replacement(s)); previous "
+        f"content kept as version {r.get('previous_version')}.",
+        "data": r,
+    }
 
 
-@tool("notebook_history", "Saved versions of a notebook (newest first), kept on every write by these tools.",
-      {"path": PATH}, ["path"], read_only=True, idempotent=True)
+@tool(
+    "notebook_history",
+    "Saved versions of a notebook (newest first), kept on every write by these tools.",
+    {"path": PATH},
+    ["path"],
+    read_only=True,
+    idempotent=True,
+)
 def _notebook_history(ctx, args):
     v = ctx.app.notebooks.history(ctx.user, args["path"])
     return {"text": "\n".join(v) if v else "No saved versions.", "data": {"versions": v}}
 
 
-@tool("notebook_restore", "Restore a saved version of a notebook (the current content becomes a version too).",
-      {"path": PATH, "version": {"type": "string"}}, ["path", "version"])
+@tool(
+    "notebook_restore",
+    "Restore a saved version of a notebook (the current content becomes a version too).",
+    {"path": PATH, "version": {"type": "string"}},
+    ["path", "version"],
+)
 def _notebook_restore(ctx, args):
     r = ctx.app.notebooks.restore(ctx.user, args["path"], args["version"])
     return {"text": f"Restored {r['path']} to {args['version']}.", "data": r}
 
 
-@tool("notebook_delete", "Delete a notebook (its content is kept as a version, so notebook_restore can bring "
-      "it back). Needs the server running.", {"path": PATH}, ["path"], destructive=True)
+@tool(
+    "notebook_delete",
+    "Delete a notebook (its content is kept as a version, so notebook_restore can bring "
+    "it back). Needs the server running.",
+    {"path": PATH},
+    ["path"],
+    destructive=True,
+)
 def _notebook_delete(ctx, args):
     r = ctx.app.notebooks.delete(ctx.user, args["path"])
     return {"text": f"Deleted {r['path']} (kept as version {r['kept_as_version']}).", "data": r}
 
 
-@tool("run_code", "Run Python in your Deephaven server's console scope, the same scope as the IDE console: "
-      "variables you create appear in the user's Panels. Prints and a trailing expression are returned, "
-      "plus the variables created, changed or removed (tables with row counts and columns).",
-      {"code": {"type": "string"}, "timeout_seconds": {"type": "integer", "minimum": 5, "maximum": 600,
-                                                      "default": 120}}, ["code"])
+@tool(
+    "run_code",
+    "Run Python in your Deephaven server's console scope, the same scope as the IDE console: "
+    "variables you create appear in the user's Panels. Prints and a trailing expression are returned, "
+    "plus the variables created, changed or removed (tables with row counts and columns).",
+    {
+        "code": {"type": "string"},
+        "timeout_seconds": {"type": "integer", "minimum": 5, "maximum": 600, "default": 120},
+    },
+    ["code"],
+)
 def _run_code(ctx, args):
     res = ctx.app.executor.run(ctx.user, "run", args["code"], timeout=args.get("timeout_seconds"))
-    return {"text": fmt_run(res), "data": {"display": displayable(res), "run_id": res.get("run_id")},
-            "is_error": not res.get("ok", False)}
+    return {
+        "text": fmt_run(res),
+        "data": {"display": displayable(res), "run_id": res.get("run_id")},
+        "is_error": not res.get("ok", False),
+    }
 
 
-@tool("run_notebook", "Run a notebook file in your server's console scope (like the IDE's Run All).",
-      {"path": PATH, "timeout_seconds": {"type": "integer", "minimum": 5, "maximum": 600, "default": 180}},
-      ["path"])
+@tool(
+    "run_notebook",
+    "Run a notebook file in your server's console scope (like the IDE's Run All).",
+    {
+        "path": PATH,
+        "timeout_seconds": {"type": "integer", "minimum": 5, "maximum": 600, "default": 180},
+    },
+    ["path"],
+)
 def _run_notebook(ctx, args):
     text = ctx.app.notebooks.read(ctx.user, args["path"])
     if text is None:
         raise ToolError(f"no such notebook: {norm_path(args['path'])}")
     res = ctx.app.executor.run(ctx.user, "run", text, timeout=args.get("timeout_seconds") or 180)
-    return {"text": fmt_run(res), "data": {"display": displayable(res), "run_id": res.get("run_id")},
-            "is_error": not res.get("ok", False)}
+    return {
+        "text": fmt_run(res),
+        "data": {"display": displayable(res), "run_id": res.get("run_id")},
+        "is_error": not res.get("ok", False),
+    }
 
 
-@tool("run_result", "Result of a run that was still running when run_code / run_notebook returned.",
-      {"run_id": {"type": "string"}}, ["run_id"], read_only=True)
+@tool(
+    "run_result",
+    "Result of a run that was still running when run_code / run_notebook returned.",
+    {"run_id": {"type": "string"}},
+    ["run_id"],
+    read_only=True,
+)
 def _run_result(ctx, args):
     res = ctx.app.executor.result(ctx.user, args["run_id"])
     if res.get("status") == "running":
         return "Still running."
-    return {"text": fmt_run(res), "data": {"display": displayable(res)}, "is_error": not res.get("ok", False)}
+    return {
+        "text": fmt_run(res),
+        "data": {"display": displayable(res)},
+        "is_error": not res.get("ok", False),
+    }
 
 
-@tool("list_variables", "Variables in your server's console scope: tables (rows, live or static, columns), "
-      "figures, ui components and plain values.", read_only=True, idempotent=True)
+@tool(
+    "list_variables",
+    "Variables in your server's console scope: tables (rows, live or static, columns), "
+    "figures, ui components and plain values.",
+    read_only=True,
+    idempotent=True,
+)
 def _list_variables(ctx, args):
     res = ctx.app.executor.run(ctx.user, "vars")
     if not res.get("ok"):
         raise ToolError(res.get("error") or "failed")
     v = res.get("variables") or []
-    return {"text": "\n".join(fmt_var(d) for d in v) if v else "No variables.",
-            "data": {"variables": v}}
+    return {
+        "text": "\n".join(fmt_var(d) for d in v) if v else "No variables.",
+        "data": {"variables": v},
+    }
 
 
-@tool("peek_table", "Rows of a table in your server's console scope (default: the last 20).",
-      {"name": {"type": "string"}, "rows": {"type": "integer", "minimum": 1, "maximum": 500, "default": 20},
-       "tail": {"type": "boolean", "default": True, "description": "Last rows (true) or first rows."},
-       "columns": {"type": "array", "items": {"type": "string"}},
-       "where": {"type": "string", "description": "Deephaven filter, e.g. \"symbol == `BTC-USD`\"."}},
-      ["name"], read_only=True, idempotent=True)
+@tool(
+    "peek_table",
+    "Rows of a table in your server's console scope (default: the last 20).",
+    {
+        "name": {"type": "string"},
+        "rows": {"type": "integer", "minimum": 1, "maximum": 500, "default": 20},
+        "tail": {
+            "type": "boolean",
+            "default": True,
+            "description": "Last rows (true) or first rows.",
+        },
+        "columns": {"type": "array", "items": {"type": "string"}},
+        "where": {"type": "string", "description": 'Deephaven filter, e.g. "symbol == `BTC-USD`".'},
+    },
+    ["name"],
+    read_only=True,
+    idempotent=True,
+)
 def _peek_table(ctx, args):
     res = ctx.app.executor.run(ctx.user, "peek", arg=args)
     if not res.get("ok"):
         raise ToolError(res.get("error") or "failed")
-    return {"text": fmt_var(res["table"]) + "\n" + (res.get("text") or "(no rows)"),
-            "data": {"display": [{"name": args["name"], "kind": "table"}]}}
+    return {
+        "text": fmt_var(res["table"]) + "\n" + (res.get("text") or "(no rows)"),
+        "data": {"display": [{"name": args["name"], "kind": "table"}]},
+    }
 
 
-@tool("questdb_tables", "QuestDB tables and views you may read (your grants), with their columns.",
-      read_only=True, idempotent=True)
+@tool(
+    "questdb_tables",
+    "QuestDB tables and views you may read (your grants), with their columns.",
+    read_only=True,
+    idempotent=True,
+)
 def _questdb_tables(ctx, args):
     u = ctx.user_obj
     q = ctx.app.questdb
-    res = q.query(u, "SELECT table_name, designatedTimestamp, partitionBy FROM tables() ORDER BY table_name",
-                  limit=500)
+    res = q.query(
+        u,
+        "SELECT table_name, designatedTimestamp, partitionBy FROM tables() ORDER BY table_name",
+        limit=500,
+    )
     if res.get("error"):
         raise ToolError(f"QuestDB: {res['error']}")
     out = []
@@ -598,14 +780,26 @@ def _questdb_tables(ctx, args):
         out.append({"table": name, "timestamp": ts, "partition_by": part, "columns": cols})
     if not out:
         return {"text": "You may read no QuestDB table.", "data": {"tables": []}}
-    return {"text": "\n".join(f"{t['table']} (ts {t['timestamp']}, {t['partition_by']}): {t['columns']}"
-                              for t in out), "data": {"tables": out}}
+    return {
+        "text": "\n".join(
+            f"{t['table']} (ts {t['timestamp']}, {t['partition_by']}): {t['columns']}" for t in out
+        ),
+        "data": {"tables": out},
+    }
 
 
-@tool("questdb_query", "Run a read-only SQL query (SELECT / WITH / SHOW / EXPLAIN, QuestDB dialect: "
-      "SAMPLE BY, LATEST ON, ...) on QuestDB as the user; returns up to `limit` rows.",
-      {"sql": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100}},
-      ["sql"], read_only=True, idempotent=True)
+@tool(
+    "questdb_query",
+    "Run a read-only SQL query (SELECT / WITH / SHOW / EXPLAIN, QuestDB dialect: "
+    "SAMPLE BY, LATEST ON, ...) on QuestDB as the user; returns up to `limit` rows.",
+    {
+        "sql": {"type": "string"},
+        "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100},
+    },
+    ["sql"],
+    read_only=True,
+    idempotent=True,
+)
 def _questdb_query(ctx, args):
     sql = strip_sql_comments(args["sql"]).rstrip(";").strip()
     if not READ_ONLY_SQL.match(sql) or ";" in sql:

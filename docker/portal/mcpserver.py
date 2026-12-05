@@ -13,14 +13,27 @@ import tools
 SUPPORTED = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INFO = {"name": "deephaven-questdb", "title": "Deephaven on QuestDB", "version": "1.0.0"}
 
-PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL = -32700, -32600, -32601, -32602, -32603
+PARSE_ERROR, INVALID_REQUEST, METHOD_NOT_FOUND, INVALID_PARAMS, INTERNAL = (
+    -32700,
+    -32600,
+    -32601,
+    -32602,
+    -32603,
+)
 
 
 def tool_list(app):
     out = []
     for t in tools.available(app):
-        out.append({"name": t["name"], "title": t["title"], "description": t["description"],
-                    "inputSchema": t["input_schema"], "annotations": {"title": t["title"], **t["annotations"]}})
+        out.append(
+            {
+                "name": t["name"],
+                "title": t["title"],
+                "description": t["description"],
+                "inputSchema": t["input_schema"],
+                "annotations": {"title": t["title"], **t["annotations"]},
+            }
+        )
     return out
 
 
@@ -45,7 +58,9 @@ class McpServer:
 
     def _one(self, user, m):
         if not isinstance(m, dict) or m.get("jsonrpc") != "2.0":
-            return _err(m.get("id") if isinstance(m, dict) else None, INVALID_REQUEST, "invalid request")
+            return _err(
+                m.get("id") if isinstance(m, dict) else None, INVALID_REQUEST, "invalid request"
+            )
         if "method" not in m:
             return None  # a response to a server request (we send none) or junk: ignore
         mid, method, params = m.get("id"), m["method"], m.get("params") or {}
@@ -54,9 +69,15 @@ class McpServer:
         try:
             if method == "initialize":
                 want = params.get("protocolVersion")
-                return _ok(mid, {"protocolVersion": want if want in SUPPORTED else SUPPORTED[0],
-                                 "capabilities": {"tools": {"listChanged": False}},
-                                 "serverInfo": SERVER_INFO, "instructions": self.instructions(user)})
+                return _ok(
+                    mid,
+                    {
+                        "protocolVersion": want if want in SUPPORTED else SUPPORTED[0],
+                        "capabilities": {"tools": {"listChanged": False}},
+                        "serverInfo": SERVER_INFO,
+                        "instructions": self.instructions(user),
+                    },
+                )
             if method == "ping":
                 return _ok(mid, {})
             if method == "tools/list":
@@ -69,8 +90,13 @@ class McpServer:
                 if not isinstance(args, dict):
                     return _err(mid, INVALID_PARAMS, "arguments must be an object")
                 res = tools.call(tools.Context(self.app, user, "mcp"), name, args)
-                return _ok(mid, {"content": [{"type": "text", "text": res["text"]}],
-                                 "isError": bool(res.get("is_error"))})
+                return _ok(
+                    mid,
+                    {
+                        "content": [{"type": "text", "text": res["text"]}],
+                        "isError": bool(res.get("is_error")),
+                    },
+                )
             if method in ("resources/list", "prompts/list", "resources/templates/list"):
                 key = method.split("/")[0] if "templates" not in method else "resourceTemplates"
                 return _ok(mid, {key: []})

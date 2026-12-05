@@ -106,8 +106,12 @@ class Budget:
             return self._load()["tokens"]
 
     def add(self, usage):
-        n = (usage.get("input_tokens", 0) + usage.get("cache_creation_input_tokens", 0)
-             + usage.get("output_tokens", 0) + usage.get("cache_read_input_tokens", 0) // 10)
+        n = (
+            usage.get("input_tokens", 0)
+            + usage.get("cache_creation_input_tokens", 0)
+            + usage.get("output_tokens", 0)
+            + usage.get("cache_read_input_tokens", 0) // 10
+        )
         with self.lock:
             d = self._load()
             d["tokens"] += n
@@ -128,9 +132,15 @@ class ApiError(Exception):
 def stream_message(cfg, body, on_delta, cancelled):
     """One streamed Messages API call. Returns (content blocks, stop_reason, usage)."""
     req = urllib.request.Request(
-        cfg.anthropic_url.rstrip("/") + "/v1/messages", data=json.dumps({**body, "stream": True}).encode(),
-        headers={"x-api-key": cfg.anthropic_key, "anthropic-version": API_VERSION,
-                 "content-type": "application/json", "accept": "text/event-stream"})
+        cfg.anthropic_url.rstrip("/") + "/v1/messages",
+        data=json.dumps({**body, "stream": True}).encode(),
+        headers={
+            "x-api-key": cfg.anthropic_key,
+            "anthropic-version": API_VERSION,
+            "content-type": "application/json",
+            "accept": "text/event-stream",
+        },
+    )
     try:
         resp = urllib.request.urlopen(req, timeout=600)
     except urllib.error.HTTPError as e:
@@ -139,7 +149,9 @@ def stream_message(cfg, body, on_delta, cancelled):
             detail = json.loads(detail)["error"]["message"]
         except (ValueError, KeyError, TypeError):
             pass
-        raise ApiError(f"Claude API {e.code}: {detail}", retry=e.code in (408, 429, 500, 502, 503, 529)) from None
+        raise ApiError(
+            f"Claude API {e.code}: {detail}", retry=e.code in (408, 429, 500, 502, 503, 529)
+        ) from None
     except OSError as e:
         raise ApiError(f"Claude API unreachable: {e}", retry=True) from None
     blocks, partial, stop, usage = {}, {}, None, {}
@@ -195,8 +207,10 @@ def stream_message(cfg, body, on_delta, cancelled):
                 usage.update(msg.get("usage") or {})
             elif t == "error":
                 err = msg.get("error") or {}
-                raise ApiError(f"Claude API: {err.get('message') or err}",
-                               retry=err.get("type") in ("overloaded_error", "api_error"))
+                raise ApiError(
+                    f"Claude API: {err.get('message') or err}",
+                    retry=err.get("type") in ("overloaded_error", "api_error"),
+                )
     return [blocks[i] for i in sorted(blocks)], stop, usage
 
 
@@ -267,8 +281,14 @@ class ChatService:
                 try:
                     with open(os.path.join(d, f)) as fh:
                         c = json.load(fh)
-                    out.append({"id": c["id"], "title": c.get("title") or "New chat", "updated": c.get("updated", 0),
-                                "running": (user, c["id"]) in self.jobs})
+                    out.append(
+                        {
+                            "id": c["id"],
+                            "title": c.get("title") or "New chat",
+                            "updated": c.get("updated", 0),
+                            "running": (user, c["id"]) in self.jobs,
+                        }
+                    )
                 except (OSError, ValueError, KeyError):
                     continue
         return sorted(out, key=lambda c: -c["updated"])[:200]
@@ -299,8 +319,15 @@ class ChatService:
             conv = self.load(user, cid) if cid else None
             if conv is None:
                 cid = secrets.token_urlsafe(9)
-                conv = {"id": cid, "user": user, "title": text[:70], "created": time.time(), "messages": [],
-                        "display": [], "model": model}
+                conv = {
+                    "id": cid,
+                    "user": user,
+                    "title": text[:70],
+                    "created": time.time(),
+                    "messages": [],
+                    "display": [],
+                    "model": model,
+                }
             if (user, cid) in self.jobs:
                 raise ValueError("a reply is still running in this chat")
             job = Job(cid)
@@ -313,7 +340,9 @@ class ChatService:
             msgs.append({"role": "user", "content": [{"type": "text", "text": text}]})
         job.emit(type="user", text=text)
         self.save(conv)
-        threading.Thread(target=self._run, args=(user, conv, job), daemon=True, name=f"chat-{user}").start()
+        threading.Thread(
+            target=self._run, args=(user, conv, job), daemon=True, name=f"chat-{user}"
+        ).start()
         return cid
 
     def running(self, user, cid):
@@ -327,17 +356,27 @@ class ChatService:
     def _run(self, user, conv, job):
         ctx = tools.Context(self.app, user, "chat")
         budget = self.budget(user)
-        tool_defs = [{"name": t["name"], "description": t["description"], "input_schema": t["input_schema"]}
-                     for t in tools.available(self.app)]
+        tool_defs = [
+            {"name": t["name"], "description": t["description"], "input_schema": t["input_schema"]}
+            for t in tools.available(self.app)
+        ]
         msgs = conv["messages"]
         try:
             for _step in range(MAX_STEPS):
                 left = budget.left()
                 if left is not None and left <= 0:
-                    job.emit(type="error", text="Today's chat budget is used up (resets 00:00 UTC).")
+                    job.emit(
+                        type="error", text="Today's chat budget is used up (resets 00:00 UTC)."
+                    )
                     break
-                body = {"model": conv["model"], "max_tokens": MAX_TOKENS, "system": guide(self.app, user),
-                        "tools": tool_defs, "messages": msgs, "cache_control": {"type": "ephemeral"}}
+                body = {
+                    "model": conv["model"],
+                    "max_tokens": MAX_TOKENS,
+                    "system": guide(self.app, user),
+                    "tools": tool_defs,
+                    "messages": msgs,
+                    "cache_control": {"type": "ephemeral"},
+                }
                 blocks, stop, usage = self._call(body, job)
                 budget.add(usage)
                 blocks = clean_blocks(blocks)
@@ -347,16 +386,35 @@ class ChatService:
                     results = []
                     for b in uses:
                         if job.cancel:
-                            results.append({"type": "tool_result", "tool_use_id": b["id"],
-                                            "content": "stopped by the user", "is_error": True})
+                            results.append(
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": b["id"],
+                                    "content": "stopped by the user",
+                                    "is_error": True,
+                                }
+                            )
                             continue
                         job.emit(type="tool_start", id=b["id"], name=b["name"], input=b["input"])
                         t0 = time.time()
                         r = tools.call(ctx, b["name"], b["input"])
-                        job.emit(type="tool_end", id=b["id"], name=b["name"], text=r["text"][:20000],
-                                 is_error=r["is_error"], data=r.get("data") or {}, seconds=round(time.time() - t0, 2))
-                        results.append({"type": "tool_result", "tool_use_id": b["id"], "content": r["text"],
-                                        **({"is_error": True} if r["is_error"] else {})})
+                        job.emit(
+                            type="tool_end",
+                            id=b["id"],
+                            name=b["name"],
+                            text=r["text"][:20000],
+                            is_error=r["is_error"],
+                            data=r.get("data") or {},
+                            seconds=round(time.time() - t0, 2),
+                        )
+                        results.append(
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": b["id"],
+                                "content": r["text"],
+                                **({"is_error": True} if r["is_error"] else {}),
+                            }
+                        )
                     msgs.append({"role": "user", "content": results})
                     self.save(conv)
                     if job.cancel:
@@ -369,7 +427,9 @@ class ChatService:
                     job.emit(type="error", text="Claude declined this request.")
                 break
             else:
-                job.emit(type="error", text=f"Stopped after {MAX_STEPS} steps; say 'continue' to go on.")
+                job.emit(
+                    type="error", text=f"Stopped after {MAX_STEPS} steps; say 'continue' to go on."
+                )
         except InterruptedError:
             job.emit(type="error", text="Stopped.")
         except ApiError as e:
@@ -400,13 +460,14 @@ class ChatService:
                     job.emit(type="thinking", index=index, text=payload)
                 elif kind == "block_start":
                     job.emit(type="block", index=index, kind=payload["type"])
+
             try:
                 return stream_message(self.cfg, body, on_delta, lambda: job.cancel)
             except ApiError as e:
                 if not e.retry or got[0] or attempt == 3:
                     raise
                 job.emit(type="notice", text=f"{e} - retrying")
-                time.sleep(2 ** attempt * 2)
+                time.sleep(2**attempt * 2)
         raise ApiError("unreachable")
 
     def events(self, user, cid, since):
@@ -446,7 +507,12 @@ def consolidate(events):
         elif t == "tool_end":
             for x in out:
                 if x.get("id") == e["id"]:
-                    x.update(result=e["text"], is_error=e["is_error"], data=e["data"], seconds=e["seconds"])
+                    x.update(
+                        result=e["text"],
+                        is_error=e["is_error"],
+                        data=e["data"],
+                        seconds=e["seconds"],
+                    )
         elif t == "error":
             out.append({"type": "error", "text": e["text"]})
     return out

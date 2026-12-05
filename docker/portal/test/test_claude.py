@@ -30,14 +30,28 @@ class OAuthTest(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
         self.docs = {}
-        self.o = oauth.OAuthServer(b"k" * 32, os.path.join(self.dir, "o.json"), "https://mcp.example.com", RES,
-                                   "https://example.com/oauth/authorize", fetch=lambda u: self.docs[u])
+        self.o = oauth.OAuthServer(
+            b"k" * 32,
+            os.path.join(self.dir, "o.json"),
+            "https://mcp.example.com",
+            RES,
+            "https://example.com/oauth/authorize",
+            fetch=lambda u: self.docs[u],
+        )
 
     def authorize(self, client_id, redirect, user="alice"):
         v, ch = pkce()
-        client, p = self.o.check_authorize({"client_id": client_id, "redirect_uri": redirect, "state": "s1",
-                                            "response_type": "code", "code_challenge": ch,
-                                            "code_challenge_method": "S256", "resource": RES})
+        client, p = self.o.check_authorize(
+            {
+                "client_id": client_id,
+                "redirect_uri": redirect,
+                "state": "s1",
+                "response_type": "code",
+                "code_challenge": ch,
+                "code_challenge_method": "S256",
+                "resource": RES,
+            }
+        )
         self.assertNotIn("error", p)
         self.assertTrue(self.o.check_consent(user, p, self.o.consent_token(user, p)))
         self.assertFalse(self.o.check_consent("mallory", p, self.o.consent_token(user, p)))
@@ -46,14 +60,31 @@ class OAuthTest(unittest.TestCase):
         return code, v
 
     def test_dcr_pkce_refresh_reuse(self):
-        c = self.o.register({"client_name": "Claude", "redirect_uris": ["http://127.0.0.1/callback"]})
-        code, v = self.authorize(c["client_id"], "http://127.0.0.1:53111/callback")  # any loopback port
+        c = self.o.register(
+            {"client_name": "Claude", "redirect_uris": ["http://127.0.0.1/callback"]}
+        )
+        code, v = self.authorize(
+            c["client_id"], "http://127.0.0.1:53111/callback"
+        )  # any loopback port
         with self.assertRaises(oauth.OAuthError):
-            self.o.token({"grant_type": "authorization_code", "code": code, "code_verifier": pkce()[0],
-                          "redirect_uri": "http://127.0.0.1:53111/callback"})
+            self.o.token(
+                {
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "code_verifier": pkce()[0],
+                    "redirect_uri": "http://127.0.0.1:53111/callback",
+                }
+            )
         code, v = self.authorize(c["client_id"], "http://127.0.0.1:53111/callback")
-        t = self.o.token({"grant_type": "authorization_code", "code": code, "code_verifier": v,
-                          "redirect_uri": "http://127.0.0.1:53111/callback", "client_id": c["client_id"]})
+        t = self.o.token(
+            {
+                "grant_type": "authorization_code",
+                "code": code,
+                "code_verifier": v,
+                "redirect_uri": "http://127.0.0.1:53111/callback",
+                "client_id": c["client_id"],
+            }
+        )
         self.assertEqual(self.o.verify(t["access_token"]), "alice")
         with self.assertRaises(oauth.OAuthError):  # codes are single use
             self.o.token({"grant_type": "authorization_code", "code": code, "code_verifier": v})
@@ -68,13 +99,19 @@ class OAuthTest(unittest.TestCase):
             self.o.register({"redirect_uris": ["http://evil.example.com/cb"]})
         c = self.o.register({"redirect_uris": ["https://claude.ai/api/mcp/auth_callback"]})
         with self.assertRaises(oauth.OAuthError):
-            self.o.check_authorize({"client_id": c["client_id"], "redirect_uri": "https://evil.example.com/cb"})
+            self.o.check_authorize(
+                {"client_id": c["client_id"], "redirect_uri": "https://evil.example.com/cb"}
+            )
         _, p = self.o.check_authorize({"client_id": c["client_id"], "response_type": "code"})
         self.assertEqual(p["error"][0], "invalid_request")  # no PKCE
 
     def test_cimd_pat_revoke(self):
         url = "https://client.example.com/oauth/metadata.json"
-        self.docs[url] = {"client_id": url, "client_name": "Example", "redirect_uris": ["http://localhost/cb"]}
+        self.docs[url] = {
+            "client_id": url,
+            "client_name": "Example",
+            "redirect_uris": ["http://localhost/cb"],
+        }
         code, v = self.authorize(url, "http://localhost:8765/cb")
         t = self.o.token({"grant_type": "authorization_code", "code": code, "code_verifier": v})
         pat = self.o.personal_token("alice", "laptop", 7)
@@ -97,16 +134,36 @@ class FakeApp:
 class McpTest(unittest.TestCase):
     def test_protocol(self):
         m = mcpserver.McpServer(FakeApp(), lambda u: "guide")
-        st, r = m.handle("alice", json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
-                                              "params": {"protocolVersion": "2025-06-18"}}))
+        st, r = m.handle(
+            "alice",
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": "2025-06-18"},
+                }
+            ),
+        )
         self.assertEqual((st, r["result"]["protocolVersion"]), (200, "2025-06-18"))
-        st, r = m.handle("alice", json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+        st, r = m.handle(
+            "alice", json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        )
         self.assertEqual((st, r), (202, None))
         st, r = m.handle("alice", json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
         names = {t["name"] for t in r["result"]["tools"]}
         self.assertTrue({"run_code", "notebook_write", "questdb_query"} <= names)
-        st, r = m.handle("alice", json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
-                                              "params": {"name": "run_code", "arguments": {"code": "z = 2 + 3\nz"}}}))
+        st, r = m.handle(
+            "alice",
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "run_code", "arguments": {"code": "z = 2 + 3\nz"}},
+                }
+            ),
+        )
         self.assertIn("5", r["result"]["content"][0]["text"])
         self.assertFalse(r["result"]["isError"])
         st, r = m.handle("alice", json.dumps({"jsonrpc": "2.0", "id": 4, "method": "nope"}))
@@ -130,13 +187,30 @@ class ToolsTest(unittest.TestCase):
 
 class ChatTest(unittest.TestCase):
     def test_blocks_and_display(self):
-        self.assertEqual(chat.clean_blocks([{"type": "text", "text": ""}, {"type": "text", "text": "hi", "x": None}]),
-                         [{"type": "text", "text": "hi"}])
-        d = chat.consolidate([{"type": "user", "text": "q", "seq": 0}, {"type": "text", "index": 0, "text": "a", "seq": 1},
-                              {"type": "text", "index": 0, "text": "b", "seq": 2},
-                              {"type": "tool_start", "id": "t", "name": "run_code", "input": {}, "seq": 3},
-                              {"type": "tool_end", "id": "t", "name": "run_code", "text": "ok", "is_error": False,
-                               "data": {}, "seconds": 0.1, "seq": 4}])
+        self.assertEqual(
+            chat.clean_blocks(
+                [{"type": "text", "text": ""}, {"type": "text", "text": "hi", "x": None}]
+            ),
+            [{"type": "text", "text": "hi"}],
+        )
+        d = chat.consolidate(
+            [
+                {"type": "user", "text": "q", "seq": 0},
+                {"type": "text", "index": 0, "text": "a", "seq": 1},
+                {"type": "text", "index": 0, "text": "b", "seq": 2},
+                {"type": "tool_start", "id": "t", "name": "run_code", "input": {}, "seq": 3},
+                {
+                    "type": "tool_end",
+                    "id": "t",
+                    "name": "run_code",
+                    "text": "ok",
+                    "is_error": False,
+                    "data": {},
+                    "seconds": 0.1,
+                    "seq": 4,
+                },
+            ]
+        )
         self.assertIn("ab", json.dumps(d))
 
 
@@ -144,11 +218,17 @@ class AppsTest(unittest.TestCase):
     def test_ready_receipt_waits_for_container_health(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
+
         with tempfile.TemporaryDirectory() as directory:
-            container = {"Id": "container-1", "Config": {"Labels": {}},
-                         "State": {"Running": True, "StartedAt": "now", "Health": {"Status": "starting"}}}
+            container = {
+                "Id": "container-1",
+                "Config": {"Labels": {}},
+                "State": {"Running": True, "StartedAt": "now", "Health": {"Status": "starting"}},
+            }
             docker = SimpleNamespace(inspect=Mock(return_value=container))
-            registry = apps.Apps(SimpleNamespace(docker=docker), SimpleNamespace(apps_dir=directory), None)
+            registry = apps.Apps(
+                SimpleNamespace(docker=docker), SimpleNamespace(apps_dir=directory), None
+            )
             registry.db["desk"] = {"owner": "alice"}
             receipt = {"ok": True, "fields": [{"name": "chart", "kind": "figure"}]}
             registry._status_cache["desk"] = (("container-1", "now"), receipt)
@@ -165,8 +245,11 @@ class AppsTest(unittest.TestCase):
     def test_viewer_change_stops_old_key_before_deploy(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
+
         with tempfile.TemporaryDirectory() as directory:
-            registry = apps.Apps(SimpleNamespace(users={}), SimpleNamespace(apps_dir=directory), None)
+            registry = apps.Apps(
+                SimpleNamespace(users={}), SimpleNamespace(apps_dir=directory), None
+            )
             registry.db["desk"] = {"owner": "alice", "viewers": ["all"], "desired": "running"}
             calls = []
             registry.stop = lambda name, reason: calls.append("stop")
@@ -183,6 +266,7 @@ class AppsTest(unittest.TestCase):
 
     def test_publish_rechecks_owner_after_notebook_read(self):
         from types import SimpleNamespace
+
         with tempfile.TemporaryDirectory() as directory:
             user = SimpleNamespace(groups=["quant"], is_admin=False)
             app = SimpleNamespace(users={"alice": user, "bob": user})
@@ -201,14 +285,19 @@ class AppsTest(unittest.TestCase):
 
     def test_offboarded_owner_has_no_app_access(self):
         from types import SimpleNamespace
+
         with tempfile.TemporaryDirectory() as directory:
-            registry = apps.Apps(SimpleNamespace(users={}), SimpleNamespace(apps_dir=directory), None)
+            registry = apps.Apps(
+                SimpleNamespace(users={}), SimpleNamespace(apps_dir=directory), None
+            )
             registry.db["desk"] = {"owner": "alice", "viewers": ["all"]}
             self.assertFalse(registry.can_view("alice", "desk"))
             self.assertFalse(registry.can_manage("alice", "desk"))
 
     def test_viewers(self):
-        self.assertEqual(apps.parse_viewers("group:Quant, user:bob  all"), ["group:quant", "user:bob", "all"])
+        self.assertEqual(
+            apps.parse_viewers("group:Quant, user:bob  all"), ["group:quant", "user:bob", "all"]
+        )
         for bad in ("quant", "team:x", "user:"):
             with self.assertRaises(tools.ToolError):
                 apps.parse_viewers(bad)
@@ -216,13 +305,20 @@ class AppsTest(unittest.TestCase):
     def test_runner(self):
         """The Application Mode runner, with stand-ins for Deephaven's modules."""
         import types
+
         d = tempfile.mkdtemp()
-        dh, appmode, table = (types.ModuleType(n) for n in ("deephaven", "deephaven.appmode", "deephaven.table"))
+        dh, appmode, table = (
+            types.ModuleType(n) for n in ("deephaven", "deephaven.appmode", "deephaven.table")
+        )
         state = {}
         appmode.get_app_state = lambda: state
-        Table = type("Table", (), {"__module__": "deephaven.table", "size": 3, "is_refreshing": True})
+        Table = type(
+            "Table", (), {"__module__": "deephaven.table", "size": 3, "is_refreshing": True}
+        )
         table.Table = Table
-        sys.modules.update({"deephaven": dh, "deephaven.appmode": appmode, "deephaven.table": table})
+        sys.modules.update(
+            {"deephaven": dh, "deephaven.appmode": appmode, "deephaven.table": table}
+        )
         try:
             nb, status = os.path.join(d, "nb.py"), os.path.join(d, "status.json")
 
@@ -230,13 +326,17 @@ class AppsTest(unittest.TestCase):
                 state.clear()
                 with open(nb, "w") as f:
                     f.write(src)
-                code = apps.runner_script("notebooks/desk.py", fields).replace("/qdb-app/notebook.py", nb)
+                code = apps.runner_script("notebooks/desk.py", fields).replace(
+                    "/qdb-app/notebook.py", nb
+                )
                 code = code.replace(json.dumps(apps.STATUS_FILE), json.dumps(status))
                 exec(compile(code, "/qdb-app/run.py", "exec"), {"__name__": "__main__"})
                 with open(status) as f:
                     return json.load(f)
 
-            r = run("from deephaven.table import Table\npositions = Table()\n_hidden = Table()\nn = 1\n")
+            r = run(
+                "from deephaven.table import Table\npositions = Table()\n_hidden = Table()\nn = 1\n"
+            )
             self.assertTrue(r["ok"], r.get("error"))
             self.assertEqual([x["name"] for x in r["fields"]], ["positions"])
             self.assertIn("positions", state)

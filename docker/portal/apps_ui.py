@@ -16,7 +16,9 @@ text-decoration:none;background:var(--panel);color:var(--fg)}.btn.primary{backgr
 .starting .dot{background:var(--warn)}.error .dot{background:var(--bad)}
 """
 
-CATALOG_STYLE = STYLE + """
+CATALOG_STYLE = (
+    STYLE
+    + """
 main{max-width:980px;margin:0 auto;padding:28px 16px}h1{font-size:22px;margin:0}
 .top{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:6px;flex-wrap:wrap}
 .sub{color:var(--mut);margin:0 0 20px}
@@ -30,12 +32,18 @@ details{margin-top:10px}summary{cursor:pointer;color:var(--mut);font-size:13px}
 .msg{background:var(--panel);border:1px solid var(--line);border-left:3px solid var(--acc);border-radius:8px;padding:10px 12px;margin-bottom:14px}
 .empty{color:var(--mut);padding:30px 0;text-align:center}
 """
+)
 
 
 def _state_label(st):
     s = st.get("state")
-    return {"running": "running", "starting": "starting...", "error": "error in notebook",
-            "stopped": "stopped", "absent": "not deployed"}.get(s, s)
+    return {
+        "running": "running",
+        "starting": "starting...",
+        "error": "error in notebook",
+        "stopped": "stopped",
+        "absent": "not deployed",
+    }.get(s, s)
 
 
 def _ts(t):
@@ -51,10 +59,13 @@ def catalog_page(user, summaries, can_publish, msg="", chat=False, publish_name=
     def card(s):
         st = s["status"]
         fields = ", ".join(f["name"] for f in st.get("fields", [])) or "-"
-        out = [f'<div class="app"><div><h2>{e(s["title"])}</h2><span class="pill {e(st["state"])}"><span class="dot">'
-               f'</span>{e(_state_label(st))}</span></div>',
-               f'<div class="meta">{e(s["name"])} · by {e(s["owner"])} · v{s.get("version") or "-"} · shows {e(fields)}'
-               + (f' · {e(s["description"])}' if s.get("description") else "") + "</div>"]
+        out = [
+            f'<div class="app"><div><h2>{e(s["title"])}</h2><span class="pill {e(st["state"])}"><span class="dot">'
+            f"</span>{e(_state_label(st))}</span></div>",
+            f'<div class="meta">{e(s["name"])} · by {e(s["owner"])} · v{s.get("version") or "-"} · shows {e(fields)}'
+            + (f" · {e(s['description'])}" if s.get("description") else "")
+            + "</div>",
+        ]
         out.append('<div class="row">')
         if st["state"] in ("running", "starting"):
             out.append(f'<a class="btn primary" href="/apps/{e(s["name"])}">Open</a>')
@@ -62,24 +73,39 @@ def catalog_page(user, summaries, can_publish, msg="", chat=False, publish_name=
             n = e(s["name"])
             if can_publish and s["owner"] == user:
                 out.append(f'<a class="btn" href="/apps?publish={n}#publish">Publish update</a>')
-            for action, label in (("restart", "Restart"), ("stop", "Stop")) if st["state"] not in ("stopped", "absent") \
-                    else (("start", "Start"),):
-                out.append(f'<form method="post" action="/apps/{n}/{action}"><button class="btn">{label}</button></form>')
+            for action, label in (
+                (("restart", "Restart"), ("stop", "Stop"))
+                if st["state"] not in ("stopped", "absent")
+                else (("start", "Start"),)
+            ):
+                out.append(
+                    f'<form method="post" action="/apps/{n}/{action}"><button class="btn">{label}</button></form>'
+                )
             out.append(f'<a class="btn" href="/apps/{n}/logs">Logs</a>')
             if len(s["versions"]) > 1:
-                opts = "".join(f'<option value="{v["n"]}"{" selected" if v["n"] == s["version"] else ""}>v{v["n"]} · '
-                               f'{e(_ts(v["created"]))}{" · " + e(v["notes"]) if v.get("notes") else ""}</option>'
-                               for v in reversed(s["versions"]))
-                out.append(f'<form method="post" action="/apps/{n}/rollback"><select name="version">{opts}</select>'
-                           f'<button class="btn">Run this version</button></form>')
-            out.append(f'<form method="post" action="/apps/{n}/settings"><input name="viewers" size="34" '
-                       f'placeholder="group:quant, user:bob, all" value="{e(", ".join(s["viewers"]))}">'
-                       f'<button class="btn">Set viewers</button></form>')
-            out.append(f'<form method="post" action="/apps/{n}/delete" onsubmit="return confirm(\'Delete {n} and all '
-                       f'its versions?\')"><button class="btn">Delete</button></form>')
+                opts = "".join(
+                    f'<option value="{v["n"]}"{" selected" if v["n"] == s["version"] else ""}>v{v["n"]} · '
+                    f"{e(_ts(v['created']))}{' · ' + e(v['notes']) if v.get('notes') else ''}</option>"
+                    for v in reversed(s["versions"])
+                )
+                out.append(
+                    f'<form method="post" action="/apps/{n}/rollback"><select name="version">{opts}</select>'
+                    f'<button class="btn">Run this version</button></form>'
+                )
+            out.append(
+                f'<form method="post" action="/apps/{n}/settings"><input name="viewers" size="34" '
+                f'placeholder="group:quant, user:bob, all" value="{e(", ".join(s["viewers"]))}">'
+                f'<button class="btn">Set viewers</button></form>'
+            )
+            out.append(
+                f'<form method="post" action="/apps/{n}/delete" onsubmit="return confirm(\'Delete {n} and all '
+                f'its versions?\')"><button class="btn">Delete</button></form>'
+            )
         out.append("</div>")
         if st.get("error"):
-            out.append(f"<details open><summary>Error in the app server</summary><pre>{e(st['error'])}</pre></details>")
+            out.append(
+                f"<details open><summary>Error in the app server</summary><pre>{e(st['error'])}</pre></details>"
+            )
         if st.get("reason") and st["state"] in ("stopped", "absent"):
             out.append(f'<div class="meta">Stopped: {e(st["reason"])}</div>')
         out.append("</div>")
@@ -93,31 +119,50 @@ def catalog_page(user, summaries, can_publish, msg="", chat=False, publish_name=
         title = e(values.get("title") or "")
         viewers = e(", ".join(values.get("viewers") or []))
         heading = "Publish an update" if selected else "Publish a notebook"
-        publish = f"""<details id="publish"{' open' if selected else ''}><summary>{heading}</summary>
+        publish = (
+            f"""<details id="publish"{" open" if selected else ""}><summary>{heading}</summary>
 <form method="post" action="/apps/publish" class="row">
 <input name="name" aria-label="App name" value="{name}" placeholder="name, e.g. btc-desk" required pattern="[a-z][a-z0-9-]{{1,30}}[a-z0-9]">
 <input name="notebook" aria-label="Notebook file" value="{notebook}" placeholder="notebook, e.g. desk.py" required>
 <input name="title" aria-label="App title" value="{title}" placeholder="title (optional)">
 <input name="viewers" aria-label="Viewers" value="{viewers}" placeholder="viewers: group:quant, all">
 <button class="btn primary">Publish</button></form>
-""" + ('<p class="meta">Publishing creates a new version from your saved notebook. '
-       '<a href="/apps#publish">Publish a different notebook</a></p>' if selected else '') + """
+"""
+            + (
+                '<p class="meta">Publishing creates a new version from your saved notebook. '
+                '<a href="/apps#publish">Publish a different notebook</a></p>'
+                if selected
+                else ""
+            )
+            + """
 <div class="meta">The notebook runs in its own always-on server with your QuestDB access; viewers see its top-level
-tables, figures and ui components, and cannot run code.""" + (" Or ask Claude in the chat: \"publish my desk notebook "
-                                                             "as btc-desk for group quant\"." if chat else "") + \
-            "</div></details>"
-    body = [f'<main><div class="top"><h1>Published apps</h1><a class="btn" href="/">Back to the portal</a></div>'
-            '<p class="sub">Always-on notebooks shared as live pages, like persistent queries.</p>']
+tables, figures and ui components, and cannot run code."""
+            + (
+                ' Or ask Claude in the chat: "publish my desk notebook '
+                'as btc-desk for group quant".'
+                if chat
+                else ""
+            )
+            + "</div></details>"
+        )
+    body = [
+        '<main><div class="top"><h1>Published apps</h1><a class="btn" href="/">Back to the portal</a></div>'
+        '<p class="sub">Always-on notebooks shared as live pages, like persistent queries.</p>'
+    ]
     if msg:
         body.append(f'<div class="msg">{e(msg)}</div>')
-    body.append("<h3>Yours</h3>" + ("".join(card(s) for s in mine) or '<div class="empty">None yet.</div>'))
+    body.append(
+        "<h3>Yours</h3>" + ("".join(card(s) for s in mine) or '<div class="empty">None yet.</div>')
+    )
     body.append(publish)
     if shared:
         body.append("<h3>Shared with you</h3>" + "".join(card(s) for s in shared))
     body.append("</main>")
-    return (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" '
-            f'content="width=device-width,initial-scale=1"><title>Published apps</title><style>{CATALOG_STYLE}'
-            f'</style></head><body>{"".join(body)}</body></html>').encode()
+    return (
+        f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" '
+        f'content="width=device-width,initial-scale=1"><title>Published apps</title><style>{CATALOG_STYLE}'
+        f"</style></head><body>{''.join(body)}</body></html>"
+    ).encode()
 
 
 VIEWER = """<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -166,5 +211,8 @@ if (CFG.state === 'running' && CFG.fields.length) {
 
 def viewer_page(cfg):
     blob = json.dumps(cfg).replace("<", "\\u003c")
-    return (VIEWER.replace("__STYLE__", STYLE).replace("__TITLE__", html.escape(cfg["title"]))
-            .replace("__CFG__", blob)).encode()
+    return (
+        VIEWER.replace("__STYLE__", STYLE)
+        .replace("__TITLE__", html.escape(cfg["title"]))
+        .replace("__CFG__", blob)
+    ).encode()
