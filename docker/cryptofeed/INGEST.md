@@ -1,16 +1,17 @@
-# Ingest at scale: many symbols, trades + quotes + books
+# Ingest at scale: many symbols, trades + top of book + books
 
 ```
 feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: binance/quotes x100, binance/trades x100 ─┐
                           ├─ worker 1           ── binance/quotes x100, binance/books x6, ...              ├─▶ QuestDB (QWP)
-                          ├─ worker N ...                                                                  │   trades, quotes,
+                          ├─ worker N ...                                                                  │   trades, bbo,
                           └─ legacy: perps (src/script/cryptofeed_3_perps.py)                             ─┘   orderbooks, ingest_stats
 ```
 
 - **`feeds.yaml`** lists venues, symbols and channels. Edit it and `docker compose restart cryptofeed`.
   Channels:
   - `trades` → `trades` (fast path: no per-message dict; replays dropped).
-  - `quotes` → `quotes`: top of book. `L1_BOOK` where cryptofeed has it (Deribit, Hyperliquid, ...),
+  - `quotes` → `bbo`: top of book (the channel keeps its name; rows go to the `bbo` table with a server
+    timestamp and `receipt_timestamp`, like Hyperliquid's perps BBO). `L1_BOOK` where cryptofeed has it (Deribit, Hyperliquid, ...),
     else `TICKER` with sizes read from the venue's payload (Binance, Coinbase, Kraken, OKX, Bybit).
     Unchanged quotes are skipped; `conflate_ms` caps rows per symbol.
   - `books` → `orderbooks`: top `depth` levels, at most one snapshot per symbol per `interval_ms`
@@ -25,8 +26,8 @@ feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: bin
 - **Health**: every 10 s each worker writes msgs/s, rows/s, exchange→receipt delay p50/p99,
   event-loop lag p99/max, rejections and memory to `ingest_stats`. The view `ingest_health` has the
   newest row per worker/channel, and `notebooks/ingest_dashboard.py` is the live Deephaven dashboard.
-- **Users subscribe to a few symbols**: `push_table("quotes", symbols=["BTC-USDT", "ETH-USDT"])`.
-  QuestDB filters before sending (`SUBSCRIBE quotes WHERE symbol IN (...)`).
+- **Users subscribe to a few symbols**: `push_table("bbo", symbols=["BTC-USDT", "ETH-USDT"])`.
+  QuestDB filters before sending (`SUBSCRIBE bbo WHERE symbol IN (...)`).
 
 ## Sizing
 
@@ -39,9 +40,8 @@ dashboard: **loop lag p99 above ~50 ms means a worker is saturated.** Add worker
 entry. Beyond tens of thousands of messages/s per venue, a compiled ingester (Rust/Java) writing the
 same tables is the next step.
 
-QuestDB side: `quotes` is HOUR-partitioned with a 3-day TTL (`QUESTDB_QUOTES_TTL`), DEDUP on
-(timestamp, exchange, symbol), plus `quotes_1s` (SAMPLE BY 1s: last bid/ask/sizes, mean spread in
-bps, updates). Symbol columns get capacity 16384 (`QUESTDB_SYMBOL_CAPACITY`); existing tables are
+QuestDB side: `bbo` is HOUR-partitioned with a 1-day TTL (`QUESTDB_BBO_TTL`), no DEDUP, designated
+timestamp assigned by QuestDB (the earlier `quotes` table and `quotes_1s` view are gone). Symbol columns get capacity 16384 (`QUESTDB_SYMBOL_CAPACITY`); existing tables are
 raised at startup. Each worker flush is one WAL commit per table: keep `flush_ms` ≥ 50 with many workers.
 Current config: `flush_ms: 50` and spot `books.interval_ms: 50` in `feeds.yaml` (`QUESTDB_AUTO_FLUSH_MS=50` in compose; 25 ms measured worse under host load).
 

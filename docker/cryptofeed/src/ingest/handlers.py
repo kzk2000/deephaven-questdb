@@ -54,7 +54,7 @@ class TradeHandler:
 
 
 class QuoteHandler:
-    """Ticker or L1Book -> quotes. Unchanged quotes are skipped; conflate_ms > 0 writes at most
+    """Ticker or L1Book -> top-of-book rows (writer.write_quote -> the bbo table). Unchanged quotes are skipped; conflate_ms > 0 writes at most
     one row per symbol per interval (the latest state; flushed by tick())."""
 
     def __init__(self, writer, stats, conflate_ms=0):

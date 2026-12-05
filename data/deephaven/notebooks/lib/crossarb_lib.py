@@ -153,6 +153,14 @@ def membership_rows() -> list:
     return rows
 
 
+def bbo_symbols() -> list:
+    """Stored symbols of the compared perps (`X-USDT-PERP` / `X-USDC-PERP`), for the server-side
+    filter of the `bbo` subscription: that table also holds spot top of book (`BTC-USD` of
+    Coinbase / Kraken), which must never reach the board. `perp_membership` (exchange + exact
+    symbol) is the second guard."""
+    return sorted({sym for _, sym, _, _ in membership_rows()})
+
+
 def venue_order(labels) -> list:
     """Display order: Deribit, OKX, Binance, Bybit, Hyperliquid (then anything else alphabetically)."""
     order = {lab: i for i, lab in enumerate(PERP_LABELS)}

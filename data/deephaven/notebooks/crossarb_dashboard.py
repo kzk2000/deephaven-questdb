@@ -90,7 +90,7 @@ CA_NUM = {"fontVariantNumeric": "tabular-nums"}
 _ca_registry = qdb_feed.__dict__.setdefault("_ca_state", {})
 _ca_persist = qdb_feed.__dict__.setdefault("_ca_persist_scope", LivenessScope())
 # the sources of the latest-quote table are part of the version: a change rebuilds the engine too
-CA_SOURCES = b"orderbooks+bbo,receipt_timestamp,sorted_last"
+CA_SOURCES = b"orderbooks+bbo(symbol filter),receipt_timestamp,sorted_last"
 _ca_lib_hash = hashlib.md5(Path(ca_lib.__file__).read_bytes() + CA_SOURCES).hexdigest()
 
 
@@ -141,8 +141,18 @@ with _ca_persist.open():
                 _ca_best("asks", 1),
             ),
         )
+    # bbo also holds spot top of book (Coinbase / Kraken BTC-USD ...): QuestDB sends only the
+    # compared perp symbols. A subscription made without that filter is closed and replaced.
+    _ca_bbo_syms = ca_lib.bbo_symbols()
+    if _ca_registry.get("bbo_syms") != _ca_bbo_syms:
+        if "bbo_q" in _ca_registry:
+            qdb_java._QuestDb.close("bbo")  # only this notebook subscribes to bbo
+            del _ca_registry["bbo_q"]
+        _ca_registry["bbo_syms"] = _ca_bbo_syms
     if "bbo_q" not in _ca_registry:
-        _ca_bbo_push = qdb_java.push_table("bbo", snapshot=CA_SNAPSHOT, capacity=0)
+        _ca_bbo_push = qdb_java.push_table(
+            "bbo", snapshot=CA_SNAPSHOT, capacity=0, symbols=_ca_bbo_syms
+        )
         _ca_registry["bbo_q"] = (
             _ca_bbo_push,
             _ca_quote_view(_ca_bbo_push, "bid", "bid_size", "ask", "ask_size"),

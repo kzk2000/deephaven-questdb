@@ -28,7 +28,7 @@ sees the table through Barrage, whose minimum update interval is 100 ms in compo
   ```python
   from qdb_java import push_table
   trades = push_table("trades")                                  # ring, last 200k rows
-  quotes = push_table("quotes", symbols=["BTC-USD"], capacity=50_000)
+  bbo = push_table("bbo", symbols=["BTC-USD"], capacity=50_000)
   last = trades.last_by(["exchange", "symbol"])                  # updates arrive as new rows (qdb_op = 1)
   ```
 - `blink` tables of one key (host, port, table, snapshot, filter) share one live subscription per JVM, so a

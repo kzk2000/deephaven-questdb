@@ -437,3 +437,31 @@ def test_burst_arms_a_single_flush_and_sync_callers_arm_none(mock_connect):
     asyncio.run(run())
     assert sender.flush.call_count == 1
     writer.close()
+
+
+def test_spot_quote_lands_in_bbo_with_server_and_receipt_timestamp(mock_connect):
+    from questdb import ServerTimestamp
+
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    writer.write_quote(
+        "COINBASE", "BTC-USD", 100.0, 0.5, 101.0, None, 1_700_000_000.5, 1_700_000_000.9
+    )
+    row = _last_row(mock_connect)
+    call = mock_connect.return_value.sender.return_value.row.call_args
+    assert call.args[0] == "bbo"
+    assert row["at"] is ServerTimestamp
+    assert row["symbols"] == {"exchange": "COINBASE", "symbol": "BTC-USD"}
+    cols = row["columns"]
+    assert (cols["bid"], cols["bid_size"], cols["ask"]) == (100.0, 0.5, 101.0)
+    assert "ask_size" not in cols  # a ticker without sizes leaves them NULL
+    assert "receipt_timestamp" in cols and "exchange_timestamp" in cols
+    writer.close()
+
+
+def test_spot_quote_without_server_timestamps_uses_receipt_time(mock_connect):
+    from questdb import ServerTimestamp
+
+    writer = QuestDBWriter(host="questdb", verbose=False, server_timestamps=False)
+    writer.write_quote("KRAKEN", "BTC-USD", 1.0, 1.0, 2.0, 1.0, None, 1_700_000_000.9)
+    assert _last_row(mock_connect)["at"] is not ServerTimestamp
+    writer.close()

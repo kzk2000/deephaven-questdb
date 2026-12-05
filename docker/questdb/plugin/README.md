@@ -93,7 +93,7 @@ the total and that transaction.
 fixed watermark. Each `SUBSCRIBE` may end with the optional symbol filter below. Keywords are
 case-insensitive and a trailing `;` is allowed.
 
-**Symbol filter** (per subscriber): `SUBSCRIBE quotes SNAPSHOT 15m WHERE symbol IN ('BTC-USDT', 'ETH-USDT')`
+**Symbol filter** (per subscriber): `SUBSCRIBE bbo SNAPSHOT 15m WHERE symbol IN ('BTC-USDT', 'ETH-USDT')`
 or `WHERE symbol = 'BTC-USDT'`. The column must be a SYMBOL column; values are single-quoted (`''`
 escapes a quote), up to 100,000. The snapshot query gets the same predicate; live rows are matched
 before encoding, so a client asking for a few symbols out of thousands receives only those.

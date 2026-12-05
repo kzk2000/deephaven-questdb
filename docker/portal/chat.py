@@ -73,8 +73,8 @@ Platform APIs (in the server):
     books = create_hybrid_table("orderbooks", history_seconds=900)
 - Static SQL into Deephaven: from qdb import run_query, to_table; t = to_table(run_query(sql))
 - QuestDB tables: trades (timestamp = receipt time, exchange, symbol, side, price, size, trade_id,
-  notional_usd, ...), quotes (top of book), orderbooks (bids/asks double[][] = [[prices],[sizes]]),
-  views such as quotes_1s, spot_trades_10s, perps_liquidity_1m, ingest_health. Check with
+  notional_usd, ...), bbo (top of book: spot and perps, server timestamp + receipt_timestamp, columns bid/ask/bid_size/ask_size, kept 1 day), orderbooks (bids/asks double[][] = [[prices],[sizes]]),
+  views such as spot_trades_10s, perps_liquidity_1m, ingest_health. Check with
   questdb_tables; the user may not be granted all of them.
 - Deephaven: table operations (update_view, agg_by, last_by, rolling ops via update_by,
   natural_join, aj), plotting (deephaven.plot.express as dx), deephaven.ui for dashboards

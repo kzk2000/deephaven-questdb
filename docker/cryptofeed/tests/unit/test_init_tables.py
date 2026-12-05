@@ -268,3 +268,19 @@ def test_init_waits_for_the_wal_before_deciding_to_alter(monkeypatch):
     init.ensure_trades_table("h", 1, table="test_trades")
     assert seen["polls"] >= 3
     assert [c for c in changes if c.upper().startswith("ALTER")] == []
+
+
+def test_scale_tables_no_longer_create_quotes_and_never_drop(monkeypatch):
+    """Spot top of book lives in bbo: init creates neither quotes nor quotes_1s, drops nothing."""
+    seen = []
+
+    def fake(host, port, sql):
+        seen.append(sql)
+        return {"ddl": "OK", "dataset": []}
+
+    monkeypatch.setattr(init, "execute_sql", fake)
+    init.init_scale_tables("h", 1)
+    text = " ".join(seen).lower()
+    assert "ingest_stats" in text and "ingest_health" in text
+    assert "quotes" not in text
+    assert not any("DROP" in c.upper() for c in seen)

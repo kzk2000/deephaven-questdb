@@ -1,5 +1,5 @@
 # What the ingest subscribes to. Read at container start (FEEDS_CONFIG); edit and restart the
-# cryptofeed container to apply. Rows: trades -> trades, quotes -> quotes (top of book),
+# cryptofeed container to apply. Rows: trades -> trades, quotes -> bbo (top of book),
 # books -> orderbooks (top `depth` levels, at most one snapshot per symbol per interval_ms).
 # Health per worker: table ingest_stats / view ingest_health (notebooks/ingest_dashboard.py).
 defaults:

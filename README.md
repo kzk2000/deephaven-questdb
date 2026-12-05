@@ -31,7 +31,7 @@ flowchart LR
 ```
 
 - **Ingestion:** cryptofeed 3.0.1, sharded workers, trade deduplication, top-of-book
-  quotes, conflated order books, and perps depth/slippage metrics. Configure venues,
+  top-of-book rows (`bbo`), conflated order books, and perps depth/slippage metrics. Configure venues,
   symbols and channels in [feeds.yaml](docker/cryptofeed/feeds.yaml). The checked-in
   configuration uses a **50 ms** flush interval and retains unacknowledged writes
   in a persistent client spool.
@@ -131,7 +131,7 @@ exec(open('/data/storage/notebooks/shared/perps_dashboard.py').read())
 import qdb
 snapshot = qdb.get_trades(last_nticks=1000)
 from qdb_java import push_table
-quotes = push_table('quotes', symbols=['BTC-USD'], capacity=200_000)
+bbo = push_table('bbo', symbols=['BTC-USD'], capacity=200_000)
 ```
 
 ## Extensions: how the pieces fit

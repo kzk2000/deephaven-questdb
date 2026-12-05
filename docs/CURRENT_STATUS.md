@@ -32,9 +32,9 @@ Deribit, OKX, Hyperliquid, Bybit and Binance USDT-M. Actual availability depends
 venue connectivity and configured symbols. Coinbase uses the repository's public
 Exchange WebSocket adapter.
 
-Trades and quotes are written through the QuestDB SDK. The default configuration
+Trades and top-of-book rows are written through the QuestDB SDK. The default configuration
 uses QWP on port 9000 with a **50 ms flush interval**. `QUESTDB_PROTOCOL=http`
-selects ILP/HTTP. Unacknowledged rows use the `cryptofeed-spool` volume. Quotes skip
+selects ILP/HTTP. Unacknowledged rows use the `cryptofeed-spool` volume. Top-of-book rows (channel `quotes`, table `bbo`) skip
 unchanged values; spot book snapshots default to 20 levels and a 50 ms conflation
 interval. Worker metrics are emitted every 10 seconds. See the
 [ingestion guide](../docker/cryptofeed/INGEST.md) for controls and scaling.
@@ -44,12 +44,11 @@ Schema creation lives in `docker/cryptofeed/src/init_questdb_tables.py`:
 | Object | Contents | Partition / retention defaults |
 |---|---|---|
 | `trades` | Spot/perps trades, normalized size and notional | HOUR, WAL; 3 DAYS (`QUESTDB_RETENTION`); dedup on timestamp/exchange/symbol/trade_id |
-| `quotes` | Bid/ask prices and sizes | HOUR, WAL; 3 DAYS, configurable with `QUESTDB_QUOTES_TTL` |
+| `bbo` | Top of book (spot Coinbase/Kraken, Hyperliquid perps): bid/ask prices and sizes; server timestamp + `receipt_timestamp` | HOUR, WAL; 1 DAYS (`QUESTDB_BBO_TTL`) |
 | `orderbooks` | `bids` and `asks` as `DOUBLE[][]` | HOUR, WAL; 1 HOURS |
 | `perps_liquidity` | Spread, depth, slippage and book coverage | HOUR, WAL; 3 DAYS |
 | `ingest_stats` | Worker/channel counters and lag | DAY, WAL; 30 DAYS |
 | `orderbooks_1s` | One-second book snapshots | HOUR materialized view; 3 DAYS |
-| `quotes_1s` | One-second quotes | HOUR materialized view; same TTL setting as quotes |
 | `perps_liquidity_1m` | Liquidity aggregates | HOUR materialized view; 3 DAYS |
 | `perps_trades_10s`, `spot_trades_10s` | Price/volume/flow aggregates | HOUR materialized views; 2 DAYS |
 | `ingest_health` | Latest metric row per worker/channel | SQL view over `ingest_stats` |

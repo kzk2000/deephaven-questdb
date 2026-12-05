@@ -251,7 +251,7 @@ def _bbo_ddl(table="bbo"):
         CREATE TABLE IF NOT EXISTS {table} (
             timestamp TIMESTAMP_NS,
             exchange SYMBOL CAPACITY 256 CACHE,
-            symbol SYMBOL CAPACITY 256 CACHE,
+            symbol SYMBOL CAPACITY {SYMBOL_CAPACITY} CACHE,
             bid DOUBLE,
             bid_size DOUBLE,
             ask DOUBLE,
@@ -319,41 +319,13 @@ def init_perps_liquidity(host, http_port):
 
 
 # ---------------------------------------------------------------------------------------------
-# Scale-out ingest (src/ingest): top-of-book quotes, ingest health, symbol capacity
+# Scale-out ingest (src/ingest): ingest health, symbol capacity (spot top of book goes to bbo)
 # ---------------------------------------------------------------------------------------------
 
 # SYMBOL columns holding instrument names: a capacity below the number of distinct values makes
 # QuestDB fall back to slower lookups. Default 16384; raise for very large universes.
 SYMBOL_CAPACITY = int(os.environ.get("QUESTDB_SYMBOL_CAPACITY", "16384"))
-QUOTES_TTL = os.environ.get("QUESTDB_QUOTES_TTL", "3 DAYS")
 
-
-def _quotes_ddl():
-    return f"""
-        CREATE TABLE IF NOT EXISTS quotes (
-            timestamp TIMESTAMP_NS,
-            exchange SYMBOL CAPACITY 256 CACHE,
-            symbol SYMBOL CAPACITY {SYMBOL_CAPACITY} CACHE,
-            bid_price DOUBLE,
-            bid_size DOUBLE,
-            ask_price DOUBLE,
-            ask_size DOUBLE,
-            exchange_timestamp TIMESTAMP_NS
-        ) TIMESTAMP(timestamp) PARTITION BY HOUR TTL {QUOTES_TTL} WAL
-        DEDUP UPSERT KEYS(timestamp, exchange, symbol)
-    """
-
-
-QUOTES_1S_VIEW_SQL = f"""
-    CREATE MATERIALIZED VIEW IF NOT EXISTS quotes_1s AS (
-        SELECT timestamp, exchange, symbol,
-               last(bid_price) AS bid_price, last(bid_size) AS bid_size,
-               last(ask_price) AS ask_price, last(ask_size) AS ask_size,
-               avg((ask_price - bid_price) / ((ask_price + bid_price) / 2) * 10000) AS spread_bps_avg,
-               count() AS updates
-        FROM quotes SAMPLE BY 1s
-    ) PARTITION BY HOUR TTL {QUOTES_TTL}
-"""
 
 # one row per worker and channel every ~10 s (src/ingest/stats.py)
 INGEST_STATS_SQL = """
@@ -403,11 +375,9 @@ def _raise_symbol_capacity(host, http_port, table, column="symbol"):
 
 
 def init_scale_tables(host, http_port):
-    """quotes (+ quotes_1s), ingest_stats (+ ingest_health), symbol capacity of trades/orderbooks."""
-    print("  Creating table: quotes, view quotes_1s, table ingest_stats, view ingest_health")
+    """ingest_stats (+ ingest_health), symbol capacity of trades/orderbooks/bbo."""
+    print("  Creating table: ingest_stats, view ingest_health")
     for name, sql in (
-        ("quotes", _quotes_ddl()),
-        ("quotes_1s", QUOTES_1S_VIEW_SQL),
         ("ingest_stats", INGEST_STATS_SQL),
         ("ingest_health", INGEST_HEALTH_VIEW_SQL),
     ):
@@ -416,7 +386,7 @@ def init_scale_tables(host, http_port):
             print(f"    ✅ {name}")
         else:
             print(f"    ⚠️  {name}: {result}")
-    for table in ("trades", "orderbooks", "quotes"):
+    for table in ("trades", "orderbooks", "bbo"):
         _raise_symbol_capacity(host, http_port, table)
     refresh_invalid_views(host, http_port)
 
@@ -622,9 +592,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
     print(f"  {'trades':<25} {'DEDUP on trade_id':<25} {'HOUR':<10} {RETENTION:<15}")
     print(f"  {'orderbooks':<25} {'DOUBLE[][] Arrays':<25} {'HOUR':<10} {'1 HOURS':<15}")
     print(f"  {'orderbooks_1s':<25} {'Materialized View':<25} {'HOUR':<10} {RETENTION:<15}")
-    print(f"  {'bbo':<25} {'1-level top of book':<25} {'HOUR':<10} {BBO_TTL:<15}")
-    print(f"  {'quotes':<25} {'top of book, DEDUP':<25} {'HOUR':<10} {QUOTES_TTL:<15}")
-    print(f"  {'quotes_1s':<25} {'Materialized View':<25} {'HOUR':<10} {QUOTES_TTL:<15}")
+    print(f"  {'bbo':<25} {'top of book (spot + perps)':<25} {'HOUR':<10} {BBO_TTL:<15}")
     print(f"  {'ingest_stats':<25} {'worker health':<25} {'DAY':<10} {'30 DAYS':<15}")
     print()
     print("📊 Ready for crypto data ingestion!")

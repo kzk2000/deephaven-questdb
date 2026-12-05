@@ -76,7 +76,6 @@ class QuestDBWriter:
         trades_table="trades",
         orderbooks_table="orderbooks",
         auto_flush_interval_ms=None,
-        quotes_table="quotes",
         sender_id=None,
         bbo_table="bbo",
         server_timestamps=None,
@@ -117,7 +116,6 @@ class QuestDBWriter:
         self.verbose = verbose
         self.trades_table = trades_table
         self.orderbooks_table = orderbooks_table
-        self.quotes_table = quotes_table
         self.bbo_table = bbo_table
         if server_timestamps is None:
             server_timestamps = os.environ.get("QUESTDB_SERVER_TS", "1").lower() not in (
@@ -267,21 +265,11 @@ class QuestDBWriter:
         timestamp,
         receipt_timestamp,
     ):
-        """One top-of-book row (sizes may be None when the venue's ticker has none)."""
-        columns = {"bid_price": bid_price, "ask_price": ask_price}
-        if bid_size is not None:
-            columns["bid_size"] = bid_size
-        if ask_size is not None:
-            columns["ask_size"] = ask_size
-        if timestamp:
-            columns["exchange_timestamp"] = TimestampNanos(int(timestamp * 1_000_000_000))
-        self._sender.row(
-            self.quotes_table,
-            symbols={"exchange": exchange, "symbol": symbol},
-            columns=columns,
-            at=TimestampNanos(int((receipt_timestamp or timestamp or time.time()) * 1_000_000_000)),
+        """Spot top of book (the ingest `quotes` channel) into the bbo table, like write_bbo:
+        server timestamp + receipt_timestamp. Sizes may be None (a ticker without sizes)."""
+        self.write_bbo(
+            exchange, symbol, bid_price, bid_size, ask_price, ask_size, timestamp, receipt_timestamp
         )
-        self._arm_flush()
 
     def write_trade(self, data):
         """
@@ -389,11 +377,13 @@ class QuestDBWriter:
         receipt = receipt_timestamp or timestamp or time.time()
         columns = {
             "bid": float(bid_price),
-            "bid_size": float(bid_size),
             "ask": float(ask_price),
-            "ask_size": float(ask_size),
             "receipt_timestamp": TimestampNanos(int(receipt * 1_000_000_000)),
         }
+        if bid_size is not None:
+            columns["bid_size"] = float(bid_size)
+        if ask_size is not None:
+            columns["ask_size"] = float(ask_size)
         if timestamp:
             columns["exchange_timestamp"] = TimestampNanos(int(timestamp * 1_000_000_000))
         self._sender.row(
