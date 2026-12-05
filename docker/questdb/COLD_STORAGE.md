@@ -1,7 +1,7 @@
 # Cold storage: old partitions in one shared bucket
 
 This repository implements `TO REMOTE` / `DROP REMOTE` storage-policy stages in
-its custom QuestDB 10.1.0 build. Once a partition is old enough, one node uploads it to an S3 bucket. From then on every
+its custom QuestDB 10.2.0 build. Once a partition is old enough, one node uploads it to an S3 bucket. From then on every
 node serves it from that bucket, so a two- or three-node setup keeps one copy of its history
 instead of one per node. Each node keeps about 1 KB on local disk per remote partition.
 
@@ -213,6 +213,8 @@ could be dropped before upload. `DROP REMOTE` now requires a verified remote
 partition with no pending adoption; expired local data goes through upload and
 adoption before a later cycle can drop it. This does not replace local TTL.
 
+On the 10.2.0 test image (2026-12-05) `e2e.py` passed (ALL PASSED, 302 s) and `stress.py` passed
+(2,284 inserts, 761 late into old partitions, 27,364 rows exact on both nodes, A == B).
 On the 10.1.0 image, 61 functional checks passed, followed by a stress run with
 3,263 inserts (1,087 late writes), equal values and exactly 28,343 rows on both
 nodes. These are bounded test results, not proof against all failures. The

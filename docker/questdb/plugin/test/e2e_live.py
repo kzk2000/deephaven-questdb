@@ -8,11 +8,13 @@ rows (2-30 s old), exact re-sends and updates; a reader thread keeps re-reading 
 and checks that no position ever changes. At the end the table view must equal QuestDB.
 
     python3 e2e_live.py <seconds>
+    QDB_HTTP=http://127.0.0.1:19000 QDB_PUBSUB=127.0.0.1:19010 python3 e2e_live.py 60   # another server
 
 Requires questdb and pyarrow (the same pinned versions as make pytest).
 """
 
 import json
+import os
 import random
 import socket
 import sys
@@ -33,7 +35,9 @@ from qdb_hybrid_core import OP_SNAPSHOT, OP_UPDATE, LiveFeed, LiveIndex, history
 SECONDS = float(sys.argv[1])
 T = "live_e2e"
 SETTLE = 150_000  # 0.15 s in micros
-URL = "http://localhost:9000/exp?query="
+HTTP = os.environ.get("QDB_HTTP", "http://localhost:9000")
+PUBSUB = os.environ.get("QDB_PUBSUB", "localhost:9010")
+URL = HTTP + "/exp?query="
 
 
 def sql_rows(q):
@@ -43,7 +47,7 @@ def sql_rows(q):
 
 
 def exec_sql(q):
-    urllib.request.urlopen("http://localhost:9000/exec?query=" + urllib.parse.quote(q), timeout=30).read()
+    urllib.request.urlopen(HTTP + "/exec?query=" + urllib.parse.quote(q), timeout=30).read()
 
 
 class Ops:
@@ -106,7 +110,7 @@ LATE_FRACTION = float(sys.argv[2]) if len(sys.argv) > 2 else 0.01
 
 
 def post(body):
-    req = urllib.request.Request("http://localhost:9000/write", data=body.encode(), method="POST")
+    req = urllib.request.Request(HTTP + "/write", data=body.encode(), method="POST")
     urllib.request.urlopen(req, timeout=30).read()
 
 
@@ -135,7 +139,7 @@ def ingest():
 # ---- the push stream through the production SDK -----------------------------------------------
 
 def subscribe(since):
-    db = questdb.connect("ws::addr=localhost:9010;")
+    db = questdb.connect(f"ws::addr={PUBSUB};")
     try:
         with db.query(f"SUBSCRIBE {T} SINCE {since}") as result:
             for rb in result.iter_arrow():
@@ -175,7 +179,7 @@ def main():
     oldest = int(sql_rows(f"select cast(min(ts) as long) from {T}")[0][0])
 
     def histogram():
-        db = questdb.connect("ws::addr=localhost:9010;")
+        db = questdb.connect(f"ws::addr={PUBSUB};")
         try:
             out = db.query(f"HISTOGRAM {T} FROM {oldest} TO {w0} BUCKET 1000000").to_arrow()
             rows = list(zip(*(out.column(c).to_pylist() for c in ("bucket", "n", "seq_txn"))))
