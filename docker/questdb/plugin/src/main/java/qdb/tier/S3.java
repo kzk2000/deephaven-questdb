@@ -103,9 +103,10 @@ final class S3 {
     }
 
     /**
-     * Put bytes. {@code ifMatch}: null (unconditional), "*" as ifNoneMatch (create only), or an
-     * ETag (replace only that version). Returns the new ETag; throws {@link S3Exception} with 412
-     * when the condition failed.
+     * Put bytes. {@code createOnly}: send {@code If-None-Match: *} (fail if the object exists);
+     * else {@code ifMatch} non-null: send {@code If-Match: <etag>} (replace only that version);
+     * else unconditional. Returns the new ETag; throws {@link S3Exception} with status 412 (some
+     * stores 409) when the condition failed. Stores that ignore the headers never fail it.
      */
     String put(String key, byte[] data, String contentType, String ifMatch, boolean createOnly) throws IOException {
         TreeMap<String, String> h = new TreeMap<>();

@@ -55,7 +55,7 @@ A separate jar, loaded by `PubSubServerMain` (`-m qdb.pubsub/qdb.pubsub.PubSubSe
 - **Snapshot window.** `SNAPSHOT <n>s|m|h|d` is bounded from QuestDB's engine clock and applied like
   `SINCE` (micro or nanosecond ticks per the designated column). It used to use SQL `now()`, which
   is epoch 0 in the plugin's execution context, so every windowed snapshot streamed the whole table
-  (on a 4M-row table that hit the 2,000,000 pending-row limit). `pubsub.max.snapshot.rows` caps a snapshot.
+  (on a 4M-row table that hit the 2,000,000 pending-row limit). `pubsub.max.snapshot.rows` caps a snapshot, but a snapshot over `pubsub.max.pending.rows` rows already ends with "subscriber too slow" (the snapshot is buffered whole): bound large ones with a window or `SINCE`.
 - **Events that end a stream.** Only data transactions are streamed. The stream ends with a
   `QUERY_ERROR` naming the cause for: `UPDATE` / `ALTER` (SQL transactions, so every `ALTER`, even
   a no-op `SET TTL`), `TRUNCATE`, materialized-view invalidation or refresh state, `REPLACE_RANGE`
@@ -216,7 +216,7 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
 | `pubsub.port` | 9010 | QWP subscription port |
 | `pubsub.dedup.window.seconds` | 600 | dedup memory horizon (row-timestamp seconds) |
 | `pubsub.max.pending.rows` | 2,000,000 | per subscriber; beyond it the subscriber is cut off |
-| `pubsub.max.snapshot.rows` | 5,000,000 | cap per SNAPSHOT |
+| `pubsub.max.snapshot.rows` | 5,000,000 | cap per SNAPSHOT; in practice `pubsub.max.pending.rows` (2,000,000) bites first, because the whole snapshot is buffered for the subscriber before the first frame is sent |
 | `pubsub.max.batch.rows` | 65,536 | rows per RESULT_BATCH frame |
 | `pubsub.send.buffer.bytes` | 4 MiB | per connection; one frame must fit |
 | `pubsub.max.rows.per.poll` | 262,144 | WAL rows read for one table per loop turn (fairness between tables) |
@@ -254,6 +254,7 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
 - `SNAPSHOT` runs on the pub/sub thread, so a very large snapshot still delays other subscribers for the
   length of its one scan (a rescan loop made that several times longer, see Semantics); moving it to
   its own thread would need a per-subscriber send path and is not done.
+- `HISTOGRAM` reads native partitions only: a range touching a Parquet partition fails ("count over SQL instead").
 - Very high-cardinality SYMBOL columns grow the per-connection dictionary without bound
   (no mid-stream cache reset).
 

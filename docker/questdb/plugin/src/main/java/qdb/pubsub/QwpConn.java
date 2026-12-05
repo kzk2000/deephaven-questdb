@@ -33,8 +33,11 @@ import java.util.Map;
 /**
  * One client connection speaking QWP egress (QuestDB's WebSocket read protocol):
  * HTTP upgrade, SERVER_INFO, QUERY_REQUEST / CREDIT / CANCEL in, CACHE_RESET /
- * RESULT_BATCH / QUERY_ERROR out. The only accepted "query" is
- * {@code SUBSCRIBE <table> [SNAPSHOT <n>(s|m|h|d) | SNAPSHOT ALL]}, whose result never ends.
+ * RESULT_BATCH / QUERY_ERROR out. The accepted "queries" are
+ * {@code SUBSCRIBE <table> [SNAPSHOT <n>(s|m|h|d) | SNAPSHOT ALL | SINCE <ticks>] [WHERE ...]}, whose
+ * result never ends, and the finite {@code HISTOGRAM} (see {@link Subscribe}). A snapshot is buffered
+ * whole in {@code batch} before the first frame is sent, so one over {@code pubsub.max.pending.rows}
+ * rows ends with "subscriber too slow" (see {@link #onRow}).
  * Frames are encoded by QuestDB's own {@link QwpResultBatchBuffer} and {@link QwpEgressFrameWriter},
  * so any stock QWP client reads the stream.
  */

@@ -3,7 +3,7 @@ package qdb.pubsub;
 import java.util.Locale;
 
 /**
- * {@code SUBSCRIBE <table> [SNAPSHOT <n>(s|m|h|d) | SNAPSHOT ALL | SINCE <ticks>]}
+ * {@code SUBSCRIBE <table> [SNAPSHOT <n>(s|m|h|d) | SNAPSHOT ALL | SINCE <ticks>] [WHERE <symbol col> IN ('a', ...) | = 'a']}
  * <p>
  * Without SNAPSHOT the stream starts at the table's current applied position.
  * With SNAPSHOT it first returns the table's rows in that trailing window

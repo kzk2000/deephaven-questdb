@@ -14,6 +14,7 @@ then
     QDB_HTTP=http://127.0.0.1:19600 QDB_PUBSUB=127.0.0.1:19610 ACL_FILE=/tmp/acl/acl.conf \\
       ACL_SECRET=acl-test-secret-0123456789abcdef python3 acl_checks.py
 
+Admin password for REST/ILP checks: QDB_ADMIN_PASSWORD (default `quest`, as QDB_HTTP_PASSWORD above).
 Never point it at a production server (it rewrites the grants file). Requires questdb and pyarrow.
 """
 

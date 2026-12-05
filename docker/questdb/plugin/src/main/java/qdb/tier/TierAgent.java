@@ -1137,10 +1137,9 @@ public final class TierAgent implements Closeable {
 
     // ===================================================================== policies, state, log
 
-    /** read-modify-write a small JSON object with conditional puts */
     /**
      * Keep every node's {@code _storage_policy} files and the bucket's registry in step: a policy
-     * changed on a node (ALTER TABLE ... STORAGE POLICY, or tier_policy()) is published; one changed
+     * changed on a node (ALTER TABLE ... SET / DROP STORAGE POLICY) is published; one changed
      * elsewhere is written here. The policy is then the same cluster-wide, like Enterprise's
      * replicated table metadata, and survives a leader change.
      */
@@ -1211,6 +1210,7 @@ public final class TierAgent implements Closeable {
         }
     }
 
+    /** read-modify-write a small JSON object with conditional puts (retried on a lost race) */
     private void updateJson(String key, Consumer<Map<String, Object>> f) throws IOException {
         for (int attempt = 0; ; attempt++) {
             S3.Response r = s3.get(key);
