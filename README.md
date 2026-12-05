@@ -9,6 +9,12 @@ The repository builds **QuestDB 10.2.0** and **Deephaven server-ui 43.1** with i
 own Java plugins. QuestDB also receives the repository's storage-policy source
 patch. These are custom builds, not unmodified upstream images.
 
+![Cross-exchange arbitrage dashboard ticking live](docs/img/crossarb_dashboard.gif)
+
+*Cross-exchange arbitrage on linear perps (Deribit, OKX, Binance, Bybit, Hyperliquid; BTC/ETH/SOL), pushed from QuestDB into Deephaven in real time.*
+[Full-size screenshot](docs/img/crossarb_dashboard.png). To open it, run `make up`, then open
+<http://localhost:10000/iframe/widget/?name=crossarb_dashboard>.
+
 ## Data flow
 
 ```mermaid
