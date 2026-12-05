@@ -177,12 +177,16 @@ class NotReady(Exception):
 class Executor:
     """Base: run(user, mode, ...) -> result dict (see WRAPPER)."""
 
+    PENDING_TTL = 3600  # seconds a timed-out run's result stays fetchable
+    PENDING_MAX = 256  # runs kept in all; the oldest go first
+
     def __init__(self, timeout=120):
         self.timeout = timeout
         self._pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=16, thread_name_prefix="dhexec"
         )
-        self._pending = {}  # run_id -> (user, future, path)
+        self._pending = {}  # run_id -> (user, future, path, created); see _sweep
+        self._plock = threading.Lock()
 
     def run(self, user, mode, code="", arg=None, timeout=None):
         run_id = f"{int(time.time())}-{secrets.token_hex(4)}"
@@ -192,7 +196,9 @@ class Executor:
         try:
             res = fut.result(timeout=timeout or self.timeout)
         except concurrent.futures.TimeoutError:
-            self._pending[run_id] = (user, fut, path)
+            with self._plock:
+                self._sweep()
+                self._pending[run_id] = (user, fut, path, time.monotonic())
             return {
                 "ok": True,
                 "status": "running",
@@ -202,13 +208,26 @@ class Executor:
         res["run_id"] = run_id
         return res
 
+    def _sweep(self):
+        """Forget abandoned runs (call with _plock held): older than PENDING_TTL, then the oldest
+        beyond PENDING_MAX. A forgotten run keeps executing; only its result is dropped."""
+        now = time.monotonic()
+        for k in [k for k, p in self._pending.items() if now - p[3] > self.PENDING_TTL]:
+            del self._pending[k]
+        for k in sorted(self._pending, key=lambda k: self._pending[k][3])[
+            : max(0, len(self._pending) - self.PENDING_MAX)
+        ]:
+            del self._pending[k]
+
     def result(self, user, run_id):
-        p = self._pending.get(run_id)
-        if p is None or p[0] != user:
-            return {"ok": False, "error": f"unknown run {run_id}"}
-        if not p[1].done():
-            return {"ok": True, "status": "running", "run_id": run_id}
-        self._pending.pop(run_id, None)
+        with self._plock:
+            self._sweep()
+            p = self._pending.get(run_id)
+            if p is None or p[0] != user:
+                return {"ok": False, "error": f"unknown run {run_id}"}
+            if not p[1].done():
+                return {"ok": True, "status": "running", "run_id": run_id}
+            self._pending.pop(run_id, None)
         res = p[1].result()
         res["run_id"] = run_id
         return res

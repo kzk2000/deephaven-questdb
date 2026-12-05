@@ -90,28 +90,39 @@ def register(name, description, handler, **kw):
 
 
 def call(ctx, name, args):
-    """Run a tool: {"text": str, "data": dict, "is_error": bool}. Only a handler that returns is
-    logged (and counts as activity for the idle sweep); unknown tools, missing arguments and raised
-    errors are returned to the caller unlogged."""
-    t = TOOLS.get(name)
+    """Run a tool: {"text": str, "data": dict, "is_error": bool}. Every call is logged with its
+    outcome (ok, error, unknown tool, bad arguments, exception) and counts as activity for the
+    idle sweep, so a failing client is visible and keeps its server alive like a working one."""
+
+    def done(out, outcome=None):
+        ctx.log(name, args, out, outcome)
+        return out
+
+    def fail(text, outcome):
+        return done({"text": text, "data": {}, "is_error": True}, outcome)
+
+    t = TOOLS.get(name) if isinstance(name, str) else None
+    try:
+        args = dict(args or {})
+    except (TypeError, ValueError):
+        args = {}
+        return fail("arguments must be an object", "bad-arguments")
     if t is None:
-        return {"text": f"unknown tool {name}", "data": {}, "is_error": True}
-    args = dict(args or {})
+        return fail(f"unknown tool {name}", "unknown-tool")
     missing = [k for k in t["input_schema"]["required"] if k not in args]
     if missing:
-        return {"text": f"missing argument(s): {', '.join(missing)}", "data": {}, "is_error": True}
+        return fail(f"missing argument(s): {', '.join(missing)}", "bad-arguments")
     try:
         out = t["handler"](ctx, args)
     except ToolError as e:
-        return {"text": str(e), "data": {}, "is_error": True}
+        return fail(str(e), "error")
     except Exception as e:  # report, do not crash the chat or the MCP session
-        return {"text": f"{type(e).__name__}: {e}", "data": {}, "is_error": True}
+        return fail(f"{type(e).__name__}: {e}", f"exception {type(e).__name__}")
     if isinstance(out, str):
         out = {"text": out}
     out.setdefault("data", {})
     out.setdefault("is_error", False)
-    ctx.log(name, args, out)
-    return out
+    return done(out)
 
 
 class Context:
@@ -127,17 +138,24 @@ class Context:
             raise ToolError("you have no data access (no qdb-* group); ask an administrator")
         return u
 
-    def log(self, name, args, out):
+    def log(self, name, args, out, outcome=None):
         self.app.servers.state.setdefault(self.user, {})["last_tool"] = time.time()  # idle sweep
         brief = {
-            k: (v if not isinstance(v, str) or len(v) < 80 else v[:77] + "...")
+            str(k)[:40]: "***"
+            if SECRET_KEY.search(str(k))
+            else (v if not isinstance(v, str) or len(v) < 80 else v[:77] + "...")
             for k, v in args.items()
         }
+        outcome = outcome or ("error" if out.get("is_error") else "ok")
+        label = re.sub(r"[^\w.-]", "?", str(name))[:60]
         print(
-            f"tool {self.via} {self.user} {name} {json.dumps(brief)[:300]} -> "
-            f"{'error' if out.get('is_error') else 'ok'}",
+            f"tool {self.via} {self.user} {label} {json.dumps(brief, default=str)[:300]} -> "
+            f"{outcome}",
             flush=True,
         )
+
+
+SECRET_KEY = re.compile(r"token|secret|password|passwd|api_?key|authorization|credential", re.I)
 
 
 # ---------------------------------------------------------------------------------- notebooks
