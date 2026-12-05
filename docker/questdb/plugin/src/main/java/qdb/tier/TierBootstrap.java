@@ -29,7 +29,7 @@ public final class TierBootstrap extends Bootstrap {
         CairoConfiguration cc = getConfiguration().getCairoConfiguration();
         if (cfg.enabled && cfg.bootstrap) {
             try {
-                TierAgent.restoreIfEmpty(cfg, Path.of(cc.getDbRoot()));
+                TierSnapshots.restoreIfEmpty(cfg, Path.of(cc.getDbRoot()));
             } catch (Exception e) {
                 throw new IllegalStateException("tier bootstrap failed: " + e.getMessage(), e);
             }

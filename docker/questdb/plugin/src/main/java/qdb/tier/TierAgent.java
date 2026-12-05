@@ -12,7 +12,6 @@ import qdb.pubsub.RowDigest;
 
 import java.io.Closeable;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
@@ -32,7 +31,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Consumer;
 
 /**
  * Cold storage for open-source QuestDB, modelled on Enterprise 4.0's storage policies: old Parquet
@@ -78,6 +76,8 @@ public final class TierAgent implements Closeable {
     private final Set<String> reported = new HashSet<>();
     private final Lease lease;
     private final Gc gc;
+    private final StateFiles state;
+    private final TierSnapshots snapshots;
 
     private volatile long lastCycleAt;
     private volatile long lastCycleMillis;
@@ -98,6 +98,8 @@ public final class TierAgent implements Closeable {
         this.stateDir = root.resolve(".tier");
         this.backupDir = stateDir.resolve("backup");
         this.mount = Path.of(cfg.mount).toAbsolutePath();
+        this.state = new StateFiles(stateDir);
+        this.snapshots = new TierSnapshots(cfg, engine, s3, dbRoot, stateDir, state, () -> sql, this::localRefs, this::event);
     }
 
     static TierAgent get() {
@@ -175,7 +177,7 @@ public final class TierAgent implements Closeable {
     }
 
     String snapshot() throws Exception {
-        return onAgent(this::doSnapshot, 3600);
+        return onAgent(snapshots::snapshot, 3600);
     }
 
     String rehydrate(String table, String part) throws Exception {
@@ -184,13 +186,13 @@ public final class TierAgent implements Closeable {
 
     String release(String table, String part) throws Exception {
         return onAgent(() -> {
-            Map<String, Object> pins = readState("pins.json");
+            Map<String, Object> pins = state.read("pins.json");
             Object l = pins.get(table);
             if (l instanceof List<?> list) {
                 List<Object> nl = new ArrayList<>(list);
                 nl.remove(part);
                 pins.put(table, nl);
-                writeState("pins.json", pins);
+                state.write("pins.json", pins);
             }
             event(table, part, "release", "");
             return "released " + table + " " + part + "; the next cycle may move it to remote again";
@@ -224,7 +226,7 @@ public final class TierAgent implements Closeable {
         ObjHashSet<TableToken> tokens = new ObjHashSet<>();
         engine.getTableTokens(tokens, false);
         try {
-            syncPolicies(tokens);
+            snapshots.syncPolicies(tokens);
         } catch (IOException e) {
             err = "policy sync: " + e.getMessage();
         }
@@ -268,38 +270,73 @@ public final class TierAgent implements Closeable {
 
     /** one table: leader work (convert, upload, drop), then adoption on every node */
     private Map<String, Object> table(TableToken tok, Policy p) throws Exception {
-        final String name = tok.getTableName();
-        Manifest man = Manifest.load(s3, Manifest.key(cfg, name));
+        Manifest man = Manifest.load(s3, Manifest.key(cfg, tok.getTableName()));
         if (p == null && man.parts.isEmpty()) {
             return null;
         }
-        Path tableDir = dbRoot.resolve(tok.getDirName());
-        Set<String> pins = pins(name);
-        int uploaded = 0, adopted = 0, remote = 0, dropped = 0, converted = 0, waiting = 0, diverged = 0, failed = 0;
-        Map<String, long[]> digests = new HashMap<>();
+        TableRun t = new TableRun(tok, p, man);
+        String err = t.load();
+        if (err != null) {
+            return Map.of("error", err);
+        }
+        t.dropRemote();
+        t.convertAndUpload();
+        t.adoptManifest();
+        return t.summary();
+    }
 
-        List<Map<String, Object>> parts = sql.rows("SELECT name, partitionBy, numRows, active, isParquet, maxTimestamp FROM table_partitions("
-                + Sql.lit(name) + ") WHERE attached");
-        Map<String, Map<String, Object>> local = new LinkedHashMap<>();
-        String partitionBy = null;
-        long newest = Long.MIN_VALUE;
-        for (Map<String, Object> r : parts) {
-            local.put((String) r.get("name"), r);
-            partitionBy = (String) r.get("partitionBy");
-            newest = Math.max(newest, Json.num(r.get("maxTimestamp"), Long.MIN_VALUE));
-        }
-        // stages are due relative to the newest row, capped at the wall clock (QuestDB's TTL rule)
-        final long ref = newest == Long.MIN_VALUE ? nowMicros() : Math.min(newest, nowMicros());
-        final boolean active = p != null && p.enabled;
-        if (partitionBy == null) {
-            partitionBy = sql.rows("SELECT partitionBy FROM tables() WHERE table_name = " + Sql.lit(name)).get(0).get("partitionBy").toString();
-        }
-        if (partitionBy.equals("NONE")) {
-            return Map.of("error", "table is not partitioned");
+    /**
+     * One table in one cycle: what the stages share (the manifest, the local partitions, the policy,
+     * the reference time) and what they counted. The stages run in this order: {@link #dropRemote},
+     * {@link #convertAndUpload}, {@link #adoptManifest}; the last one calls {@link #adopt},
+     * {@link #finish} (verify) and {@link #rollback}.
+     */
+    private final class TableRun {
+        final TableToken tok;
+        final String name;
+        final Policy p;
+        Manifest man;
+        final Path tableDir;
+        Set<String> pins;
+        final Map<String, Map<String, Object>> local = new LinkedHashMap<>();
+        String partitionBy;
+        long ref;
+        boolean active;
+        int uploaded, adopted, remote, dropped, converted, waiting, diverged, failed;
+
+        TableRun(TableToken tok, Policy p, Manifest man) {
+            this.tok = tok;
+            this.name = tok.getTableName();
+            this.p = p;
+            this.man = man;
+            this.tableDir = dbRoot.resolve(tok.getDirName());
         }
 
-        // ---- DROP REMOTE: every node drops locally; the leader retires the objects
-        if (active && p.dropRemote != 0) {
+        /** reads the partitions; @return an error text when the table cannot be tiered, else null */
+        String load() throws Exception {
+            pins = pins(name);
+            List<Map<String, Object>> parts = sql.rows("SELECT name, partitionBy, numRows, active, isParquet, maxTimestamp FROM table_partitions("
+                    + Sql.lit(name) + ") WHERE attached");
+            long newest = Long.MIN_VALUE;
+            for (Map<String, Object> r : parts) {
+                local.put((String) r.get("name"), r);
+                partitionBy = (String) r.get("partitionBy");
+                newest = Math.max(newest, Json.num(r.get("maxTimestamp"), Long.MIN_VALUE));
+            }
+            // stages are due relative to the newest row, capped at the wall clock (QuestDB's TTL rule)
+            ref = newest == Long.MIN_VALUE ? nowMicros() : Math.min(newest, nowMicros());
+            active = p != null && p.enabled;
+            if (partitionBy == null) {
+                partitionBy = sql.rows("SELECT partitionBy FROM tables() WHERE table_name = " + Sql.lit(name)).get(0).get("partitionBy").toString();
+            }
+            return partitionBy.equals("NONE") ? "table is not partitioned" : null;
+        }
+
+        /** DROP REMOTE: every node drops locally; the leader retires the objects */
+        void dropRemote() throws Exception {
+            if (!(active && p.dropRemote != 0)) {
+                return;
+            }
             Set<String> names = new HashSet<>(local.keySet());
             names.addAll(man.parts.keySet());
             for (String part : names) {
@@ -331,8 +368,11 @@ public final class TierAgent implements Closeable {
             }
         }
 
-        // ---- leader: convert and upload
-        if (lease.isLeader() && active && p.hasRemote()) {
+        /** leader: convert due partitions to Parquet and upload the sealed ones */
+        void convertAndUpload() throws Exception {
+            if (!(lease.isLeader() && active && p.hasRemote())) {
+                return;
+            }
             for (Map.Entry<String, Map<String, Object>> e : local.entrySet()) {
                 String part = e.getKey();
                 Map<String, Object> r = e.getValue();
@@ -372,13 +412,12 @@ public final class TierAgent implements Closeable {
                 if (entry != null) {
                     long[] d = digest(name, range, entry.get("schema"));
                     if (Json.num(entry.get("rows"), -1) == d[0] && Json.num(entry.get("digest"), 0) == d[1]) {
-                        digests.put(part, d);
                         continue; // the bucket already has these rows; adopt below
                     }
                 }
                 long[] d = digest(name, range, null);
                 if (!lease.stillLeader()) {
-                    break;
+                    return;
                 }
                 String sha = S3.sha256Hex(file);
                 long size = Files.size(file);
@@ -399,7 +438,7 @@ public final class TierAgent implements Closeable {
                 ne.put("by", cfg.node);
                 ne.put("at", Partitions.iso(nowMicros()));
                 if (!lease.stillLeader()) {
-                    break; // uploaded but not published: an orphan, retired by the next leader's GC
+                    return; // uploaded but not published: an orphan, retired by the next leader's GC
                 }
                 man = man.update(s3, m -> m.put(part, ne, nowMillis()));
                 uploaded++;
@@ -407,76 +446,81 @@ public final class TierAgent implements Closeable {
             }
         }
 
-        // ---- every node: adopt the manifest
-        Set<String> failedKeys = failedKeys();
-        for (Map.Entry<String, Map<String, Object>> e : man.parts.entrySet()) {
-            String part = e.getKey();
-            Map<String, Object> entry = e.getValue();
-            String key = Json.str(entry.get("key"), "");
-            Map<String, Object> r = local.get(part);
-            if (r != null && Boolean.TRUE.equals(r.get("active"))) {
-                continue;
-            }
-            Path target = mount.resolve(cfg.prefix + key);
-            Path dir = Partitions.liveDir(tableDir, part);
-            Adopt res;
-            if (dir != null && r != null && isLinkedTo(dir, target)) {
-                Map<String, Object> pend = pending(tok, part);
-                if (pend == null && Core.isRemotelyServed(engine, tok, part)) {
-                    remote++;
+        /** every node: adopt the manifest */
+        void adoptManifest() throws Exception {
+            Set<String> failedKeys = failedKeys();
+            for (Map.Entry<String, Map<String, Object>> e : man.parts.entrySet()) {
+                String part = e.getKey();
+                Map<String, Object> entry = e.getValue();
+                String key = Json.str(entry.get("key"), "");
+                Map<String, Object> r = local.get(part);
+                if (r != null && Boolean.TRUE.equals(r.get("active"))) {
                     continue;
                 }
-                // switched (or attached) but not verified yet: a crash or an error came in between
-                res = finish(tok, tableDir, part, partitionBy, entry, pend);
-            } else {
-                if (pins.contains(part)) {
-                    continue;
-                }
-                if (failedKeys.contains(key)) {
-                    failed++; // verified once and refused; see tier_log
-                    continue;
-                }
-                long[] range = Partitions.range(part, partitionBy);
-                // Even already-expired local partitions must be uploaded and verified
-                // before DROP REMOTE may remove them on the next cycle.
-                long[] stamp = null;
-                if (r != null) {
-                    // the version first, then its rows: the switch refuses if the partition moved on in between
-                    stamp = Core.stamp(engine, tok, part);
-                    long[] d = digest(name, range, entry.get("schema"));
-                    if (stamp == null || d[0] != Json.num(entry.get("rows"), -1) || d[1] != Json.num(entry.get("digest"), 0)) {
-                        diverged++;
-                        reportOnce(name, part, "diverged", key + ": local rows=" + d[0] + " digest=" + d[1]
-                                + ", bucket rows=" + entry.get("rows") + " digest=" + entry.get("digest") + "; keeping the local copy");
+                Path target = mount.resolve(cfg.prefix + key);
+                Path dir = Partitions.liveDir(tableDir, part);
+                Adopt res;
+                if (dir != null && r != null && isLinkedTo(dir, target)) {
+                    Map<String, Object> pend = pending(tok, part);
+                    if (pend == null && Core.isRemotelyServed(engine, tok, part)) {
+                        remote++;
                         continue;
                     }
+                    // switched (or attached) but not verified yet: a crash or an error came in between
+                    res = finish(tok, tableDir, part, partitionBy, entry, pend);
+                } else {
+                    if (pins.contains(part)) {
+                        continue;
+                    }
+                    if (failedKeys.contains(key)) {
+                        failed++; // verified once and refused; see tier_log
+                        continue;
+                    }
+                    long[] range = Partitions.range(part, partitionBy);
+                    // Even already-expired local partitions must be uploaded and verified
+                    // before DROP REMOTE may remove them on the next cycle.
+                    long[] stamp = null;
+                    if (r != null) {
+                        // the version first, then its rows: the switch refuses if the partition moved on in between
+                        stamp = Core.stamp(engine, tok, part);
+                        long[] d = digest(name, range, entry.get("schema"));
+                        if (stamp == null || d[0] != Json.num(entry.get("rows"), -1) || d[1] != Json.num(entry.get("digest"), 0)) {
+                            diverged++;
+                            reportOnce(name, part, "diverged", key + ": local rows=" + d[0] + " digest=" + d[1]
+                                    + ", bucket rows=" + entry.get("rows") + " digest=" + entry.get("digest") + "; keeping the local copy");
+                            continue;
+                        }
+                    }
+                    res = adopt(tok, tableDir, part, partitionBy, entry, r, stamp);
                 }
-                res = adopt(tok, tableDir, part, partitionBy, entry, r, stamp);
-            }
-            switch (res.outcome) {
-                case ADOPTED -> {
-                    adopted++;
-                    remote++;
-                }
-                case RETRY -> waiting++;
-                case REFUSED -> {
-                    failed++;
-                    markFailed(key, res.why);
+                switch (res.outcome) {
+                    case ADOPTED -> {
+                        adopted++;
+                        remote++;
+                    }
+                    case RETRY -> waiting++;
+                    case REFUSED -> {
+                        failed++;
+                        markFailed(key, res.why);
+                    }
                 }
             }
         }
-        Map<String, Object> s = new LinkedHashMap<>();
-        s.put("policy", p == null ? "OFF" : p.text());
-        s.put("manifest", man.parts.size());
-        s.put("remote", remote);
-        s.put("uploaded", uploaded);
-        s.put("adopted", adopted);
-        s.put("converted", converted);
-        s.put("dropped", dropped);
-        s.put("waiting", waiting);
-        s.put("diverged", diverged);
-        s.put("failed", failed);
-        return s;
+
+        Map<String, Object> summary() {
+            Map<String, Object> s = new LinkedHashMap<>();
+            s.put("policy", p == null ? "OFF" : p.text());
+            s.put("manifest", man.parts.size());
+            s.put("remote", remote);
+            s.put("uploaded", uploaded);
+            s.put("adopted", adopted);
+            s.put("converted", converted);
+            s.put("dropped", dropped);
+            s.put("waiting", waiting);
+            s.put("diverged", diverged);
+            s.put("failed", failed);
+            return s;
+        }
     }
 
     enum Outcome { ADOPTED, RETRY, REFUSED }
@@ -706,24 +750,24 @@ public final class TierAgent implements Closeable {
     // pending adoptions: switched (or about to be) but not verified; survives restarts
 
     private Map<String, Object> setPending(TableToken tok, String part, Path backup, boolean parquet) throws IOException {
-        Map<String, Object> all = readState("pending.json");
+        Map<String, Object> all = state.read("pending.json");
         Map<String, Object> e = new LinkedHashMap<>();
         e.put("backup", backup == null ? "" : backup.toString());
         e.put("parquet", parquet);
         all.put(tok.getDirName() + "/" + part, e);
-        writeState("pending.json", all);
+        state.write("pending.json", all);
         return e;
     }
 
     @SuppressWarnings("unchecked")
     private Map<String, Object> pending(TableToken tok, String part) throws IOException {
-        return readState("pending.json").get(tok.getDirName() + "/" + part) instanceof Map<?, ?> m ? (Map<String, Object>) m : null;
+        return state.read("pending.json").get(tok.getDirName() + "/" + part) instanceof Map<?, ?> m ? (Map<String, Object>) m : null;
     }
 
     private void clearPending(TableToken tok, String part) throws IOException {
-        Map<String, Object> all = readState("pending.json");
+        Map<String, Object> all = state.read("pending.json");
         if (all.remove(tok.getDirName() + "/" + part) != null) {
-            writeState("pending.json", all);
+            state.write("pending.json", all);
         }
     }
 
@@ -734,7 +778,7 @@ public final class TierAgent implements Closeable {
     @SuppressWarnings("unchecked")
     private void recover() {
         try {
-            Map<String, Object> all = readState("pending.json");
+            Map<String, Object> all = state.read("pending.json");
             for (Map.Entry<String, Object> e : all.entrySet()) {
                 String k = e.getKey();
                 int slash = k.indexOf('/');
@@ -759,13 +803,13 @@ public final class TierAgent implements Closeable {
         if (tok == null) {
             throw new IllegalArgumentException("table does not exist: " + table);
         }
-        Map<String, Object> pins = readState("pins.json");
+        Map<String, Object> pins = state.read("pins.json");
         List<Object> l = pins.get(table) instanceof List<?> x ? new ArrayList<>(x) : new ArrayList<>();
         if (!l.contains(part)) {
             l.add(part);
         }
         pins.put(table, l);
-        writeState("pins.json", pins);
+        state.write("pins.json", pins);
         if (!hasPartition(table, part)) {
             throw new IllegalArgumentException("no such partition: " + table + " " + part);
         }
@@ -874,149 +918,9 @@ public final class TierAgent implements Closeable {
 
     // ===================================================================== snapshots
 
-    private String doSnapshot() throws Exception {
-        Path tar = stateDir.resolve("snapshot-" + nowMillis() + ".tar");
-        Path ckpt = Path.of(engine.getConfiguration().getCheckpointRoot().toString()).toAbsolutePath();
-        sql.exec("CHECKPOINT CREATE");
-        final Set<String> refs = localRefs(); // as of the checkpoint: what the snapshot's symlinks point at
-        try {
-            run(List.of("tar", "--sparse", "-C", root.toString(), "-cf", tar.toString(),
-                    dbRoot.getFileName().toString(), root.relativize(ckpt).toString()));
-        } finally {
-            sql.exec("CHECKPOINT RELEASE");
-        }
-        try {
-            String sha = S3.sha256Hex(tar);
-            long size = Files.size(tar);
-            String key = "_qdb/snapshots/" + Partitions.iso(nowMicros()).replace(":", "") + "-" + cfg.node + ".tar";
-            s3.putFile(cfg.prefix + key, tar, sha);
-            Map<String, Object> l = new LinkedHashMap<>();
-            l.put("key", key);
-            l.put("sha256", sha);
-            l.put("size", size);
-            l.put("node", cfg.node);
-            l.put("at", Partitions.iso(nowMicros()));
-            l.put("atMillis", nowMillis());
-            l.put("refs", new ArrayList<>(refs));
-            s3.put(cfg.prefix + "_qdb/snapshots/latest.json", Json.write(l).getBytes(StandardCharsets.UTF_8), "application/json", null, false);
-            event(null, null, "snapshot", key + " bytes=" + size);
-            return key + " (" + size + " bytes)";
-        } finally {
-            Files.deleteIfExists(tar);
-        }
-    }
-
-    /**
-     * Before QuestDB opens an empty database: unpack the newest snapshot into the root and ask
-     * QuestDB to recover it from the checkpoint ({@code _restore}). Remote partitions are symlinks in
-     * the snapshot, so it holds only the hot data.
-     */
-    static void restoreIfEmpty(TierConfig cfg, Path dbRoot) throws Exception {
-        Path root = dbRoot.toAbsolutePath().getParent();
-        if (Files.isDirectory(dbRoot)) {
-            try (DirectoryStream<Path> ds = Files.newDirectoryStream(dbRoot, "tables.d.*")) {
-                if (ds.iterator().hasNext()) {
-                    return; // not empty
-                }
-            }
-        }
-        S3 s3 = cfg.s3();
-        S3.Response latest = s3.get(cfg.prefix + "_qdb/snapshots/latest.json");
-        if (latest == null) {
-            System.err.println("tier: bootstrap requested but the bucket has no snapshot; starting empty");
-            return;
-        }
-        Map<String, Object> l = Json.obj(latest.text());
-        String key = Json.str(l.get("key"), "");
-        Path state = root.resolve(".tier");
-        Files.createDirectories(state);
-        Path tar = state.resolve("bootstrap.tar");
-        System.err.println("tier: bootstrapping from " + key);
-        s3.getFile(cfg.prefix + key, tar);
-        String sha = S3.sha256Hex(tar);
-        if (!sha.equals(Json.str(l.get("sha256"), sha))) {
-            throw new IOException("snapshot checksum mismatch: " + key);
-        }
-        if (Files.isDirectory(dbRoot)) {
-            Partitions.deleteTree(dbRoot); // empty but for scaffolding
-        }
-        if (l.get("refs") instanceof List<?> refs) {
-            for (Object o : refs) {
-                if (s3.head(cfg.prefix + o) < 0) {
-                    throw new IOException("snapshot " + key + " points at " + o + ", which is gone from the bucket; take a new tier_snapshot()");
-                }
-            }
-        }
-        run(List.of("tar", "-C", root.toString(), "-xf", tar.toString()));
-        Files.deleteIfExists(tar);
-        Files.writeString(root.resolve("_restore"), "");
-        System.err.println("tier: snapshot unpacked; QuestDB will recover it from the checkpoint");
-    }
-
-    private static void run(List<String> cmd) throws IOException, InterruptedException {
-        Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
-        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-        if (p.waitFor() != 0) {
-            throw new IOException(String.join(" ", cmd) + ": " + out.trim());
-        }
-    }
-
     // ===================================================================== policies, state, log
 
-    /**
-     * Keep every node's {@code _storage_policy} files and the bucket's registry in step: a policy
-     * changed on a node (ALTER TABLE ... SET / DROP STORAGE POLICY) is published; one changed
-     * elsewhere is written here. The policy is then the same cluster-wide, like Enterprise's
-     * replicated table metadata, and survives a leader change.
-     */
-    @SuppressWarnings("unchecked")
-    private void syncPolicies(ObjHashSet<TableToken> tokens) throws IOException {
-        String key = cfg.prefix + "_qdb/policies.json";
-        S3.Response r = s3.get(key);
-        Map<String, Object> remote = r == null ? new LinkedHashMap<>() : Json.obj(r.text());
-        Map<String, Object> synced = readState("policy-sync.json");
-        Map<String, Object> publish = new LinkedHashMap<>();
-        long now = nowMillis();
-        for (int i = 0, n = tokens.size(); i < n; i++) {
-            TableToken tok = tokens.get(i);
-            String name = tok.getTableName();
-            if (!eligible(tok)) {
-                continue;
-            }
-            Path dir = dbRoot.resolve(tok.getDirName());
-            Policy local = Policy.read(dir);
-            Map<String, Object> rem = remote.get(name) instanceof Map<?, ?> m ? (Map<String, Object>) m : null;
-            Map<String, Object> syn = synced.get(name) instanceof Map<?, ?> m ? (Map<String, Object>) m : null;
-            Policy synP = syn == null || Boolean.TRUE.equals(syn.get("dropped")) ? null : Policy.fromJson(syn);
-            boolean changedHere = syn == null ? local != null : !(local == null ? synP == null : local.sameAs(synP));
-            if (changedHere) {
-                Map<String, Object> e = local == null ? new LinkedHashMap<>() : local.toJson();
-                if (local == null) {
-                    e.put("dropped", true);
-                }
-                e.put("at", now);
-                e.put("by", cfg.node);
-                publish.put(name, e);
-                synced.put(name, e);
-                event(name, null, "policy", "shared: " + (local == null ? "dropped" : local.text()));
-            } else if (rem != null && Json.num(rem.get("at"), 0) > (syn == null ? -1 : Json.num(syn.get("at"), 0))) {
-                Policy remP = Boolean.TRUE.equals(rem.get("dropped")) ? null : Policy.fromJson(rem);
-                if (remP == null) {
-                    Policy.delete(dir);
-                } else {
-                    remP.write(dir);
-                }
-                synced.put(name, rem);
-                event(name, null, "policy", "from " + Json.str(rem.get("by"), "?") + ": " + (remP == null ? "dropped" : remP.text()));
-            }
-        }
-        if (!publish.isEmpty()) {
-            updateJson(key, m -> m.putAll(publish));
-        }
-        writeState("policy-sync.json", synced);
-    }
-
-    private static boolean eligible(TableToken tok) {
+    static boolean eligible(TableToken tok) {
         String name = tok.getTableName();
         return tok.isWal() && !tok.isSystem() && !tok.isMatView() && !tok.isView() && !name.equals(LOG_TABLE) && !name.startsWith("sys.");
     }
@@ -1036,25 +940,8 @@ public final class TierAgent implements Closeable {
         }
     }
 
-    /** read-modify-write a small JSON object with conditional puts (retried on a lost race) */
-    private void updateJson(String key, Consumer<Map<String, Object>> f) throws IOException {
-        for (int attempt = 0; ; attempt++) {
-            S3.Response r = s3.get(key);
-            Map<String, Object> m = r == null ? new LinkedHashMap<>() : Json.obj(r.text());
-            f.accept(m);
-            try {
-                s3.put(key, Json.write(m).getBytes(StandardCharsets.UTF_8), "application/json", r == null ? null : r.etag, r == null);
-                return;
-            } catch (S3.S3Exception e) {
-                if ((e.status != 412 && e.status != 409) || attempt > 8) {
-                    throw e;
-                }
-            }
-        }
-    }
-
     private Set<String> pins(String table) throws IOException {
-        Object l = readState("pins.json").get(table);
+        Object l = state.read("pins.json").get(table);
         Set<String> s = new HashSet<>();
         if (l instanceof List<?> list) {
             for (Object o : list) {
@@ -1065,25 +952,13 @@ public final class TierAgent implements Closeable {
     }
 
     private Set<String> failedKeys() throws IOException {
-        return readState("failed.json").keySet();
+        return state.read("failed.json").keySet();
     }
 
     private void markFailed(String key, String why) throws IOException {
-        Map<String, Object> m = readState("failed.json");
+        Map<String, Object> m = state.read("failed.json");
         m.put(key, why);
-        writeState("failed.json", m);
-    }
-
-    private Map<String, Object> readState(String f) throws IOException {
-        Path p = stateDir.resolve(f);
-        return Files.exists(p) ? Json.obj(Files.readString(p)) : new LinkedHashMap<>();
-    }
-
-    private void writeState(String f, Map<String, Object> m) throws IOException {
-        Path p = stateDir.resolve(f);
-        Path tmp = stateDir.resolve(f + ".tmp");
-        Files.writeString(tmp, Json.write(m));
-        Files.move(tmp, p, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        state.write("failed.json", m);
     }
 
     /** log once per (table, partition, action, object): states that persist across cycles */
@@ -1112,11 +987,11 @@ public final class TierAgent implements Closeable {
         }
     }
 
-    private static long nowMillis() {
+    static long nowMillis() {
         return System.currentTimeMillis();
     }
 
-    private static long nowMicros() {
+    static long nowMicros() {
         return System.currentTimeMillis() * 1000;
     }
 }
