@@ -44,7 +44,7 @@ owner's QuestDB access. Its top-level tables, figures and ui components are what
 publish a notebook that builds exactly those (bounded tables: ring tables / capacity). Consume a
 published table from a notebook: `from qdb_apps import published; t = published("<app>", "<name>")`.
 """
-    return f"""You are working in {user}'s personal Deephaven server (Deephaven Community 42.7, Python),
+    return f"""You are working in {user}'s personal Deephaven server (Deephaven Community 43.1, Python),
 in a platform where QuestDB stores all market data and pushes it live. You act as {user}, with
 {user}'s QuestDB access (groups: {groups}). Their server: {url}
 

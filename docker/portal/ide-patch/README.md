@@ -1,8 +1,8 @@
 # Deephaven IDE publishing patch
 
-This patch targets **web-client-ui v1.31.0**, commit
-`b6149759cfa8eb489a86bc680e2b26ed3bea36bf`, the UI bundled in our
-`deephaven-qdb:42.7` image. It adds:
+This patch targets **web-client-ui v1.34.2**, commit
+`a4f165ab5a7128f841aa56cc795289a1556992ca`, the UI bundled in our
+`deephaven-qdb:43.1` image. It adds:
 
 - A Publish button in the top-right toolbar when a dashboard tab is active.
 - A modal containing the authenticated portal publishing page.
@@ -32,7 +32,7 @@ When upgrading Deephaven, inspect the bundled `ui-version`, rebase the patch on
 that exact upstream tag, and repeat type checking plus live Run → Preview →
 Publish validation. Do not silently apply this patch to a different UI version.
 
-Upstream source: https://github.com/deephaven/web-client-ui/tree/v1.31.0
+Upstream source: https://github.com/deephaven/web-client-ui/tree/v1.34.2
 
 ## Validation
 

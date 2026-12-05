@@ -8,11 +8,11 @@ the review logs record what was tested. Neither is a continuous health guarantee
 | Component | Version / image | Role |
 |---|---|---|
 | QuestDB | `questdb-pubsub:10.2.0` | Custom source build plus storage-policy patch and pubsub/ACL/tier plugin |
-| Deephaven | `deephaven-qdb:42.7` | `ghcr.io/deephaven/server-ui:42.7` plus the Java push plugin and notebook dependencies |
+| Deephaven | `deephaven-qdb:43.1` | `ghcr.io/deephaven/server-ui:43.1` plus the Java push plugin and notebook dependencies |
 | Ingest | cryptofeed 3.0.1; Python 3.13.16 | Supervised market-data workers |
 | Python QuestDB SDK | 6.1.0 | Ingest and Arrow query client |
 | Java QuestDB client | 1.3.9 | Deephaven plugin QWP client |
-| Portal | repository Python service; pydeephaven 42.7.0 | User/container lifecycle, notebook tools, apps, chat/MCP |
+| Portal | repository Python service; pydeephaven 43.1.0 | User/container lifecycle, notebook tools, apps, chat/MCP |
 | Traefik | `traefik:v3.6` | Browser routing and forward-auth chain |
 | oauth2-proxy | `v7.12.0` | OIDC browser sessions |
 | Keycloak / PostgreSQL | Keycloak 26.4 / PostgreSQL 17 | Optional bundled identity provider and its database |

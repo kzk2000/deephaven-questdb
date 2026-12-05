@@ -4,7 +4,7 @@ services:
     build:
       context: docker/deephaven
     # also the per-user server image in multi-tenant mode (docker-compose.tenants.yml)
-    image: deephaven-qdb:42.7
+    image: deephaven-qdb:43.1
     environment:
       START_OPTS: -Xmx12g -Dio.deephaven.app.GcApplication.enabled=true -DAuthHandlers=io.deephaven.auth.AnonymousAuthenticationHandler -DPeriodicUpdateGraph.targetCycleDurationMillis=250 -Dbarrage.minUpdateInterval=100
     ports:

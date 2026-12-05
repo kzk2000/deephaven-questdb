@@ -5,9 +5,9 @@
 # Upgrade Deephaven: bump DEEPHAVEN_IMAGE; QuestDB client: bump QDB_CLIENT_VERSION; then
 # `docker compose build deephaven`. A compile error means an engine API the plugin uses has
 # moved: plugin/README.md "Upgrading" lists them.
-ARG DEEPHAVEN_IMAGE=ghcr.io/deephaven/server-ui:42.7
-ARG JDK_IMAGE=eclipse-temurin:21-jdk
-ARG QDB_CLIENT_VERSION=1.3.9
+ARG DEEPHAVEN_IMAGE=ghcr.io/deephaven/server-ui:43.1
+ARG JDK_IMAGE=eclipse-temurin:25-jdk
+ARG QDB_CLIENT_VERSION=1.3.12
 
 FROM ${DEEPHAVEN_IMAGE} AS deephaven
 # the server's jar directory (its path differs between images and versions)
@@ -20,7 +20,7 @@ ARG QDB_CLIENT_VERSION
 ADD https://repo1.maven.org/maven2/org/questdb/questdb-client/${QDB_CLIENT_VERSION}/questdb-client-${QDB_CLIENT_VERSION}.jar /qdb/questdb-client.jar
 COPY --from=deephaven /dhlib /dhlib
 COPY plugin/src /src
-RUN javac --release 21 -nowarn -cp "/dhlib/*:/qdb/questdb-client.jar" -d /classes $(find /src/main/java -name '*.java') \
+RUN javac --release 25 -nowarn -cp "/dhlib/*:/qdb/questdb-client.jar" -d /classes $(find /src/main/java -name '*.java') \
  && jar --create --file /qdb/qdb-deephaven.jar -C /classes .
 
 FROM ${DEEPHAVEN_IMAGE}
