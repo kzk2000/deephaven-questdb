@@ -9,7 +9,7 @@ import re
 import sys
 import time
 
-import perps
+import liquidity
 
 # Retention: every table and materialized view without a policy of its own keeps 3 days (QuestDB
 # drops older hourly partitions). Own policies: orderbooks 1 HOURS (orderbooks_1s keeps the
@@ -45,8 +45,8 @@ def _liquidity_ddl():
         "symbol SYMBOL CAPACITY 256 CACHE",
         "contract_type SYMBOL CAPACITY 16 CACHE",
     ]
-    columns += [f"{name} LONG" for name in perps.LIQUIDITY_LONG_COLUMNS]
-    columns += [f"{name} DOUBLE" for name in perps.LIQUIDITY_DOUBLE_COLUMNS]
+    columns += [f"{name} LONG" for name in liquidity.LIQUIDITY_LONG_COLUMNS]
+    columns += [f"{name} DOUBLE" for name in liquidity.LIQUIDITY_DOUBLE_COLUMNS]
     body = ",\n        ".join(columns)
     return (
         f"CREATE TABLE IF NOT EXISTS perps_liquidity (\n        {body}\n"
@@ -57,7 +57,9 @@ def _liquidity_ddl():
 def _liquidity_1m_view_ddl():
     """1-minute averages of every liquidity metric; reach is the worst (minimum) coverage."""
     avg = [
-        f"avg({c}) AS {c}" for c in perps.LIQUIDITY_DOUBLE_COLUMNS if not c.endswith("reach_bps")
+        f"avg({c}) AS {c}"
+        for c in liquidity.LIQUIDITY_DOUBLE_COLUMNS
+        if not c.endswith("reach_bps")
     ]
     reach = [f"min({c}) AS {c}" for c in ("bid_reach_bps", "ask_reach_bps")]
     spread = ["min(spread_bps) AS spread_bps_min", "max(spread_bps) AS spread_bps_max"]

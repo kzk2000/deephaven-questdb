@@ -37,6 +37,7 @@ import time
 # make src/ modules (perps, questdb_writer) importable when run as a script
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import liquidity
 import perps
 from ingest.books_channel import route_books
 from perps_feeds import (
@@ -133,7 +134,7 @@ def main():
             continue
 
         symbols = list(specs)
-        deep_books = perps.DeepBooks() if venue.deep_sig_figs else None
+        deep_books = liquidity.DeepBooks() if venue.deep_sig_figs else None
         for n_sig_figs in venue.deep_sig_figs:
             handler.add_feed(
                 aggregated_feed_class(feed_class, n_sig_figs)(

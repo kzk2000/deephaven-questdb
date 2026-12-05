@@ -27,19 +27,6 @@ from typing import Callable, Dict, Iterable, Optional
 
 import numpy as np
 
-# the liquidity metrics live in liquidity.py; re-exported for existing importers
-from liquidity import (  # noqa: F401
-    DEPTH_BPS,
-    LIQUIDITY_DOUBLE_COLUMNS,
-    LIQUIDITY_LONG_COLUMNS,
-    SLIPPAGE_NOTIONALS,
-    DeepBooks,
-    bucket_step,
-    compute_liquidity,
-    extend_side,
-    notional_label,
-)
-
 # Sent with the instrument-list request (OKX is the only venue whose contract sizes are fetched;
 # they rarely change but venues do re-list, so they are read at start-up).
 USER_AGENT = "deephaven-questdb/1.0 (market data research)"

@@ -16,6 +16,7 @@ import pytest
 SRC = Path(__file__).parent.parent.parent / "src"
 sys.path.insert(0, str(SRC))
 
+import liquidity  # noqa: E402
 import perps  # noqa: E402
 import perps_feeds as feeds  # noqa: E402
 
@@ -266,7 +267,7 @@ def test_aggregated_feed_subscribes_with_n_sig_figs():
 def test_liquidity_callback_extends_the_raw_book_with_deep_books():
     writer = MagicMock()
     specs = {"BTC-USD-PERP": perps.BASE}
-    deep = perps.DeepBooks()
+    deep = liquidity.DeepBooks()
     # the raw book is 1 level a side; the 3-figure book carries 5 BTC ~60 bps from the mid
     deep.update(
         "BTC-USD-PERP",

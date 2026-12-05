@@ -18,7 +18,7 @@ from deephaven import arrow as dharrow
 from deephaven.execution_context import get_exec_ctx
 from deephaven.stream.table_publisher import table_publisher
 from deephaven.table_factory import ring_table
-from qdb_feed import _definition_for
+from qdb_feed import definition_for
 from qdb_subscribe import subscribe_batches, subscribe_sql
 
 PUBSUB_CONF = "ws::addr=questdb:9010;"
@@ -36,7 +36,7 @@ def push_table(
     schema = schema.append(pa.field("qdb_op", pa.int8())).append(
         pa.field("qdb_seq_txn", pa.int64())
     )
-    blink, publisher = table_publisher(f"push_{table_name}", _definition_for(schema))
+    blink, publisher = table_publisher(f"push_{table_name}", definition_for(schema))
     ctx = get_exec_ctx()
 
     where = qdb_auth.symbol_filter(symbols, symbol_column)

@@ -43,11 +43,11 @@ def test_script_still_exposes_its_entry_points():
 
 
 def test_liquidity_table_has_every_metric_column():
-    import perps
+    import liquidity
 
     ddl = init.PERPS_LIQUIDITY_DDL
     assert "PARTITION BY HOUR" in ddl and "perps_liquidity" in ddl
-    for column in perps.LIQUIDITY_DOUBLE_COLUMNS + perps.LIQUIDITY_LONG_COLUMNS:
+    for column in liquidity.LIQUIDITY_DOUBLE_COLUMNS + liquidity.LIQUIDITY_LONG_COLUMNS:
         assert f"{column} " in ddl, column
     # the headline buckets and slippage sizes the dashboard reads
     for column in ("bid_usd_1bp", "ask_usd_100bp", "buy_slip_bps_1m", "sell_slip_bps_10k"):

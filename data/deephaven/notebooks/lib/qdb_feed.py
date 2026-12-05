@@ -228,7 +228,7 @@ def _dummy_value(arrow_type):
     return ""
 
 
-def _definition_for(schema):
+def definition_for(schema):
     """Deephaven column definitions for an Arrow schema, via a one-row prototype table."""
     import pyarrow as pa
     from deephaven import arrow as dharrow
@@ -271,7 +271,7 @@ def feed_table(
         key_columns = _default_key_columns(reader, table_name, schema)
 
     blink, publisher = table_publisher(
-        name or f"qdb_feed_{table_name}", _definition_for(schema), chunk_size=8192
+        name or f"qdb_feed_{table_name}", definition_for(schema), chunk_size=8192
     )
     context = get_exec_ctx()
 

@@ -244,7 +244,7 @@ def test_extend_side_empty_inputs_pass_through():
 
 def test_deep_books_cascade_fine_to_coarse_and_expire():
     clock = [0.0]
-    deep = perps.DeepBooks(max_age_seconds=30.0, clock=lambda: clock[0])
+    deep = liquidity.DeepBooks(max_age_seconds=30.0, clock=lambda: clock[0])
     raw = (np.array([83_000.0]), np.array([1.0]), np.array([83_001.0]), np.array([1.0]))
     # 4 figures (step 10): bids 82_990 / asks 83_010; 3 figures (step 100): bids 82_900 / asks 83_100
     deep.update(
