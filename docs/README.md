@@ -19,7 +19,7 @@ architecture, data model, operating modes, persistence and validation limits.
 | October 26 fixes, tests and remaining gaps | [Review report](review-2026-10-26/report.txt) |
 | Shared-script reorganization and smoke checks | [Consolidation](review-2026-10-26/consolidation.txt) |
 
-The [review directory](review-2026-10-26/) contains recorded test output, not a
+The [review directory](review-2026-10-26/) holds the October 26 report (raw test logs removed), not a
 live health monitor. Use the appropriate Compose project's `ps` and `logs` for
 current health. The [history](history/README.md) directory preserves older designs
 and results; its versions, paths and performance figures may no longer apply.

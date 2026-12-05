@@ -226,4 +226,4 @@ On the 10.2.0 test image (2026-12-05) `e2e.py` passed (ALL PASSED, 302 s) and `s
 On the 10.1.0 image, 61 functional checks passed, followed by a stress run with
 3,263 inserts (1,087 late writes), equal values and exactly 28,343 rows on both
 nodes. These are bounded test results, not proof against all failures. The
-[review report and logs](../../docs/review-2026-10-26/report.txt) retain the evidence.
+[review report](../../docs/review-2026-10-26/report.txt) summarizes the evidence (raw logs removed).

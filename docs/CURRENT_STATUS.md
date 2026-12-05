@@ -232,7 +232,7 @@ further review. App key rotation and external Claude/MCP need fuller runtime
 coverage. Live venue data was observed, but every venue/instrument was not audited.
 
 The [review report](review-2026-10-26/report.txt),
-[consolidation report](review-2026-10-26/consolidation.txt), and adjacent logs retain
+[consolidation report](review-2026-10-26/consolidation.txt) retain
 the evidence and limitations. Historical timing numbers elsewhere are not fresh
 benchmarks or throughput guarantees.
 
