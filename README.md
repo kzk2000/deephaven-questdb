@@ -5,7 +5,7 @@ Deephaven, and an optional single-sign-on portal with a separate server per user
 It includes spot and perpetual-futures ingestion, dashboards, published apps,
 Claude/MCP integration, and optional cold storage.
 
-The repository builds **QuestDB 10.1.0** and **Deephaven server-ui 42.7** with its
+The repository builds **QuestDB 10.1.0** and **Deephaven server-ui 43.1** with its
 own Java plugins. QuestDB also receives the repository's storage-policy source
 patch. These are custom builds, not unmodified upstream images.
 

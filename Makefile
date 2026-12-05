@@ -160,7 +160,7 @@ lock-cryptofeed:
 	@echo "Updated docker/cryptofeed/constraints.txt (re-add the header comment if you want it back)"
 
 lock-deephaven:
-	docker run --rm --entrypoint sh ghcr.io/deephaven/server-ui:42.7 -c \
+	docker run --rm --entrypoint sh ghcr.io/deephaven/server-ui:43.1 -c \
 		"V=/opt/deephaven/venv/bin; \$$V/pip freeze | sort > /tmp/base && \$$V/pip install -q questdb connectorx SQLAlchemy psycopg2-binary deephaven-plugin-tradingview-lightweight && \$$V/pip freeze | sort | comm -13 /tmp/base -" \
 		> docker/deephaven/constraints.txt.new && mv docker/deephaven/constraints.txt.new docker/deephaven/constraints.txt
 	@echo "Updated docker/deephaven/constraints.txt (re-add the header comment if you want it back)"

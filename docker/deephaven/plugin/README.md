@@ -34,7 +34,8 @@ Run Deephaven with `EXTRA_CLASSPATH=qdb-deephaven.jar:questdb-client-<v>.jar`.
 ## Upgrading Deephaven or the QuestDB client
 
 1. Bump `DEEPHAVEN_IMAGE` and/or `QDB_CLIENT_VERSION` in `docker/deephaven/Dockerfile`
-   (`JDK_IMAGE` stays at 21 unless Deephaven raises its minimum Java).
+   (`JDK_IMAGE` must be at least the Java of the Deephaven image, and `javac --release` in the
+   Dockerfile / `build.sh` the same: 25 since Deephaven 43.0, which moved to a Java 25 base).
 2. `docker compose build deephaven`. Compile errors point at moved APIs; the plugin uses:
    - **Deephaven**: `StreamPublisher` / `StreamConsumer`, `StreamToBlinkTableAdapter`,
      `StreamChunkUtils`, `UpdateGraph.requestRefresh`, `ExecutionContext`, `RingTableTools`,
@@ -43,6 +44,8 @@ Run Deephaven with `EXTRA_CLASSPATH=qdb-deephaven.jar:questdb-client-<v>.jar`.
    - **QuestDB client**: `QwpQueryClient` (`newPlainText`, `withBearerToken`, `execute`, `cancel`),
      `QwpColumnBatchHandler`, `QwpColumnBatch` (typed getters, `arrayRowAddr`), `QwpConstants`
      wire type codes. A new wire type shows up as a String column until mapped in `QwpColumns`.
+   (43.1: every API above compiled unchanged on Java 25; `sun.misc.Unsafe` use in `QwpColumns`
+   only logs removal deprecation warnings, JDK 25 still allows it.)
 3. Re-run the latency/exactness harness in `test/` (`fresh.sh`, `measure.sh`, `verify.py`).
 
 ## Measured
@@ -59,6 +62,8 @@ DEDUP keys, and 1 % exact re-sends.
 | requestRefresh on push | 100 ms | 55 / 107 ms | 59 / 133 ms |
 | cycle-paced, 250 ms | 100 ms | 55 / 104 ms | 182 / 335 ms |
 | cycle-paced, 100 ms | 100 ms | 54 / 105 ms | 111 / 190 ms |
+
+On 43.1 (QuestDB 10.1.0, 300 rows/s, p50 / p99 seen in Deephaven, 43.1 vs 42.7 side by side): 58 / 108 ms vs 59 / 109 ms at a 100 ms flush, 10.4 / 31 ms vs 10.7 / 32 ms at a 10 ms flush.
 
 Deephaven adds about 0.3–3 ms on top of the push.
 

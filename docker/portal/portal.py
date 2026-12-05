@@ -79,7 +79,7 @@ class Config:
         self.jwt_secret = (_env("QDB_JWT_SECRET") or "").encode()
         self.users_file = _env("PORTAL_USERS_FILE", "/etc/portal/users.conf")
         self.state_file = _env("PORTAL_STATE_FILE", "/var/lib/portal/state.json")
-        self.image = _env("PORTAL_DH_IMAGE", "deephaven-qdb:42.7")
+        self.image = _env("PORTAL_DH_IMAGE", "deephaven-qdb:43.1")
         self.network = _env("PORTAL_NETWORK", "quest_ntw")
         # How browsers reach a user's server:
         #   subdomain: https://<user>.<PORTAL_DOMAIN>/  via Traefik (docker labels; one entry point, TLS-able)
