@@ -310,7 +310,7 @@ def _bbo(bid, ask):
     )
 
 
-def test_bbo_callback_writes_one_level_rows_throttled_per_symbol(script):
+def test_bbo_callback_writes_bbo_rows_throttled_per_symbol(script):
     writer = MagicMock()
     cb = script.bbo_callback(
         writer,
@@ -323,21 +323,17 @@ def test_bbo_callback_writes_one_level_rows_throttled_per_symbol(script):
         await cb(_bbo("56.9", "57.0"), 1.0)  # emitted at once
         await cb(_bbo("56.8", "56.9"), 1.01)  # inside the interval: held
         await cb(_bbo("56.7", "56.8"), 1.02)  # replaces the held one
-        assert writer.write_orderbook.call_count == 1
+        assert writer.write_bbo.call_count == 1
         await asyncio.sleep(0.15)  # the trailing write of the latest state
-        assert writer.write_orderbook.call_count == 2
+        assert writer.write_bbo.call_count == 2
         await cb(_bbo("56.6", "56.7"), 1.2)  # quiet interval: at once again
-        assert writer.write_orderbook.call_count == 3
+        assert writer.write_bbo.call_count == 3
 
     asyncio.run(feed())
-    first, trailing = writer.write_orderbook.call_args_list[:2]
-    assert trailing.args[1] == 1.02  # latest receipt
-    shim = trailing.args[0]
-    assert trailing.kwargs["symbol"] == "SOL-USDC-PERP"
-    assert trailing.kwargs["depth"] == 1
-    assert shim.book.bids == {Decimal("56.7"): Decimal("10")}
-    assert shim.book.asks == {Decimal("56.8"): Decimal("20")}
-    assert first.args[0].book.bids == {Decimal("56.9"): Decimal("10")}
+    assert writer.write_orderbook.call_count == 0  # never into the 20-level orderbooks table
+    first, trailing = writer.write_bbo.call_args_list[:2]
+    assert trailing.args == ("HYPERLIQUID", "SOL-USDC-PERP", 56.7, 10.0, 56.8, 20.0, 1.0, 1.02)
+    assert first.args[2:6] == (56.9, 10.0, 57.0, 20.0)
 
 
 def test_bbo_callback_burst_ends_with_the_last_state_written(script):
@@ -350,8 +346,7 @@ def test_bbo_callback_burst_ends_with_the_last_state_written(script):
         await asyncio.sleep(0.15)
 
     asyncio.run(feed())
-    last = writer.write_orderbook.call_args_list[-1].args[0]
-    assert last.book.bids == {Decimal("50.9"): Decimal("10")}
+    assert writer.write_bbo.call_args_list[-1].args[2] == 50.9
 
 
 def test_hyperliquid_has_sol_and_bbo_stream():

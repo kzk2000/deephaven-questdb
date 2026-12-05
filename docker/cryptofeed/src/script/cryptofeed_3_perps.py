@@ -33,7 +33,6 @@ import os
 import sys
 import threading
 import time
-from types import SimpleNamespace
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -104,7 +103,7 @@ def book_callback(writer, specs, aliases=None):
 
 
 def bbo_callback(writer, specs, aliases=None, interval=0.1, clock=time.monotonic):
-    """Write best bid / ask (cryptofeed L1Book) as a 1-level orderbooks row, at most one per
+    """Write best bid / ask (cryptofeed L1Book) as a row of the bbo table, at most one per
     `interval` seconds per symbol. For venues whose full book channel updates only every ~10 s.
 
     The first update after a quiet interval is written at once; updates inside the interval keep
@@ -118,20 +117,16 @@ def bbo_callback(writer, specs, aliases=None, interval=0.1, clock=time.monotonic
     def emit(book, receipt_timestamp):
         spec = specs.get(book.symbol)
         last_emit[book.symbol] = clock()
-        side = SimpleNamespace
-        shim = side(
-            exchange=book.exchange,
-            symbol=book.symbol,
-            timestamp=book.timestamp,
-            book=side(bids={book.bid_price: book.bid_size}, asks={book.ask_price: book.ask_size}),
-        )
         try:
-            writer.write_orderbook(
-                shim,
+            writer.write_bbo(
+                book.exchange,
+                aliases.get(book.symbol) or book.symbol,
+                float(book.bid_price),
+                float(spec.to_base(float(book.bid_price), float(book.bid_size))),
+                float(book.ask_price),
+                float(spec.to_base(float(book.ask_price), float(book.ask_size))),
+                book.timestamp,
                 receipt_timestamp,
-                depth=1,
-                size_fn=spec.to_base_array,
-                symbol=aliases.get(book.symbol),
             )
         except Exception as e:
             print(f"Error writing {book.exchange} {book.symbol} bbo: {e}")

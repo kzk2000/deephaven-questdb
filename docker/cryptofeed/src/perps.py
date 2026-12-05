@@ -148,7 +148,7 @@ class Venue:
     deep_sig_figs: tuple = ()
     # "module:function" returning a feed class to use instead of cryptofeed.exchanges.<feed_class>
     feed_factory: str = ""
-    # > 0: also stream the venue's L1_BOOK (best bid/ask) and write a 1-level orderbooks row at
+    # > 0: also stream the venue's L1_BOOK (best bid/ask) and write a row of the bbo table at
     # most this often per symbol, for venues whose full-book channel is slow
     bbo_interval: float = 0.0
 

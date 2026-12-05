@@ -148,3 +148,33 @@ def test_missing_column_and_dedup_are_the_only_alters(monkeypatch):
     assert len(alters) == 2
     assert "ADD COLUMN IF NOT EXISTS notional_usd" in alters[0]
     assert alters[1].startswith("ALTER TABLE test_trades DEDUP ENABLE UPSERT KEYS(timestamp")
+
+
+def test_orderbooks_gets_receipt_timestamp_once(monkeypatch):
+    old = [
+        [n, "X"] for n in ("timestamp", "exchange", "symbol", "bids", "asks", "exchange_timestamp")
+    ]
+    state = {"ttl": (1, "HOUR"), "columns": old}
+    changes = _fake_server(monkeypatch, state)
+    added = init.ensure_columns("h", 1, "orderbooks", init.ORDERBOOKS_EXTRA_COLUMNS)
+    assert added == ["receipt_timestamp"]
+    assert changes == [
+        "ALTER TABLE orderbooks ADD COLUMN IF NOT EXISTS receipt_timestamp TIMESTAMP_NS"
+    ]
+    # up to date: no ALTER at all
+    state["columns"] = old + [["receipt_timestamp", "TIMESTAMP_NS"]]
+    changes.clear()
+    assert init.ensure_columns("h", 1, "orderbooks", init.ORDERBOOKS_EXTRA_COLUMNS) == []
+    assert changes == []
+
+
+def test_bbo_table_is_created_idempotently_and_never_dropped(monkeypatch):
+    changes = _fake_server(monkeypatch, {"ttl": (1, "DAY"), "columns": []})
+    init.ensure_bbo_table("h", 1)
+    init.ensure_bbo_table("h", 1)
+    assert all(c.strip().upper().startswith("CREATE TABLE IF NOT EXISTS BBO") for c in changes)
+    ddl = init._bbo_ddl().upper()
+    assert "PARTITION BY HOUR" in ddl and "TTL 1 DAYS" in ddl and "WAL" in ddl
+    for col in ("BID_SIZE", "ASK_SIZE", "EXCHANGE_TIMESTAMP", "RECEIPT_TIMESTAMP"):
+        assert col in ddl
+    assert not any("DROP" in c.upper() for c in changes)

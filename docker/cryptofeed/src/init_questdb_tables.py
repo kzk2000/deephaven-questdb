@@ -207,6 +207,59 @@ def ensure_trades_table(host, http_port, table="trades"):
         )
 
 
+# orderbooks and bbo: the designated `timestamp` is assigned by QuestDB when the row arrives
+# (QWP at=ServerTimestamp), so every writer appends in time order and a commit rarely needs an
+# out-of-order merge. The cryptofeed process's own receipt time is kept in `receipt_timestamp`.
+ORDERBOOKS_EXTRA_COLUMNS = (
+    ("exchange_timestamp", "TIMESTAMP_NS"),
+    ("receipt_timestamp", "TIMESTAMP_NS"),
+)
+BBO_TTL = os.environ.get("QUESTDB_BBO_TTL", "1 DAYS")
+
+
+def _bbo_ddl(table="bbo"):
+    return f"""
+        CREATE TABLE IF NOT EXISTS {table} (
+            timestamp TIMESTAMP_NS,
+            exchange SYMBOL CAPACITY 256 CACHE,
+            symbol SYMBOL CAPACITY 256 CACHE,
+            bid DOUBLE,
+            bid_size DOUBLE,
+            ask DOUBLE,
+            ask_size DOUBLE,
+            exchange_timestamp TIMESTAMP_NS,
+            receipt_timestamp TIMESTAMP_NS
+        ) TIMESTAMP(timestamp) PARTITION BY HOUR TTL {BBO_TTL} WAL
+    """
+
+
+def ensure_columns(host, http_port, table, wanted):
+    """ADD COLUMN for every wanted (name, type) the table lacks; no ALTER when nothing differs.
+    Returns the list of columns added."""
+    rows = _rows(host, http_port, f"SELECT \"column\" FROM table_columns('{table}')") or []
+    if not rows:  # unknown table or no answer: nothing to alter
+        return []
+    added = []
+    for column, typ in missing_columns((r[0] for r in rows), wanted):
+        sql = f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {typ}"
+        r = execute_sql(host, http_port, sql)
+        if r and r.get("ddl") == "OK":
+            added.append(column)
+        else:
+            print(f"    ⚠️  {sql}: {r}")
+    return added
+
+
+def ensure_bbo_table(host, http_port, table="bbo"):
+    """Create the 1-level top-of-book table (idempotent, never drops). `table` is a parameter so
+    tests can use a throwaway test_* table."""
+    result = execute_sql(host, http_port, _bbo_ddl(table))
+    if not (result and "error" not in result):
+        print(f"    ⚠️  {table}: {'no response' if result is None else result.get('error', result)}")
+    if table == "bbo":
+        ensure_ttl(host, http_port, f"ALTER TABLE bbo SET TTL {BBO_TTL}")
+
+
 def init_perps_liquidity(host, http_port):
     """Create the liquidity table and the views the perps dashboard reads (idempotent)."""
     print("\n  Creating perps liquidity table and views")
@@ -465,6 +518,10 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
     # Apply TTL to orderbooks (1 hour retention); only when it differs (see ensure_ttl)
     print("    Configuring TTL: orderbooks (1 HOURS)")
     ensure_ttl(host, http_port, "ALTER TABLE orderbooks SET TTL 1 HOURS")
+    ensure_columns(host, http_port, "orderbooks", ORDERBOOKS_EXTRA_COLUMNS)
+
+    print("  Creating table: bbo")
+    ensure_bbo_table(host, http_port)
 
     # Create materialized view with IF NOT EXISTS
     print("  Creating materialized view: orderbooks_1s")
@@ -532,6 +589,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
     print(f"  {'trades':<25} {'DEDUP on trade_id':<25} {'HOUR':<10} {'None':<15}")
     print(f"  {'orderbooks':<25} {'DOUBLE[][] Arrays':<25} {'HOUR':<10} {'1 HOURS':<15}")
     print(f"  {'orderbooks_1s':<25} {'Materialized View':<25} {'HOUR':<10} {'None':<15}")
+    print(f"  {'bbo':<25} {'1-level top of book':<25} {'HOUR':<10} {BBO_TTL:<15}")
     print(f"  {'quotes':<25} {'top of book, DEDUP':<25} {'HOUR':<10} {QUOTES_TTL:<15}")
     print(f"  {'quotes_1s':<25} {'Materialized View':<25} {'HOUR':<10} {QUOTES_TTL:<15}")
     print(f"  {'ingest_stats':<25} {'worker health':<25} {'DAY':<10} {'30 DAYS':<15}")

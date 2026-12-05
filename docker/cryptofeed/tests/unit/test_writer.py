@@ -336,21 +336,70 @@ def test_seed_failure_is_not_fatal(mock_connect, capsys):
     writer.close()
 
 
-def test_orderbook_is_stamped_with_receipt_time(mock_connect):
+def _book():
     from collections import OrderedDict
     from types import SimpleNamespace
 
-    writer = QuestDBWriter(host="questdb", verbose=False)
-    book = SimpleNamespace(
+    return SimpleNamespace(
         exchange="KRAKEN",
         symbol="BTC-USD",
         timestamp=1_700_000_000.5,
         book=SimpleNamespace(bids=OrderedDict({100.0: 1.0}), asks=OrderedDict({101.0: 1.0})),
     )
-    assert writer.write_orderbook(book, 1_700_000_000.9, depth=5)
+
+
+def test_orderbook_gets_a_server_timestamp_and_keeps_receipt_and_exchange_time(mock_connect):
+    from questdb import ServerTimestamp
+
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    assert writer.write_orderbook(_book(), 1_700_000_000.9, depth=5)
+    row = _last_row(mock_connect)
+    assert row["at"] is ServerTimestamp  # QuestDB stamps the row on arrival
+    assert row["columns"]["receipt_timestamp"].value // 1000 == 1_700_000_000_900_000
+    assert row["columns"]["exchange_timestamp"].value // 1000 == 1_700_000_000_500_000
+    writer.close()
+
+
+def test_orderbook_client_timestamp_when_server_timestamps_are_off(mock_connect, monkeypatch):
+    writer = QuestDBWriter(host="questdb", verbose=False, server_timestamps=False)
+    assert writer.write_orderbook(_book(), 1_700_000_000.9, depth=5)
     row = _last_row(mock_connect)
     assert row["at"].value // 1000 == 1_700_000_000_900_000
-    assert row["columns"]["exchange_timestamp"].value // 1000 == 1_700_000_000_500_000
+    writer.close()
+    monkeypatch.setenv("QUESTDB_SERVER_TS", "0")
+    assert QuestDBWriter(host="questdb", verbose=False).server_timestamps is False
+
+
+def test_trades_keep_client_receipt_timestamps(mock_connect):
+    from questdb import ServerTimestamp
+
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    writer.write_trade(_trade(id="x1", receipt_timestamp=1_700_000_000.75))
+    assert _last_row(mock_connect)["at"] is not ServerTimestamp  # DEDUP keys on timestamp
+    writer.close()
+
+
+def test_bbo_row_goes_to_the_bbo_table_with_a_server_timestamp(mock_connect):
+    from questdb import ServerTimestamp
+
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    writer.write_bbo(
+        "HYPERLIQUID", "BTC-USDC-PERP", 100.0, 1.5, 101.0, 2.5, 1_700_000_000.5, 1_700_000_000.9
+    )
+    row = _last_row(mock_connect)
+    call = mock_connect.return_value.sender.return_value.row.call_args
+    assert call.args[0] == "bbo"
+    assert row["at"] is ServerTimestamp
+    assert row["symbols"] == {"exchange": "HYPERLIQUID", "symbol": "BTC-USDC-PERP"}
+    cols = row["columns"]
+    assert (cols["bid"], cols["bid_size"], cols["ask"], cols["ask_size"]) == (
+        100.0,
+        1.5,
+        101.0,
+        2.5,
+    )
+    assert cols["receipt_timestamp"].value // 1000 == 1_700_000_000_900_000
+    assert cols["exchange_timestamp"].value // 1000 == 1_700_000_000_500_000
     writer.close()
 
 

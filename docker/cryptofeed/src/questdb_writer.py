@@ -31,7 +31,7 @@ import urllib.request
 
 import numpy as np
 import questdb
-from questdb import Sender, TimestampNanos
+from questdb import Sender, ServerTimestamp, TimestampNanos
 
 
 def _rejection_handler(counter):
@@ -78,6 +78,8 @@ class QuestDBWriter:
         auto_flush_interval_ms=None,
         quotes_table="quotes",
         sender_id=None,
+        bbo_table="bbo",
+        server_timestamps=None,
     ):
         """
         Initialize QuestDB writer with official SDK
@@ -95,6 +97,14 @@ class QuestDBWriter:
             http_port: HTTP port for SQL queries via REST (default: 9000)
             trades_table: Destination table for trades (default: 'trades')
             orderbooks_table: Destination table for orderbooks (default: 'orderbooks')
+            bbo_table: Destination table for 1-level top-of-book rows (default: 'bbo')
+            server_timestamps: let QuestDB assign the designated timestamp of orderbooks and bbo
+                rows when they arrive (QWP ``at=ServerTimestamp``; the client's receipt time is
+                kept in ``receipt_timestamp``). Several writers then append in (nearly) time
+                order instead of each committing its own, interleaved client clock, which
+                avoids an out-of-order merge per commit. Defaults to the QUESTDB_SERVER_TS
+                environment variable, then True. Not used for trades: their DEDUP keys include
+                the timestamp.
         """
         protocol = protocol or os.environ.get("QUESTDB_PROTOCOL") or DEFAULT_PROTOCOL
         if auto_flush_interval_ms is None:
@@ -108,6 +118,16 @@ class QuestDBWriter:
         self.trades_table = trades_table
         self.orderbooks_table = orderbooks_table
         self.quotes_table = quotes_table
+        self.bbo_table = bbo_table
+        if server_timestamps is None:
+            server_timestamps = os.environ.get("QUESTDB_SERVER_TS", "1").lower() not in (
+                "0",
+                "false",
+                "no",
+                "off",
+                "",
+            )
+        self.server_timestamps = bool(server_timestamps)
         # unique suffix for trades that arrive without an id (see write_trade)
         self._synthetic_ids = itertools.count(1)
         # (exchange, symbol, trade_id) of recent trades: a replay gets a fresh receipt
@@ -194,7 +214,9 @@ class QuestDBWriter:
     # Row writers (for both trades and orderbooks)
     # =========================================================================
 
-    def write_trade_fields(self, exchange, symbol, side, price, size, trade_id, timestamp, receipt_timestamp):
+    def write_trade_fields(
+        self, exchange, symbol, side, price, size, trade_id, timestamp, receipt_timestamp
+    ):
         """Hot path for plain spot/perp trades (no dict, no contract extras). price/size: floats;
         timestamp/receipt_timestamp: epoch seconds (exchange time may be None). False = skipped."""
         if trade_id is None or trade_id == "":
@@ -221,15 +243,30 @@ class QuestDBWriter:
             columns["exchange_timestamp"] = TimestampNanos(int(timestamp * 1_000_000_000))
         self._sender.row(
             self.trades_table,
-            symbols={"exchange": exchange, "symbol": symbol, "side": side,
-                     "size_unit": "BASE", "contract_type": "spot"},
+            symbols={
+                "exchange": exchange,
+                "symbol": symbol,
+                "side": side,
+                "size_unit": "BASE",
+                "contract_type": "spot",
+            },
             columns=columns,
             at=TimestampNanos(int((receipt_timestamp or timestamp or time.time()) * 1_000_000_000)),
         )
         self._arm_flush()
         return True
 
-    def write_quote(self, exchange, symbol, bid_price, bid_size, ask_price, ask_size, timestamp, receipt_timestamp):
+    def write_quote(
+        self,
+        exchange,
+        symbol,
+        bid_price,
+        bid_size,
+        ask_price,
+        ask_size,
+        timestamp,
+        receipt_timestamp,
+    ):
         """One top-of-book row (sizes may be None when the venue's ticker has none)."""
         columns = {"bid_price": bid_price, "ask_price": ask_price}
         if bid_size is not None:
@@ -330,6 +367,43 @@ class QuestDBWriter:
     # Orderbook Method (using SDK with 2D numpy arrays)
     # =========================================================================
 
+    def _book_timestamp(self, receipt):
+        """`at` for an orderbooks / bbo row: the server's arrival time, or the receipt time."""
+        if self.server_timestamps:
+            return ServerTimestamp
+        return TimestampNanos(int(receipt * 1_000_000_000))
+
+    def write_bbo(
+        self,
+        exchange,
+        symbol,
+        bid_price,
+        bid_size,
+        ask_price,
+        ask_size,
+        timestamp,
+        receipt_timestamp,
+    ):
+        """One 1-level top-of-book row into the bbo table (venues whose full book updates
+        rarely, e.g. Hyperliquid). Sizes in base coin; timestamps are epoch seconds."""
+        receipt = receipt_timestamp or timestamp or time.time()
+        columns = {
+            "bid": float(bid_price),
+            "bid_size": float(bid_size),
+            "ask": float(ask_price),
+            "ask_size": float(ask_size),
+            "receipt_timestamp": TimestampNanos(int(receipt * 1_000_000_000)),
+        }
+        if timestamp:
+            columns["exchange_timestamp"] = TimestampNanos(int(timestamp * 1_000_000_000))
+        self._sender.row(
+            self.bbo_table,
+            symbols={"exchange": exchange, "symbol": symbol},
+            columns=columns,
+            at=self._book_timestamp(receipt),
+        )
+        self._arm_flush()
+
     def write_orderbook(self, book, receipt_timestamp, depth=20, size_fn=None, symbol=None):
         """
         Write orderbook snapshot to QuestDB using SDK with 2D numpy arrays
@@ -358,11 +432,12 @@ class QuestDBWriter:
             symbol = symbol or book.symbol
             exchange_timestamp = book.timestamp
 
-            # Designated timestamp: receipt time (see write_trade); the exchange's time, when
-            # it gives one, is kept as exchange_timestamp
-            ts_nanos = TimestampNanos(
-                int((receipt_timestamp or exchange_timestamp) * 1_000_000_000)
-            )
+            # Designated timestamp: assigned by QuestDB on arrival (see __init__), so commits
+            # from several writers stay in time order. The client's receipt time is kept as
+            # receipt_timestamp and the exchange's own time, when it gives one, as
+            # exchange_timestamp.
+            receipt = receipt_timestamp or exchange_timestamp or time.time()
+            ts_nanos = self._book_timestamp(receipt)
 
             # Determine depth
             max_bids = len(book.book.bids)
@@ -413,7 +488,11 @@ class QuestDBWriter:
             asks_2d = np.array([ask_prices, ask_volumes], dtype=np.float64)
 
             # Send via SDK (sender always exists from __init__)
-            columns = {"bids": bids_2d, "asks": asks_2d}
+            columns = {
+                "bids": bids_2d,
+                "asks": asks_2d,
+                "receipt_timestamp": TimestampNanos(int(receipt * 1_000_000_000)),
+            }
             if exchange_timestamp:
                 columns["exchange_timestamp"] = TimestampNanos(
                     int(exchange_timestamp * 1_000_000_000)
@@ -445,7 +524,11 @@ class QuestDBWriter:
             limit = int(limit or self._seen_capacity)
             only = ""
             if exchanges:
-                only = " AND exchange IN (" + ",".join("'" + e.replace("'", "''") + "'" for e in exchanges) + ")"
+                only = (
+                    " AND exchange IN ("
+                    + ",".join("'" + e.replace("'", "''") + "'" for e in exchanges)
+                    + ")"
+                )
             # the newest ids (replays are of recent trades), only this process's venues
             result = self.execute_sql(
                 "SELECT exchange, symbol, trade_id FROM trades "
@@ -453,7 +536,9 @@ class QuestDBWriter:
                 f"ORDER BY timestamp DESC LIMIT {limit}"
             )
             rows = (result or {}).get("dataset") or []
-            for exchange, symbol, trade_id in reversed(rows):  # oldest first: eviction drops the oldest
+            for exchange, symbol, trade_id in reversed(
+                rows
+            ):  # oldest first: eviction drops the oldest
                 self._seen_trades[(exchange, symbol, str(trade_id))] = None
             return len(rows)
         except Exception as e:
@@ -479,7 +564,9 @@ class QuestDBWriter:
             full_url = f"{self.base_url}?{params}"
             headers = {"Authorization": f"Bearer {self._token}"} if self._token else {}
 
-            with urllib.request.urlopen(urllib.request.Request(full_url, headers=headers)) as response:
+            with urllib.request.urlopen(
+                urllib.request.Request(full_url, headers=headers)
+            ) as response:
                 result_text = response.read().decode()
                 if result_text.strip() == "":
                     return {"ddl": "OK"}
