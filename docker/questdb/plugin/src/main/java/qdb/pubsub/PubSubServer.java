@@ -34,7 +34,7 @@ public final class PubSubServer implements AutoCloseable {
     private final ServerSocketChannel acceptor;
     private final List<QwpConn> conns = new ArrayList<>();
     private final Map<String, TableHub> hubs = new HashMap<>();
-    private final SqlExecutionContextImpl sqlCtx;
+    private final PinningContext sqlCtx;
     private final Thread thread;
     private volatile boolean running = true;
 
@@ -51,7 +51,8 @@ public final class PubSubServer implements AutoCloseable {
         this.engine = engine;
         this.auth = new GatewayAuth(fp);
         this.cfg = cfg;
-        this.sqlCtx = new SqlExecutionContextImpl(engine, 1).with(AllowAllSecurityContext.INSTANCE);
+        this.sqlCtx = new PinningContext(engine, 1);
+        this.sqlCtx.with(AllowAllSecurityContext.INSTANCE);
         this.selector = Selector.open();
         this.acceptor = ServerSocketChannel.open();
         acceptor.setOption(StandardSocketOptions.SO_REUSEADDR, true);

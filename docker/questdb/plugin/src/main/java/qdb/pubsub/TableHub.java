@@ -51,7 +51,7 @@ final class TableHub {
     final TableToken token;
     private final CairoEngine engine;
     private final PubSubConfig cfg;
-    private final SqlExecutionContext sqlCtx;
+    private final PinningContext sqlCtx;
     private final List<Subscriber> subs = new ArrayList<>();
     private final RowHasher hasher = new RowHasher();
     private final MappedRecord mrec = new MappedRecord();
@@ -80,7 +80,7 @@ final class TableHub {
     // stats
     long rowsIn, rowsOut, rowsDropped;
 
-    TableHub(CairoEngine engine, TableToken token, PubSubConfig cfg, SqlExecutionContext sqlCtx) {
+    TableHub(CairoEngine engine, TableToken token, PubSubConfig cfg, PinningContext sqlCtx) {
         this.engine = engine;
         this.token = token;
         this.cfg = cfg;
@@ -196,25 +196,51 @@ final class TableHub {
             where = where.isEmpty() ? " WHERE " + and : where + " AND " + and;
         }
         String sql = "SELECT " + schema.selectList() + " FROM '" + token.getTableName().replace("'", "''") + "'" + where;
+        // One scan. The snapshot is stamped with the seqTxn of the reader that backs the cursor, so
+        // the live tail starts exactly after it: nothing lost, nothing sent twice. (It used to read the
+        // applied seqTxn after streaming and rescan up to 5 times when it moved, which at ~30 commits/s
+        // is always: every rescan blocked the single pub/sub thread, i.e. every subscriber.)
+        // Fallback when the pinned txn cannot be determined: the old before/after comparison.
         for (int attempt = 0; ; attempt++) {
-            long before = currentReaderSeqTxn();
-            buf.mark();
+            long before = -1;
+            boolean pinned = false;
             long rows = 0;
-            try (RecordCursorFactory f = engine.select(sql, sqlCtx); RecordCursor c = f.getCursor(sqlCtx)) {
-                Record rec = c.getRecord();
-                mrec.of(rec, identityMap, schema.columnCount());
-                mrec.stream(OP_SNAPSHOT, before);
-                while (c.hasNext()) {
-                    if (++rows > cfg.maxSnapshotRows) {
-                        throw new IllegalStateException("snapshot exceeds pubsub.max.snapshot.rows=" + cfg.maxSnapshotRows);
+            buf.mark();
+            try (RecordCursorFactory f = engine.select(sql, sqlCtx)) {
+                final long pre = currentReaderSeqTxn();
+                sqlCtx.track(token.getDirName());
+                RecordCursor c;
+                try {
+                    c = f.getCursor(sqlCtx);
+                } finally {
+                    before = sqlCtx.untrack();
+                }
+                try (c) {
+                    pinned = before >= 0;
+                    if (!pinned) {
+                        before = pre; // never newer than the cursor's state: rows may repeat, never get lost
                     }
-                    sink.onRow(mrec);
+                    Record rec = c.getRecord();
+                    mrec.of(rec, identityMap, schema.columnCount());
+                    mrec.stream(OP_SNAPSHOT, before);
+                    while (c.hasNext()) {
+                        if (++rows > cfg.maxSnapshotRows) {
+                            throw new IllegalStateException("snapshot exceeds pubsub.max.snapshot.rows=" + cfg.maxSnapshotRows);
+                        }
+                        sink.onRow(mrec);
+                    }
                 }
             } catch (IllegalStateException e) {
                 throw e;
             } catch (Exception e) {
                 throw new IllegalStateException("snapshot query failed: " + e.getMessage(), e);
             }
+            LOG.info().$("pubsub snapshot [table=").$(token.getTableName()).$(", rows=").$(rows)
+                    .$(", seqTxn=").$(before).$(", pinned=").$(pinned).$(", scans=").$(attempt + 1).I$();
+            if (pinned) {
+                return before;
+            }
+            // backing reader not identified: verify the table did not move (rescan otherwise)
             long after = currentReaderSeqTxn();
             if (after == before) {
                 return before;
@@ -243,6 +269,24 @@ final class TableHub {
 
     /** @return true when it did work */
     boolean poll() {
+        try {
+            return pollTxns();
+        } finally {
+            // Never keep a TableReader pinned between polls: its snapshot of the table holds
+            // partitions open, so QuestDB cannot purge TTL-dropped / replaced partitions while
+            // anyone is subscribed (disk kept growing, `reader_pool()` showed a reader hours old).
+            releaseSymReader();
+        }
+    }
+
+    private void releaseSymReader() {
+        if (symReader != null) {
+            Misc.free(symReader);
+            symReader = null;
+        }
+    }
+
+    private boolean pollTxns() {
         final SeqTxnTracker tracker = engine.getTableSequencerAPI().getTxnTracker(token);
         final long w = tracker.getWriterTxn();
         if (w <= published) {
