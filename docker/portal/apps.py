@@ -24,7 +24,7 @@ import tarfile
 import threading
 import time
 
-import tools
+import notebooks
 from apprunner import STATUS_FILE, app_file, runner_script
 from auth import may_publish
 from config import mem_bytes
@@ -136,7 +136,7 @@ class Apps:
             and (user == a["owner"] or self.is_admin(user))
         )
 
-    def _need_manage(self, user, name):
+    def need_manage(self, user, name):
         if name not in self.db:
             raise ToolError(f"no app named {name!r} (app_list shows yours)")
         if not self.can_manage(user, name):
@@ -196,7 +196,7 @@ class Apps:
             ):
                 raise ToolError(f"you already have {self.cfg.apps_per_user} apps; delete one first")
         store = self.app.notebooks
-        nb = tools.norm_path(notebook, write=True)
+        nb = notebooks.norm_path(notebook, write=True)
         src = _snapshot["source"] if _snapshot is not None else store.read(user, nb)
         if src is None:
             raise ToolError(f"no notebook {nb}")
@@ -206,7 +206,7 @@ class Apps:
             )
         libs = dict(_snapshot["libs"]) if _snapshot is not None else {}
         for p in include or []:
-            rel = tools.norm_path(p, write=True)
+            rel = notebooks.norm_path(p, write=True)
             text = store.read(user, rel)
             if text is None:
                 raise ToolError(f"no file {rel} (include)")
@@ -299,13 +299,27 @@ class Apps:
             raise
         return self.db[name]
 
-    def _version(self, a, n):
+    def get_version(self, a, n):
         for v in a["versions"]:
             if v["n"] == n:
                 return v
         raise ToolError(
             f"{a['name']} has no version {n} (versions: {', '.join(str(v['n']) for v in a['versions'])})"
         )
+
+    def rollback(self, name, version=None):
+        """Redeploy an older version (default: the one before the current) as the current one."""
+        with self.lock:
+            a = self.db[name]
+            if version is None:
+                older = [v["n"] for v in a["versions"] if v["n"] < a["current"]]
+                if not older:
+                    raise ToolError("no older version to roll back to")
+                version = older[-1]
+            self.get_version(a, version)
+            a["current"] = version
+            self._save()
+        self.deploy(name)
 
     def _tar(self, a, v):
         vdir = os.path.join(self.dir, a["name"], f"v{v['n']}")
@@ -351,7 +365,7 @@ class Apps:
         """(Re)create app-<name> for the current (or given) version and start it."""
         with self.lock:
             a = self.db[name]
-            v = self._version(a, version or a["current"])
+            v = self.get_version(a, version or a["current"])
             u = self._owner(a)
             docker, cfg = self.app.docker, self.cfg
             cname = self.container(name)

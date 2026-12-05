@@ -121,7 +121,7 @@ def t_app_status(ctx, args):
 
 def t_app_logs(ctx, args):
     apps = _apps(ctx)
-    apps._need_manage(ctx.user, args["name"])
+    apps.need_manage(ctx.user, args["name"])
     out = apps.logs(args["name"], args.get("lines", 200))
     return out[-20000:] or "(no output yet)"
 
@@ -129,25 +129,14 @@ def t_app_logs(ctx, args):
 def t_app_control(ctx, args):
     apps = _apps(ctx)
     name, action = args["name"], args["action"]
-    a = apps._need_manage(ctx.user, name)
+    apps.need_manage(ctx.user, name)
     if action in ("start", "restart"):
         apps.deploy(name)
     elif action == "stop":
         apps.stop(name, "stopped by its owner")
         return f"{name} stopped. Viewers see it as stopped until it is started again."
     elif action == "rollback":
-        n = args.get("version")
-        if not n:
-            cur = a.get("current")
-            older = [v["n"] for v in a["versions"] if v["n"] < cur]
-            if not older:
-                raise ToolError("no older version to roll back to")
-            n = older[-1]
-        apps._version(a, int(n))
-        with apps.lock:
-            a["current"] = int(n)
-            apps._save()
-        apps.deploy(name)
+        apps.rollback(name, int(args["version"]) if args.get("version") else None)
     else:
         raise ToolError("action: start, stop, restart or rollback")
     st = _wait_ready(apps, name, args.get("wait", 60))
@@ -156,14 +145,14 @@ def t_app_control(ctx, args):
 
 def t_app_settings(ctx, args):
     apps = _apps(ctx)
-    apps._need_manage(ctx.user, args["name"])
+    apps.need_manage(ctx.user, args["name"])
     apps.settings(args["name"], args.get("title"), args.get("description"), args.get("viewers"))
     return _fmt_summary(apps.summary(ctx.user, args["name"]))
 
 
 def t_app_delete(ctx, args):
     apps = _apps(ctx)
-    apps._need_manage(ctx.user, args["name"])
+    apps.need_manage(ctx.user, args["name"])
     apps.delete(args["name"])
     return f"Deleted {args['name']} (its server and every version)."
 

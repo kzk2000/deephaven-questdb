@@ -317,4 +317,4 @@ requirements. The existing app catalog publishing form remains available.
 - `dockerapi.py` (Docker Engine API, `CONTAINER_CAPS`), `containers.py` (host labels, Traefik labels, the create-container request, token write: shared by user servers and apps), `servers.py` (one container per user).
 - `handler.py` (sign-in, home, forward-auth) with `routes_claude.py` (chat, Connect Claude, OAuth consent) and `routes_apps.py` (app pages, `/internal/apps/connect`) mixed in; `pages.py` (HTML), `apps_ui.py`, `chat_ui.py`; `mcp_http.py` (the MCP/OAuth port).
 - `apps.py` (published apps), `apprunner.py` (the in-app script), `apps_tools.py` (app_* tools), `publishing.py`, `preview.py`.
-- `tools.py` (tool registry and notebook/QuestDB tools), `chat.py`, `mcpserver.py`, `oauth.py`, `dhexec.py`.
+- `tools.py` (tool registry and call wrapper) with `tools_run.py` (server, code), `tools_notebooks.py` + `notebooks.py` (notebook store) and `tools_questdb.py`; `chat.py`, `mcpserver.py`, `oauth.py`, `dhexec.py`.

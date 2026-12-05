@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 import apps as apps_mod
+import notebooks
 import tools
 from auth import may_publish
 
@@ -52,24 +53,24 @@ def context(app, user, widget, notebook=""):
     owned = [a for a in app.apps.db.values() if a["owner"] == user and not a.get("preview")]
     previous = None
     for a in owned:
-        version = app.apps._version(a, a["current"])
-        if source and version["notebook"] == tools.norm_path(source):
+        version = app.apps.get_version(a, a["current"])
+        if source and version["notebook"] == notebooks.norm_path(source):
             previous = a
             break
     if not source:
         matches = [
-            a for a in owned if widget in app.apps._version(a, a["current"]).get("fields", [])
+            a for a in owned if widget in app.apps.get_version(a, a["current"]).get("fields", [])
         ]
         if len(matches) == 1:
             previous = matches[0]
-            source = app.apps._version(previous, previous["current"])["notebook"]
-    normalized = tools.norm_path(source, write=True) if source else ""
+            source = app.apps.get_version(previous, previous["current"])["notebook"]
+    normalized = notebooks.norm_path(source, write=True) if source else ""
     if normalized and normalized not in choices:
         choices.append(normalized)
     text = app.notebooks.read(user, normalized) if normalized else None
     digest = hashlib.sha256(text.encode()).hexdigest() if text is not None else None
     matched_run = bool(
-        hint and normalized and tools.norm_path(hint.get("notebook", "")) == normalized
+        hint and normalized and notebooks.norm_path(hint.get("notebook", "")) == normalized
     )
     mismatch = matched_run and hint.get("sha256") != digest
     name = re.sub("[^a-z0-9-]+", "-", Path(normalized).stem.lower()).strip("-")[:32]
@@ -91,7 +92,7 @@ def context(app, user, widget, notebook=""):
         else (Path(normalized).stem.replace("_", " ").title() if normalized else ""),
         "viewers": ", ".join(previous.get("viewers", [])) if previous else "",
         "version": previous.get("current") if previous else None,
-        "include": app.apps._version(previous, previous["current"]).get("include", [])
+        "include": app.apps.get_version(previous, previous["current"]).get("include", [])
         if previous
         else [],
     }
@@ -144,11 +145,11 @@ def prepare(app, user, body):
     digest = body.get("source_hash", "")
     if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
         raise tools.ToolError("Select a saved notebook before previewing.")
-    notebook = tools.norm_path(body.get("notebook"), write=True)
+    notebook = notebooks.norm_path(body.get("notebook"), write=True)
     hint = run_sources(app, user).get(field)
     if (
         hint
-        and tools.norm_path(hint.get("notebook", "")) == notebook
+        and notebooks.norm_path(hint.get("notebook", "")) == notebook
         and hint.get("sha256") != digest
     ):
         raise tools.ToolError("Save and run the whole source notebook again before previewing.")
@@ -208,7 +209,7 @@ def promote(app, user, name):
             )
         if not current and dest["base_version"] is not None:
             raise tools.ToolError("The published app was deleted. Start a new preview.")
-        v = app.apps._version(a, a["current"])
+        v = app.apps.get_version(a, a["current"])
         folder = Path(app.apps.dir) / name / f"v{v['n']}"
         snapshot = {
             "source": (folder / "notebook.py").read_text(),

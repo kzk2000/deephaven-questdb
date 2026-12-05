@@ -10,8 +10,11 @@ import apps_tools  # noqa: F401  (registers the app_* tools)
 import chat as chat_mod
 import dhexec
 import mcpserver
+import notebooks
 import oauth as oauth_mod
-import tools
+import tools_notebooks  # noqa: F401  (registers the notebook_* tools)
+import tools_questdb
+import tools_run  # noqa: F401  (registers the server and code tools)
 from auth import ProxyUsers, Users, b64url, b64url_dec, check_password, mint_jwt
 from dockerapi import Docker
 from servers import Servers
@@ -31,8 +34,8 @@ class App:
         self._fails = {}
         # Claude: one tool registry (tools.py) behind the portal chat and the MCP endpoint
         self.executor = dhexec.DeephavenExecutor(self.servers, self.docker)
-        self.notebooks = tools.NotebookStore(self.docker, self.servers)
-        self.questdb = tools.QuestDb(cfg, mint_jwt)
+        self.notebooks = notebooks.NotebookStore(self.docker, self.servers)
+        self.questdb = tools_questdb.QuestDb(cfg, mint_jwt)
         self.chat = chat_mod.ChatService(self, cfg)
         self.oauth = oauth_mod.OAuthServer(
             cfg.secret,

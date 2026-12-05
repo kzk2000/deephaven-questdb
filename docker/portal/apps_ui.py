@@ -35,7 +35,7 @@ details{margin-top:10px}summary{cursor:pointer;color:var(--mut);font-size:13px}
 )
 
 
-def _state_label(st):
+def state_label(st):
     s = st.get("state")
     return {
         "running": "running",
@@ -61,7 +61,7 @@ def catalog_page(user, summaries, can_publish, msg="", chat=False, publish_name=
         fields = ", ".join(f["name"] for f in st.get("fields", [])) or "-"
         out = [
             f'<div class="app"><div><h2>{e(s["title"])}</h2><span class="pill {e(st["state"])}"><span class="dot">'
-            f"</span>{e(_state_label(st))}</span></div>",
+            f"</span>{e(state_label(st))}</span></div>",
             f'<div class="meta">{e(s["name"])} · by {e(s["owner"])} · v{s.get("version") or "-"} · shows {e(fields)}'
             + (f" · {e(s['description'])}" if s.get("description") else "")
             + "</div>",

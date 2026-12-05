@@ -17,8 +17,12 @@ import apps_tools  # noqa: E402, F401  (registers the app_* tools)
 import chat  # noqa: E402
 import dhexec  # noqa: E402
 import mcpserver  # noqa: E402
+import notebooks  # noqa: E402
 import oauth  # noqa: E402
 import tools  # noqa: E402
+import tools_notebooks  # noqa: E402, F401  (registers the notebook_* tools)
+import tools_questdb  # noqa: E402, F401  (registers the questdb_* tools)
+import tools_run  # noqa: E402, F401  (registers the server and code tools)
 
 RES = "https://mcp.example.com/mcp"
 
@@ -176,13 +180,13 @@ class McpTest(unittest.TestCase):
 
 class ToolsTest(unittest.TestCase):
     def test_paths_and_errors(self):
-        self.assertEqual(tools.norm_path("notebooks/a/b.py", write=True), "a/b.py")
+        self.assertEqual(notebooks.norm_path("notebooks/a/b.py", write=True), "a/b.py")
         for bad in ("../x.py", "a/../../x.py", ".hidden/x.py"):
             with self.assertRaises(tools.ToolError):
-                tools.norm_path(bad, write=True)
+                notebooks.norm_path(bad, write=True)
         with self.assertRaisesRegex(tools.ToolError, "read-only"):
-            tools.norm_path("shared/x.py", write=True)  # the repo copy is never writable
-        self.assertEqual(tools.norm_path("shared/x.py"), "shared/x.py")  # but readable
+            notebooks.norm_path("shared/x.py", write=True)  # the repo copy is never writable
+        self.assertEqual(notebooks.norm_path("shared/x.py"), "shared/x.py")  # but readable
         ctx = tools.Context(FakeApp(), "alice", "chat")
         r = tools.call(ctx, "run_code", {"code": "1/0"})
         self.assertIn("ZeroDivisionError", r["text"])

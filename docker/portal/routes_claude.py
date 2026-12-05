@@ -11,60 +11,74 @@ from pages import authorize_page, cannot_connect_page, connect_page, login_page,
 class ClaudeRoutes:
     """Mixed into `handler.Handler`; uses its `_send`, `_json`, `_query`, `_form`, `app`."""
 
+    # GET path -> handler(user); handled here, others fall through (the handler returns False)
+    _CLAUDE_GET = {
+        "/chat": "_chat_page",
+        "/api/server": "_api_server",
+        "/api/chat/list": "_api_chat_list",
+        "/api/chat/conv": "_api_chat_conv",
+        "/api/chat/events": "_api_chat_events",
+        "/connect": "_connect_page",
+    }
+
     def _claude_get(self, path, user):
         """Chat and Connect Claude routes. True when handled."""
-        chat = self.app.chat
-        q = self._query()
-        if path == "/chat":
-            st = self.app.servers.status(user)
-            cfg = {
-                "user": user,
-                "enabled": chat.enabled,
-                "models": self.app.cfg.claude_models,
-                "serverOrigin": self.app.servers.origin(user),
-                "psk": st.get("psk"),
-                "suggestions": chat_ui.SUGGESTIONS,
-            }
-            self._send(200, chat_ui.chat_page(cfg))
-        elif path == "/api/server":
-            st = self.app.servers.status(user)
-            self._json(200, {"state": st["state"]})
-        elif path == "/api/chat/list":
-            b = chat.budget(user)
-            self._json(
-                200,
-                {
-                    "conversations": chat.list(user),
-                    "used": b.used(),
-                    "budget_left": b.left(),
-                    "enabled": chat.enabled,
-                },
-            )
-        elif path == "/api/chat/conv":
-            try:
-                c = chat.load(user, q.get("id", ""))
-            except ValueError:
-                c = None
-            if c is None:
-                self._json(404, {"error": "no such chat"})
-            else:
-                self._json(
-                    200,
-                    {
-                        "id": c["id"],
-                        "title": c.get("title"),
-                        "model": c.get("model"),
-                        "display": c.get("display", []),
-                        "running": chat.running(user, c["id"]),
-                    },
-                )
-        elif path == "/api/chat/events":
-            self._sse(user, q.get("conv", ""), int(q.get("since") or 0))
-        elif path == "/connect":
-            self._connect_page(user)
-        else:
+        name = self._CLAUDE_GET.get(path)
+        if name is None:
             return False
+        getattr(self, name)(user)
         return True
+
+    def _chat_page(self, user):
+        st = self.app.servers.status(user)
+        cfg = {
+            "user": user,
+            "enabled": self.app.chat.enabled,
+            "models": self.app.cfg.claude_models,
+            "serverOrigin": self.app.servers.origin(user),
+            "psk": st.get("psk"),
+            "suggestions": chat_ui.SUGGESTIONS,
+        }
+        self._send(200, chat_ui.chat_page(cfg))
+
+    def _api_server(self, user):
+        self._json(200, {"state": self.app.servers.status(user)["state"]})
+
+    def _api_chat_list(self, user):
+        chat = self.app.chat
+        b = chat.budget(user)
+        self._json(
+            200,
+            {
+                "conversations": chat.list(user),
+                "used": b.used(),
+                "budget_left": b.left(),
+                "enabled": chat.enabled,
+            },
+        )
+
+    def _api_chat_conv(self, user):
+        chat = self.app.chat
+        try:
+            c = chat.load(user, self._query().get("id", ""))
+        except ValueError:
+            c = None
+        if c is None:
+            return self._json(404, {"error": "no such chat"})
+        self._json(
+            200,
+            {
+                "id": c["id"],
+                "title": c.get("title"),
+                "model": c.get("model"),
+                "display": c.get("display", []),
+                "running": chat.running(user, c["id"]),
+            },
+        )
+
+    def _api_chat_events(self, user):
+        q = self._query()
+        self._sse(user, q.get("conv", ""), int(q.get("since") or 0))
 
     def _claude_post(self, path, user):
         """Chat API and Connect Claude token routes. True when handled."""

@@ -75,7 +75,7 @@ class AppsRoutes:
             "owner": a["owner"],
             "version": st.get("version"),
             "state": st["state"],
-            "stateLabel": apps_ui._state_label(st),
+            "stateLabel": apps_ui.state_label(st),
             "fields": st.get("fields", []),
             "origin": origin,
             "psk": st.get("psk") if st["state"] == "running" else None,
@@ -107,19 +107,13 @@ class AppsRoutes:
             if len(parts) != 2:
                 return self._send(404, not_found_page())
             name, action = parts
-            apps._need_manage(user, name)
+            apps.need_manage(user, name)
             if action in ("start", "restart"):
                 apps.deploy(name)
             elif action == "stop":
                 apps.stop(name, "stopped by its owner")
             elif action == "rollback":
-                a = apps.get(name)
-                n = int(f.get("version") or 0)
-                apps._version(a, n)
-                with apps.lock:
-                    a["current"] = n
-                    apps._save()
-                apps.deploy(name)
+                apps.rollback(name, int(f.get("version") or 0))
             elif action == "settings":
                 apps.settings(name, viewers=f.get("viewers", ""))
             elif action == "delete":
