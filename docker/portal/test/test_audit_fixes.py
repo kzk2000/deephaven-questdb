@@ -9,40 +9,42 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import containers
 import dhexec
+import dockerapi
 import oauth
-import portal
+import servers
 import tools
 
 
 class HostLabelTest(unittest.TestCase):
     def test_injective(self):
         names = ["a.b", "a_b", "a-b", "a", "a--b", "a-", "a.b.c", "a_b.c", "ab", "a-b-c"]
-        labels = [portal.host_label(n) for n in names]
+        labels = [containers.host_label(n) for n in names]
         self.assertEqual(len(set(labels)), len(names))
 
     def test_plain_names_unchanged_and_valid_dns(self):
-        self.assertEqual(portal.host_label("alice"), "alice")
-        self.assertEqual(portal.host_label("a-b"), "a-b")
+        self.assertEqual(containers.host_label("alice"), "alice")
+        self.assertEqual(containers.host_label("a-b"), "a-b")
         for n in ["a.b", "a_b", "x" + "_" * 5 + "y" * 20, "a-"]:
-            lab = portal.host_label(n)
+            lab = containers.host_label(n)
             self.assertRegex(lab, r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
             self.assertLessEqual(len(lab), 63)
             self.assertIn("--", lab)
 
     def test_no_plain_name_equals_a_hashed_label(self):
         # a plain label never contains '--'; hashed ones always do
-        self.assertNotIn("--", portal.host_label("a-b-c"))
-        self.assertIn("--", portal.host_label("a--b"))
+        self.assertNotIn("--", containers.host_label("a-b-c"))
+        self.assertIn("--", containers.host_label("a--b"))
 
     def test_host_of_and_collision(self):
-        s = portal.Servers.__new__(portal.Servers)
+        s = servers.Servers.__new__(servers.Servers)
         s.cfg = SimpleNamespace(domain="dh.test")
         hosts = {s.host_of(n) for n in ("a.b", "a_b", "a-b")}
         self.assertEqual(len(hosts), 3)
 
     def test_caps_dropped(self):
-        c = portal.CONTAINER_CAPS
+        c = dockerapi.CONTAINER_CAPS
         self.assertEqual(c["CapDrop"], ["ALL"])
         self.assertNotIn("NET_RAW", c["CapAdd"])
 

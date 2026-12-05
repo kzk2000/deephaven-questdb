@@ -19,96 +19,22 @@ import io
 import json
 import os
 import re
-import secrets
 import shutil
 import tarfile
 import threading
 import time
 
 import tools
+from apprunner import STATUS_FILE, app_file, runner_script
+from auth import may_publish
+from config import mem_bytes
+from containers import clamp_to_host, container_body, traefik_labels, write_token
+from dockerapi import LABEL
 from tools import ToolError
 
 APP_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}[a-z0-9]$")
 APP_DIR = "/qdb-app"  # in the app container: run.py, notebook.py, lib/, qdb.app
-STATUS_FILE = "/tmp/qdb-app/status.json"
 KEEP_VERSIONS = 20
-LABEL = "io.qdb.portal"
-
-# Application Mode script: runs the frozen notebook in the app's scope, exports what it built.
-RUNNER = r"""
-import json as _qa_json, os as _qa_os, time as _qa_time, traceback as _qa_tb
-_qa_status = {"started": _qa_time.time(), "ok": False, "fields": []}
-
-def _qa_kind(v):
-    t = type(v)
-    mod = getattr(t, "__module__", "") or ""
-    name = mod + "." + t.__qualname__
-    if mod.startswith("deephaven.table") and name.endswith(".Table"):
-        return "table"
-    if name.endswith("PartitionedTable"):
-        return "partitioned_table"
-    if mod.startswith("deephaven.plot") or name.endswith("DeephavenFigure"):
-        return "figure"
-    if mod.startswith("deephaven.ui"):
-        return "ui"
-    if mod.startswith("deephaven") and hasattr(v, "j_object"):
-        return "widget"
-    return None
-
-def _qa_write():
-    _qa_os.makedirs(_qa_os.path.dirname(@STATUS@), exist_ok=True)
-    with open(@STATUS@ + ".tmp", "w") as f:
-        _qa_json.dump(_qa_status, f)
-    _qa_os.replace(@STATUS@ + ".tmp", @STATUS@)
-
-try:
-    with open("/qdb-app/notebook.py") as _qa_f:
-        _qa_src = _qa_f.read()
-    exec(compile(_qa_src, @SOURCE@, "exec"), globals())
-    from deephaven.appmode import get_app_state as _qa_state
-    _qa_app = _qa_state()
-    _qa_want = @FIELDS@
-    for _qa_k, _qa_v in list(globals().items()):
-        if _qa_k.startswith("_") or (_qa_want and _qa_k not in _qa_want):
-            continue
-        _qa_kd = _qa_kind(_qa_v)
-        if _qa_kd is None:
-            continue
-        _qa_app[_qa_k] = _qa_v
-        _qa_d = {"name": _qa_k, "kind": _qa_kd}
-        if _qa_kd == "table":
-            try:
-                _qa_d["rows"], _qa_d["refreshing"] = int(_qa_v.size), bool(_qa_v.is_refreshing)
-            except Exception:
-                pass
-        _qa_status["fields"].append(_qa_d)
-    _qa_missing = [f for f in (_qa_want or []) if f not in [d["name"] for d in _qa_status["fields"]]]
-    if _qa_missing:
-        raise NameError("not created by the notebook (or not a table/figure/ui component): " + ", ".join(_qa_missing))
-    if not _qa_status["fields"]:
-        raise ValueError("the notebook created no tables, figures or ui components at top level")
-    _qa_status["ok"] = True
-except BaseException:
-    _qa_lines = _qa_tb.format_exc().splitlines(True)
-    _qa_status["error"] = "".join(l for l in _qa_lines if "/qdb-app/run.py" not in l)[-8000:]
-_qa_status["ready"] = _qa_time.time()
-_qa_write()
-"""
-
-
-def runner_script(source_name, fields):
-    return (
-        RUNNER.replace("@STATUS@", json.dumps(STATUS_FILE))
-        .replace("@SOURCE@", json.dumps(source_name))
-        .replace("@FIELDS@", repr([str(f) for f in fields] if fields else None))
-    )
-
-
-def app_file(name, title):
-    return (
-        f"type=script\nscriptType=python\nenabled=true\nid=qdb.app.{name}\nname={title or name}\n"
-        "file_0=run.py\n"
-    )
 
 
 def parse_viewers(v):
@@ -131,14 +57,9 @@ def parse_viewers(v):
     return out
 
 
-def _mem_str(b):
-    return f"{b >> 20}m"
-
-
 class Apps:
-    def __init__(self, app, cfg, portal):
+    def __init__(self, app, cfg):
         self.app, self.cfg = app, cfg
-        self.p = portal  # the running portal module (Docker errors, limits, tokens)
         self.dir = cfg.apps_dir
         self.path = os.path.join(self.dir, "apps.json")
         self.lock = threading.RLock()
@@ -174,8 +95,7 @@ class Apps:
     def origin(self, name):
         if self.cfg.routing != "subdomain":
             return None
-        port = f":{self.cfg.proxy_port}" if self.cfg.proxy_port else ""
-        return f"{self.cfg.scheme}://{self.host(name)}{port}"
+        return self.cfg.origin_of(self.host(name))
 
     def page_url(self, name):
         return f"{self.cfg.public_url}/apps/{name}"
@@ -260,11 +180,7 @@ class Apps:
         u = self.app.users.get(user)
         if u is None:
             raise ToolError("you have no data access (no qdb-* group)")
-        if (
-            self.cfg.apps_groups
-            and not (set(u.groups) & set(self.cfg.apps_groups))
-            and not u.is_admin
-        ):
+        if not may_publish(self.cfg, u):
             raise ToolError(
                 f"publishing is limited to the groups {', '.join(self.cfg.apps_groups)}"
             )
@@ -423,23 +339,6 @@ class Apps:
                     add("qdb-app/lib/" + rel, f.read())
         return buf.getvalue()
 
-    def _route_labels(self, name):
-        if self.cfg.routing != "subdomain":
-            return {}
-        r = f"app-{name}"
-        labels = {
-            "traefik.enable": "true",
-            "traefik.docker.network": self.cfg.network,
-            f"traefik.http.routers.{r}.rule": f"Host(`{self.host(name)}`)",
-            f"traefik.http.routers.{r}.entrypoints": self.cfg.traefik_entrypoint,
-            f"traefik.http.services.{r}.loadbalancer.server.port": "10000",
-        }
-        if self.cfg.traefik_certresolver:
-            labels[f"traefik.http.routers.{r}.tls.certresolver"] = self.cfg.traefik_certresolver
-        if self.cfg.server_middlewares:
-            labels[f"traefik.http.routers.{r}.middlewares"] = self.cfg.server_middlewares
-        return labels
-
     def _owner(self, a):
         u = self.app.users.get(a["owner"])
         if u is None:
@@ -450,77 +349,38 @@ class Apps:
 
     def deploy(self, name, version=None):
         """(Re)create app-<name> for the current (or given) version and start it."""
-        portal = self.p
         with self.lock:
             a = self.db[name]
             v = self._version(a, version or a["current"])
             u = self._owner(a)
             docker, cfg = self.app.docker, self.cfg
             cname = self.container(name)
-            try:
-                docker.call("DELETE", f"/containers/{cname}?force=true")
-            except portal.DockerError as e:
-                if e.status != 404:
-                    raise
-            ncpu, memtotal = self.app.servers._host_limits()
-            mem = min(portal.mem_bytes(cfg.app_mem), portal.mem_bytes(u.mem))
-            mem = min(mem, memtotal) if memtotal else mem
-            cpus = min(cfg.app_cpus, u.cpus, ncpu or cfg.app_cpus)
-            heap_mb = max(512, int(mem * 0.75) // (1 << 20))
-            psk = secrets.token_urlsafe(24)
-            start_opts = " ".join(
-                filter(
-                    None,
-                    [
-                        f"-Xmx{heap_mb}m",
-                        "-DAuthHandlers=io.deephaven.authentication.psk.PskAuthenticationHandler",
-                        f"-Dauthentication.psk={psk}",
-                        f"-Ddeephaven.application.dir={APP_DIR}",
-                        "-Ddeephaven.console.disable=true",
-                        "-DPeriodicUpdateGraph.targetCycleDurationMillis=250",
-                        cfg.dh_opts,
-                    ],
-                )
+            docker.remove(cname)
+            mem, cpus = clamp_to_host(
+                docker, min(mem_bytes(cfg.app_mem), mem_bytes(u.mem)), min(cfg.app_cpus, u.cpus)
             )
-            binds = []
-            if cfg.shared_notebooks:
-                binds.append(f"{cfg.shared_notebooks}:/data/storage/notebooks/shared:ro")
-            body = {
-                "Image": cfg.image,
-                "Hostname": cname,
-                "Env": [
-                    f"START_OPTS={start_opts}",
-                    "QDB_TOKEN_FILE=/run/qdb/token",
-                    f"QDB_USER={u.name}",
-                    f"QDB_HOST={cfg.questdb_host}",
+            body, _ = container_body(
+                cfg,
+                name=cname,
+                user=u.name,
+                mem=mem,
+                cpus=cpus,
+                labels={
+                    f"{LABEL}.app": name,
+                    f"{LABEL}.owner": u.name,
+                    f"{LABEL}.version": str(v["n"]),
+                    **traefik_labels(cfg, f"app-{name}", self.host(name)),
+                },
+                binds=[],
+                env=[
                     f"QDB_APP={name}",
                     f"PYTHONPATH={APP_DIR}/lib:/data/storage/notebooks/shared:/data/storage/notebooks/shared/lib",
                 ],
-                "Labels": {
-                    f"{LABEL}.app": name,
-                    f"{LABEL}.owner": u.name,
-                    f"{LABEL}.psk": psk,
-                    f"{LABEL}.version": str(v["n"]),
-                    **self._route_labels(name),
-                },
-                "ExposedPorts": {"10000/tcp": {}},
-                "HostConfig": {
-                    "PortBindings": {}
-                    if cfg.routing == "subdomain"
-                    else {"10000/tcp": [{"HostIp": cfg.bind_ip, "HostPort": ""}]},
-                    "Binds": binds,
-                    "Memory": mem,
-                    "NanoCpus": int(cpus * 1e9),
-                    "RestartPolicy": {"Name": "unless-stopped"},
-                    "LogConfig": {
-                        "Type": "json-file",
-                        "Config": {"max-size": "50m", "max-file": "3"},
-                    },
-                    "NetworkMode": cfg.network,
-                    "Init": True,
-                    **portal.CONTAINER_CAPS,
-                },
-            }
+                extra_opts=[
+                    f"-Ddeephaven.application.dir={APP_DIR}",
+                    "-Ddeephaven.console.disable=true",
+                ],
+            )
             docker.call("POST", f"/containers/create?name={cname}", body)
             docker.put_archive(cname, "/", self._tar(a, v))
             self._push_token(a, u)
@@ -538,19 +398,12 @@ class Apps:
             )
 
     def _push_token(self, a, u):
-        token, exp = self.p.mint_jwt(self.cfg.jwt_secret, u.name, u.groups, self.cfg.token_ttl)
-        self.app.docker.put_file(self.container(a["name"]), "/run/qdb/token", token + "\n")
-        a["token_exp"] = exp
+        a["token_exp"] = write_token(self.app.docker, self.cfg, self.container(a["name"]), u)
 
     def stop(self, name, reason=None, desired="stopped"):
-        portal = self.p
         with self.lock:
             a = self.db[name]
-            try:
-                self.app.docker.call("POST", f"/containers/{self.container(name)}/stop?t=10")
-            except portal.DockerError as e:
-                if e.status not in (304, 404):
-                    raise
+            self.app.docker.stop(self.container(name))
             a["desired"] = desired
             if reason:
                 a["stopped_reason"] = reason
@@ -558,13 +411,8 @@ class Apps:
             self._save()
 
     def delete(self, name):
-        portal = self.p
         with self.lock:
-            try:
-                self.app.docker.call("DELETE", f"/containers/{self.container(name)}?force=true")
-            except portal.DockerError as e:
-                if e.status != 404:
-                    raise
+            self.app.docker.remove(self.container(name))
             self.db.pop(name, None)
             shutil.rmtree(os.path.join(self.dir, name), ignore_errors=True)
             self._save()
@@ -756,23 +604,8 @@ class Apps:
 
     def logs(self, name, lines=200):
         lines = max(10, min(int(lines or 200), 2000))
-        conn = self.p._UnixConn(self.cfg.docker_socket)
-        try:
-            conn.request(
-                "GET", f"/containers/{self.container(name)}/logs?stdout=1&stderr=1&tail={lines}"
-            )
-            r = conn.getresponse()
-            raw = r.read()
-            if r.status == 404:
-                return "(no container: the app is not deployed)"
-        finally:
-            conn.close()
-        out, i = [], 0
-        while i + 8 <= len(raw) and raw[i] in (0, 1, 2):
-            n = int.from_bytes(raw[i + 4 : i + 8], "big")
-            out.append(raw[i + 8 : i + 8 + n])
-            i += 8 + n
-        return (b"".join(out) if out else raw).decode(errors="replace")
+        out = self.app.docker.logs(self.container(name), lines)
+        return "(no container: the app is not deployed)" if out is None else out
 
     # ---------------------------------------------------------------- lifecycle
     def sweep(self):
@@ -884,279 +717,3 @@ class Apps:
                 for v in a["versions"]
             ],
         }
-
-
-# ---------------------------------------------------------------------------------- tools
-
-
-def _apps(ctx):
-    a = getattr(ctx.app, "apps", None)
-    if a is None:
-        raise ToolError("published apps are turned off on this platform (PORTAL_APPS)")
-    ctx.user_obj  # noqa: B018  (data access required)
-    return a
-
-
-def _fmt_summary(s):
-    st = s["status"]
-    lines = [
-        f"{s['name']} ({s['title']}) - {st['state']}"
-        + (f", v{st.get('version')}" if st.get("version") else ""),
-        f"  owner {s['owner']}; viewers: {', '.join(s['viewers']) or 'owner and admins only'}",
-        f"  page: {s['url']}",
-    ]
-    if s.get("notebook"):
-        lines.append(f"  notebook: {s['notebook']} (current version {s['version']})")
-    if st.get("fields"):
-        lines.append(
-            "  shows: "
-            + ", ".join(
-                f"{f['name']} ({f['kind']}"
-                + (f", {f['rows']:,} rows" if f.get("rows") is not None else "")
-                + ")"
-                for f in st["fields"]
-            )
-        )
-    if st.get("reason"):
-        lines.append(f"  stopped: {st['reason']}")
-    if st.get("error"):
-        lines.append("  error while running the notebook:\n" + st["error"])
-    return "\n".join(lines)
-
-
-def _wait_ready(apps, name, wait):
-    deadline = time.time() + max(0, min(float(wait), 240))
-    st = apps.status(name)
-    while st["state"] == "starting" and time.time() < deadline:
-        time.sleep(2)
-        st = apps.status(name)
-    return st
-
-
-def t_app_list(ctx, args):
-    apps = _apps(ctx)
-    names = apps.visible(ctx.user)
-    if not names:
-        return {
-            "text": "No published apps you can see. Publish one with app_publish.",
-            "data": {"apps": []},
-        }
-    sums = [apps.summary(ctx.user, n) for n in names]
-    mine = [s for s in sums if s["owner"] == ctx.user]
-    others = [s for s in sums if s["owner"] != ctx.user]
-    text = []
-    if mine:
-        text.append("Yours:\n" + "\n".join(_fmt_summary(s) for s in mine))
-    if others:
-        text.append(
-            "Shared with you:\n"
-            + "\n".join(
-                f"{s['name']} ({s['title']}) by {s['owner']} - {s['state']} - {s['url']}"
-                for s in others
-            )
-        )
-    return {"text": "\n\n".join(text), "data": {"apps": sums}}
-
-
-def t_app_publish(ctx, args):
-    apps = _apps(ctx)
-    a = apps.publish(
-        ctx.user,
-        args["name"],
-        args["notebook"],
-        title=args.get("title"),
-        description=args.get("description"),
-        viewers=args.get("viewers"),
-        fields=args.get("fields"),
-        include=args.get("include") or (),
-        notes=args.get("notes"),
-    )
-    st = _wait_ready(apps, a["name"], args.get("wait", 120))
-    s = apps.summary(ctx.user, a["name"])
-    head = {
-        "running": f"Published {a['name']} v{a['current']}.",
-        "starting": f"Published {a['name']} v{a['current']}; it is still starting (check app_status).",
-        "error": f"Published {a['name']} v{a['current']}, but the notebook failed in the app server. Fix the "
-        "notebook and publish again (or app_control rollback).",
-    }.get(st["state"], "Published.")
-    return {
-        "text": head + "\n" + _fmt_summary(s),
-        "data": {"app": s},
-        "is_error": st["state"] == "error",
-    }
-
-
-def t_app_status(ctx, args):
-    apps = _apps(ctx)
-    name = args["name"]
-    if not apps.can_view(ctx.user, name):
-        raise ToolError(f"no app named {name!r} that you can see")
-    s = apps.summary(ctx.user, name)
-    text = _fmt_summary(s)
-    if s["can_manage"]:
-        text += "\n  versions: " + ", ".join(
-            f"v{v['n']} {time.strftime('%Y-%m-%d %H:%M', time.gmtime(v['created']))}"
-            + (f" ({v['notes']})" if v["notes"] else "")
-            for v in s["versions"][-8:]
-        )
-    return {"text": text, "data": {"app": s}}
-
-
-def t_app_logs(ctx, args):
-    apps = _apps(ctx)
-    apps._need_manage(ctx.user, args["name"])
-    out = apps.logs(args["name"], args.get("lines", 200))
-    return out[-20000:] or "(no output yet)"
-
-
-def t_app_control(ctx, args):
-    apps = _apps(ctx)
-    name, action = args["name"], args["action"]
-    a = apps._need_manage(ctx.user, name)
-    if action in ("start", "restart"):
-        apps.deploy(name)
-    elif action == "stop":
-        apps.stop(name, "stopped by its owner")
-        return f"{name} stopped. Viewers see it as stopped until it is started again."
-    elif action == "rollback":
-        n = args.get("version")
-        if not n:
-            cur = a.get("current")
-            older = [v["n"] for v in a["versions"] if v["n"] < cur]
-            if not older:
-                raise ToolError("no older version to roll back to")
-            n = older[-1]
-        apps._version(a, int(n))
-        with apps.lock:
-            a["current"] = int(n)
-            apps._save()
-        apps.deploy(name)
-    else:
-        raise ToolError("action: start, stop, restart or rollback")
-    st = _wait_ready(apps, name, args.get("wait", 60))
-    return {"text": _fmt_summary(apps.summary(ctx.user, name)), "is_error": st["state"] == "error"}
-
-
-def t_app_settings(ctx, args):
-    apps = _apps(ctx)
-    apps._need_manage(ctx.user, args["name"])
-    apps.settings(args["name"], args.get("title"), args.get("description"), args.get("viewers"))
-    return _fmt_summary(apps.summary(ctx.user, args["name"]))
-
-
-def t_app_delete(ctx, args):
-    apps = _apps(ctx)
-    apps._need_manage(ctx.user, args["name"])
-    apps.delete(args["name"])
-    return f"Deleted {args['name']} (its server and every version)."
-
-
-NAME = {
-    "type": "string",
-    "description": "app name: lower case letters, digits, '-' (3-32), e.g. btc-desk",
-}
-VIEWERS = {
-    "type": "array",
-    "items": {"type": "string"},
-    "description": "who may open it besides the owner and admins: 'group:<qdb group>', 'user:<name>' or 'all' "
-    "(every signed-in user). Omit to keep the current list (new apps: owner only).",
-}
-
-tools.register(
-    "app_list",
-    "List published apps: yours (state, version, what they show, page URL) and those shared "
-    "with you.",
-    t_app_list,
-    read_only=True,
-    requires="apps",
-)
-tools.register(
-    "app_publish",
-    """Publish a notebook as an always-on app (like a Deephaven Enterprise persistent
-query): its own server runs the notebook and shows its top-level tables, figures and deephaven.ui components to the
-viewers you choose, as live pages in the portal. Publishing again creates a new version and restarts the app.
-The app reads QuestDB with your access. Run the notebook in your own server first; waits until the app is up and
-reports errors from the app server.""",
-    t_app_publish,
-    properties={
-        "name": NAME,
-        "notebook": {"type": "string", "description": "notebook path (relative to notebooks/)"},
-        "title": {"type": "string"},
-        "description": {"type": "string"},
-        "viewers": VIEWERS,
-        "fields": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "variables to show (default: every top-level table/figure/ui component)",
-        },
-        "include": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "other notebook files the notebook imports (copied next to it, importable)",
-        },
-        "notes": {"type": "string", "description": "what changed in this version"},
-        "wait": {
-            "type": "integer",
-            "description": "seconds to wait for the app to come up (default 120)",
-        },
-    },
-    required=("name", "notebook"),
-    requires="apps",
-)
-tools.register(
-    "app_status",
-    "State of a published app: running / starting / error (with the traceback from the app "
-    "server) / stopped, its version, what it shows, its page and versions.",
-    t_app_status,
-    properties={"name": NAME},
-    required=("name",),
-    read_only=True,
-    requires="apps",
-)
-tools.register(
-    "app_logs",
-    "Recent console output of a published app's server (owner/admin).",
-    t_app_logs,
-    properties={"name": NAME, "lines": {"type": "integer", "description": "default 200"}},
-    required=("name",),
-    read_only=True,
-    requires="apps",
-)
-tools.register(
-    "app_control",
-    "start, stop, restart (picks up a rebuilt image and fresh data) or rollback (to "
-    "`version`, default the previous one) a published app.",
-    t_app_control,
-    properties={
-        "name": NAME,
-        "action": {"type": "string", "enum": ["start", "stop", "restart", "rollback"]},
-        "version": {"type": "integer"},
-        "wait": {"type": "integer"},
-    },
-    required=("name", "action"),
-    requires="apps",
-)
-tools.register(
-    "app_settings",
-    "Change a published app's title, description or viewers. A changed viewer list restarts a running "
-    "app with a new key (old viewer sessions end); title and description do not.",
-    t_app_settings,
-    properties={
-        "name": NAME,
-        "title": {"type": "string"},
-        "description": {"type": "string"},
-        "viewers": VIEWERS,
-    },
-    required=("name",),
-    idempotent=True,
-    requires="apps",
-)
-tools.register(
-    "app_delete",
-    "Delete a published app: stops its server and removes every version. Ask the user first.",
-    t_app_delete,
-    properties={"name": NAME},
-    required=("name",),
-    destructive=True,
-    requires="apps",
-)

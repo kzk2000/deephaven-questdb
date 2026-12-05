@@ -12,17 +12,14 @@ from pathlib import Path
 
 import apps as apps_mod
 import tools
+from auth import may_publish
 
 ROOT = Path(__file__).resolve().parent
 
 
 def can_publish(app, user):
     u = app.users.get(user)
-    return bool(
-        app.apps is not None
-        and u
-        and (not app.cfg.apps_groups or u.is_admin or set(u.groups) & set(app.cfg.apps_groups))
-    )
+    return bool(app.apps is not None and u and may_publish(app.cfg, u))
 
 
 def run_sources(app, user):

@@ -11,7 +11,9 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
+import apprunner  # noqa: E402
 import apps  # noqa: E402
+import apps_tools  # noqa: E402, F401  (registers the app_* tools)
 import chat  # noqa: E402
 import dhexec  # noqa: E402
 import mcpserver  # noqa: E402
@@ -230,7 +232,7 @@ class AppsTest(unittest.TestCase):
             }
             docker = SimpleNamespace(inspect=Mock(return_value=container))
             registry = apps.Apps(
-                SimpleNamespace(docker=docker), SimpleNamespace(apps_dir=directory), None
+                SimpleNamespace(docker=docker), SimpleNamespace(apps_dir=directory)
             )
             registry.db["desk"] = {"owner": "alice"}
             receipt = {"ok": True, "fields": [{"name": "chart", "kind": "figure"}]}
@@ -250,9 +252,7 @@ class AppsTest(unittest.TestCase):
         from unittest.mock import Mock
 
         with tempfile.TemporaryDirectory() as directory:
-            registry = apps.Apps(
-                SimpleNamespace(users={}), SimpleNamespace(apps_dir=directory), None
-            )
+            registry = apps.Apps(SimpleNamespace(users={}), SimpleNamespace(apps_dir=directory))
             registry.db["desk"] = {"owner": "alice", "viewers": ["all"], "desired": "running"}
             calls = []
             registry.stop = lambda name, reason: calls.append("stop")
@@ -274,7 +274,7 @@ class AppsTest(unittest.TestCase):
             user = SimpleNamespace(groups=["quant"], is_admin=False)
             app = SimpleNamespace(users={"alice": user, "bob": user})
             cfg = SimpleNamespace(apps_dir=directory, apps_groups=[], apps_per_user=5)
-            registry = apps.Apps(app, cfg, None)
+            registry = apps.Apps(app, cfg)
             claimed = {"owner": "bob", "versions": [], "viewers": []}
 
             def read(user, path):
@@ -290,9 +290,7 @@ class AppsTest(unittest.TestCase):
         from types import SimpleNamespace
 
         with tempfile.TemporaryDirectory() as directory:
-            registry = apps.Apps(
-                SimpleNamespace(users={}), SimpleNamespace(apps_dir=directory), None
-            )
+            registry = apps.Apps(SimpleNamespace(users={}), SimpleNamespace(apps_dir=directory))
             registry.db["desk"] = {"owner": "alice", "viewers": ["all"]}
             self.assertFalse(registry.can_view("alice", "desk"))
             self.assertFalse(registry.can_manage("alice", "desk"))
@@ -329,10 +327,10 @@ class AppsTest(unittest.TestCase):
                 state.clear()
                 with open(nb, "w") as f:
                     f.write(src)
-                code = apps.runner_script("notebooks/desk.py", fields).replace(
+                code = apprunner.runner_script("notebooks/desk.py", fields).replace(
                     "/qdb-app/notebook.py", nb
                 )
-                code = code.replace(json.dumps(apps.STATUS_FILE), json.dumps(status))
+                code = code.replace(json.dumps(apprunner.STATUS_FILE), json.dumps(status))
                 exec(compile(code, "/qdb-app/run.py", "exec"), {"__name__": "__main__"})
                 with open(status) as f:
                     return json.load(f)

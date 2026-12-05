@@ -8,8 +8,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import app as portal_app  # noqa: E402
 import apps  # noqa: E402
-import portal  # noqa: E402
+import auth  # noqa: E402
+import handler  # noqa: E402
 
 
 def user(name, groups):
@@ -22,7 +24,7 @@ class RotationTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.users = {"bob": user("bob", ["quant"])}
         self.app = SimpleNamespace(users=self.users)
-        self.reg = apps.Apps(self.app, SimpleNamespace(apps_dir=tmp.name), None)
+        self.reg = apps.Apps(self.app, SimpleNamespace(apps_dir=tmp.name))
         self.calls = []
         self.reg.stop = lambda name, reason=None, desired="stopped": self.calls.append(
             ("stop", name)
@@ -48,7 +50,7 @@ class RotationTest(unittest.TestCase):
 
     def test_first_sign_in_rotates_nothing(self):
         state = {}
-        pu = portal.ProxyUsers(SimpleNamespace(group_prefix="qdb-"), state)
+        pu = auth.ProxyUsers(SimpleNamespace(group_prefix="qdb-"), state)
         changed, old = pu.observe("bob", ["quant"])
         self.assertTrue(changed)
         self.assertIsNone(old)
@@ -97,11 +99,11 @@ class RotationTest(unittest.TestCase):
         fake = SimpleNamespace(
             apps=self.reg, users=SimpleNamespace(get=Mock(side_effect=RuntimeError("x")))
         )
-        portal.App.groups_changed(fake, "bob", ["quant"])  # no exception
+        portal_app.App.groups_changed(fake, "bob", ["quant"])  # no exception
 
     def test_login_request_path_first_sign_in(self):
         state = {}
-        pu = portal.ProxyUsers(SimpleNamespace(group_prefix="qdb-"), state)
+        pu = auth.ProxyUsers(SimpleNamespace(group_prefix="qdb-"), state)
         groups_changed = Mock()
         app = SimpleNamespace(
             cfg=SimpleNamespace(auth="proxy", group_prefix="qdb-"),
@@ -117,7 +119,7 @@ class RotationTest(unittest.TestCase):
                 "X-Auth-Request-Groups": "/qdb-quant",
             },
         )
-        self.assertEqual(portal.Handler._user(h), ("bob", None))
+        self.assertEqual(handler.Handler._user(h), ("bob", None))
         groups_changed.assert_called_once_with("bob", None)
 
     def test_offboard_rotates_viewable_apps_and_stops_server_despite_failures(self):
@@ -140,7 +142,7 @@ class RotationTest(unittest.TestCase):
             users=SimpleNamespace(get=lambda u: None),
             apps=SimpleNamespace(offboard=Mock(side_effect=RuntimeError("rotation blew up"))),
         )
-        n, napps, failures = portal.App.offboard(fake, "bob")
+        n, napps, failures = portal_app.App.offboard(fake, "bob")
         servers.stop.assert_called_once_with("bob")
         self.assertEqual((n, napps), (2, 0))
         self.assertEqual(failures, ["rotation blew up"])

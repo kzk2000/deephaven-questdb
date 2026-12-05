@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import portal
+import handler
 
 
 class PreviewTest(unittest.TestCase):
@@ -39,7 +39,7 @@ class PreviewTest(unittest.TestCase):
             cfg=SimpleNamespace(auth="local", mcp_enabled=True, logout_url="/signout"),
         )
 
-        class TestHandler(portal.Handler):
+        class TestHandler(handler.Handler):
             def _session_user(self):
                 return self.headers.get("X-Test-User")
 
