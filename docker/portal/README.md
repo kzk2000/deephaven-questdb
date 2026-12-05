@@ -1,6 +1,6 @@
 # Multi-tenant mode: single sign-on, a Deephaven server per user
 
-The current custom images are `questdb-pubsub:10.1.0` and `deephaven-qdb:43.1`.
+The current custom images are `questdb-pubsub:10.2.0` and `deephaven-qdb:43.1`.
 See [current architecture and validation](../../docs/CURRENT_STATUS.md) for the complete
 stack and known gaps. The [local review deployment](../../docs/CURRENT_STATUS.md#current-local-deployment)
 uses separate Compose overrides; the commands here describe a normal installation.
