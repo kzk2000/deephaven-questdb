@@ -4,7 +4,8 @@
 
 Each worker (src/ingest/worker.py) and each legacy feed (feeds.yaml `legacy:`) is a child
 process; a child that exits is restarted after a backoff (1 s doubling to 60 s, reset after a
-minute of uptime). SIGTERM stops everything (children get 10 s to flush).
+minute of uptime). SIGTERM stops everything: producers get 10 s to flush, then the books writer
+its own 10 s to read what they sent and flush (it drains for BOOKS_DRAIN_SECONDS, default 8).
 """
 
 import os
@@ -21,15 +22,15 @@ PLAN_PATH = os.environ.get("INGEST_PLAN", "/tmp/ingest-plan.json")
 
 
 class Child:
-    def __init__(self, name, argv):
-        self.name, self.argv = name, argv
+    def __init__(self, name, argv, env=None):
+        self.name, self.argv, self.env = name, argv, env
         self.proc = None
         self.started = 0.0
         self.failures = 0
         self.next_start = 0.0
 
     def start(self):
-        self.proc = subprocess.Popen(self.argv)
+        self.proc = subprocess.Popen(self.argv, env=self.env)
         self.started = time.time()
         print(f"[supervisor] started {self.name} (pid {self.proc.pid})", flush=True)
 
@@ -48,6 +49,17 @@ class Child:
         print(f"[supervisor] {self.name} exited with {code}; restart in {delay}s", flush=True)
         self.proc = None
         self.next_start = now + delay
+
+
+def books_writer_env(settings):
+    """The books writer's environment: it takes the plan's `flush_ms` and `stats_seconds`
+    (feeds.yaml `defaults`), like the workers, not just whatever the container env says."""
+    env = dict(os.environ)
+    if settings.get("flush_ms") is not None:
+        env["QUESTDB_AUTO_FLUSH_MS"] = str(settings["flush_ms"])
+    if settings.get("stats_seconds") is not None:
+        env["STATS_SECONDS"] = str(settings["stats_seconds"])
+    return env
 
 
 def init_tables():
@@ -71,7 +83,13 @@ def main():
         # children inherit the socket path: workers and the perps feed route orderbooks / bbo
         # rows to the books writer; it is started first and stopped last
         os.environ["BOOKS_SOCKET"] = os.environ.get("BOOKS_SOCKET") or DEFAULT_SOCKET
-        shared = [Child("books-writer", [sys.executable, "-m", "src.ingest.books_writer"])]
+        shared = [
+            Child(
+                "books-writer",
+                [sys.executable, "-m", "src.ingest.books_writer"],
+                env=books_writer_env(plan.settings),
+            )
+        ]
     else:
         os.environ.pop("BOOKS_SOCKET", None)
     print(f"[supervisor] books_writer: {mode}", flush=True)
@@ -108,9 +126,10 @@ def main():
             c.poll(now)
         time.sleep(0.5)
     print("[supervisor] stopping", flush=True)
-    deadline = time.time() + 10
-    # producers first (they hand their last rows to the books writer), the books writer last
+    # producers first (they hand their last rows to the books writer and close their side),
+    # then the books writer, which reads those connections to EOF and flushes: its own deadline
     for group in ([c for c in children if c not in shared], shared):
+        deadline = time.time() + 10
         for c in group:
             if c.proc and c.proc.poll() is None:
                 c.proc.send_signal(signal.SIGTERM)

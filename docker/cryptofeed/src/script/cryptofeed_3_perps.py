@@ -30,6 +30,7 @@ Environment:
 import contextlib
 import logging
 import os
+import signal
 import sys
 import threading
 import time
@@ -90,6 +91,16 @@ def probe(venue):
         return feed_class, None, f"{type(e).__name__}: {str(e)[:160]}"
 
 
+def restart_cleanly(grace=10.0):
+    """Stop this process the way the supervisor does (SIGTERM: the feed handler stops, then
+    `main` closes the writer, which delivers the books channel backlog and the QuestDB buffer)
+    instead of os._exit, which discarded both. If that has not finished after `grace` seconds,
+    exit anyway. The supervisor restarts the process."""
+    os.kill(os.getpid(), signal.SIGTERM)
+    time.sleep(grace)
+    os._exit(0)
+
+
 def watch_skipped(skipped, interval):
     """Exit when a skipped venue becomes reachable; the supervisor then restarts this process."""
 
@@ -101,7 +112,8 @@ def watch_skipped(skipped, interval):
                 if error is None and available:
                     print(f"[perps] {name} is reachable now; restarting to pick it up")
                     sys.stdout.flush()
-                    os._exit(0)
+                    restart_cleanly()
+                    return
 
     threading.Thread(target=loop, name="perps-reprobe", daemon=True).start()
 

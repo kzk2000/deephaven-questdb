@@ -356,3 +356,16 @@ def test_hyperliquid_has_sol_and_bbo_stream():
     assert venue.stored_symbol("SOL-USD-PERP") == "SOL-USDC-PERP"
     assert venue.bbo_interval > 0
     assert all(v.bbo_interval == 0 for k, v in perps.VENUES.items() if k != "hyperliquid")
+
+
+def test_reprobe_restart_stops_through_sigterm_not_os_exit(monkeypatch, script):
+    """os._exit discarded the books channel backlog and the QuestDB buffer; SIGTERM lets main's
+    finally close the writer (which delivers both)."""
+    import signal
+
+    calls = []
+    monkeypatch.setattr(script.os, "kill", lambda pid, sig: calls.append(("kill", sig)))
+    monkeypatch.setattr(script.time, "sleep", lambda s: calls.append(("sleep", s)))
+    monkeypatch.setattr(script.os, "_exit", lambda c: calls.append(("exit", c)))
+    script.restart_cleanly(grace=3.0)
+    assert calls == [("kill", signal.SIGTERM), ("sleep", 3.0), ("exit", 0)]

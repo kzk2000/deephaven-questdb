@@ -159,6 +159,9 @@ class QuestDBWriter:
         # armed on the event loop whenever a row is written (see _arm_flush).
         self._flush_interval_s = float(auto_flush_interval_ms) / 1000.0
         self._flush_armed = False
+        # called (no arguments) after an explicit flush: the books writer acknowledges to its
+        # producers the rows that are now in the sender
+        self.after_flush = None
 
         # Build configuration string for the SDK
         self.conf = f"{protocol}::addr={host}:{ilp_port};"
@@ -222,6 +225,8 @@ class QuestDBWriter:
         try:
             if self._sender is not None:
                 self._sender.flush()
+                if self.after_flush is not None:
+                    self.after_flush()
         except Exception as e:  # never let a flush error escape into the loop
             print(f"Error flushing QuestDB writer: {e}")
 
@@ -578,6 +583,8 @@ class QuestDBWriter:
                 self._sender.flush(wait=wait)
             else:
                 self._sender.flush()
+            if self.after_flush is not None:
+                self.after_flush()
 
     def close(self):
         """Flush and close the SDK connection (safe to call more than once)"""

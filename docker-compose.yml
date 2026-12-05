@@ -80,6 +80,9 @@ services:
   cryptofeed:
     <<: *service-defaults
     container_name: cryptofeed
+    # the supervisor stops the producers (up to 10 s), then the books writer (up to 10 s: it
+    # reads their last rows and flushes); the 10 s default would kill it mid-drain
+    stop_grace_period: 30s
     build:
       context: docker/cryptofeed
     environment:

@@ -16,12 +16,21 @@ Wire format (Unix stream socket, little endian), one frame per row:
 
 Arrays travel as raw bytes: no pickling and no per-level Python work on the writer side.
 
+Acknowledgements (writer -> producer, same socket): u64 little endian = the cumulative number
+of frames the writer has received on THIS connection AND handed to its QuestDB sender with a
+flush (so they sit in the sender's store-and-forward spool), sent once per flush, never per row.
+
 Producers (BooksClient) never block: a frame is appended to a bounded in-memory backlog and
-sent with a non-blocking socket from the caller's thread (the event loop). If the writer is
-down (restarting) or slow, the backlog grows up to `max_bytes`, then the oldest frames are
-dropped and counted (`dropped`, logged); the client reconnects with a short backoff and
-replays the backlog in order. Rows keep their own receipt time; the designated timestamp is
-assigned by QuestDB on arrival as before (QUESTDB_SERVER_TS semantics are the writer's).
+sent with a non-blocking socket from the caller's thread (the event loop). A frame leaves the
+backlog only when the writer acknowledged it, not when the kernel took it: after a lost
+connection (writer crash or restart) every unacknowledged frame is sent again, in order, on
+the next connection. That is at-least-once: a crash between the writer's flush and its ack
+repeats the frames of about one flush window (orderbooks and bbo have no DEDUP); a row is
+never lost silently. If the writer is down or slow the backlog grows up to `max_bytes`, then
+the oldest frames are dropped and counted (`dropped`, logged; frames the writer may already
+have flushed count too, so it can over-count). Rows keep their own receipt time; the
+designated timestamp is assigned by QuestDB on arrival as before (QUESTDB_SERVER_TS semantics
+are the writer's).
 """
 
 import asyncio
@@ -148,25 +157,44 @@ class FrameParser:
     def __init__(self):
         self._buf = bytearray()
 
-    def feed(self, data):
-        """Yield decoded (kind, fields) for every complete frame in `data`."""
+    def feed_partial(self, data):
+        """(frames, error) for `data`: every complete frame, as (kind, fields), and the error
+        that ended parsing (None if there was none). A frame whose body does not decode but
+        whose length is sane is returned as ("bad", message) and skipped, the stream goes on;
+        an impossible length breaks the framing, so it is the returned error and the frames
+        before it are still returned."""
         self._buf += data
-        buf, pos, out = self._buf, 0, []
+        buf, pos, out, err = self._buf, 0, [], None
         while len(buf) - pos >= 4:
             (n,) = _LEN.unpack_from(buf, pos)
             if n == 0 or n > MAX_FRAME:
-                raise ValueError(f"bad frame length {n}")
+                err = ValueError(f"bad frame length {n}")
+                pos = len(buf)
+                break
             if len(buf) - pos - 4 < n:
                 break
-            out.append(decode(bytes(buf[pos + 4 : pos + 4 + n])))
+            try:
+                out.append(decode(bytes(buf[pos + 4 : pos + 4 + n])))
+            except Exception as e:
+                out.append(("bad", f"{type(e).__name__}: {e}"))
             pos += 4 + n
         del buf[:pos]
+        return out, err
+
+    def feed(self, data):
+        """Every decoded (kind, fields) in `data`; raises ValueError on a broken stream."""
+        out, err = self.feed_partial(data)
+        if err:
+            raise err
         return out
 
 
+_ACK = struct.Struct("<Q")
+
+
 class BooksClient:
-    """Producer side: non-blocking, bounded, reconnecting. Call from the thread that runs the
-    event loop (all feed callbacks do)."""
+    """Producer side: non-blocking, bounded, reconnecting, acknowledged. Call from the thread
+    that runs the event loop (all feed callbacks do)."""
 
     def __init__(self, path=None, max_bytes=None, label="books-client", retry_s=0.05):
         self.path = path or os.environ.get("BOOKS_SOCKET") or DEFAULT_SOCKET
@@ -178,13 +206,22 @@ class BooksClient:
         self.label = label
         self.retry_s = retry_s
         self._sock = None
-        self._q = collections.deque()  # frames not completely sent
-        self._off = 0  # bytes of _q[0] already sent
+        self._loop = None  # the loop that watches the socket for acks (None: polled in pump)
+        # every frame the writer has not acknowledged: the first `_inflight` were completely
+        # sent on this connection, the rest are waiting (the first of those maybe half-sent)
+        self._q = collections.deque()
+        self._inflight = 0
+        self._off = 0  # bytes of _q[_inflight] already sent
         self._bytes = 0
+        self._conn_acked = 0  # the writer's cumulative ack count on this connection
+        self._absorb = 0  # acks still owed for in-flight frames dropped over the bound
+        self._ackbuf = bytearray()
         self._next_connect = 0.0
         self._timer = None
         self._closed = False
-        self.sent = 0
+        self.sent = 0  # frames completely handed to the kernel (a resend counts again)
+        self.acked = 0
+        self.resent = 0  # in-flight frames sent again after a lost connection
         self.dropped = 0
         self.reconnects = 0
         self._last_drop_log = 0.0
@@ -192,6 +229,7 @@ class BooksClient:
 
     @property
     def backlog(self):
+        """Frames not yet acknowledged by the writer (sent or not)."""
         return len(self._q)
 
     # -- public ---------------------------------------------------------------------------
@@ -204,12 +242,14 @@ class BooksClient:
         )
 
     def close(self, drain_s=2.0):
-        """Try to deliver the backlog (blocking up to drain_s), then close."""
+        """Deliver the backlog and wait for the writer's acks (blocking up to drain_s), then
+        close. What is still unacknowledged then is counted as dropped."""
         deadline = time.monotonic() + drain_s
         while self._q and time.monotonic() < deadline:
             self.pump()
+            self._read_acks()
             if self._q:
-                time.sleep(0.01)
+                time.sleep(0.005)
         self._closed = True
         if self._q:
             self._count_drop(len(self._q), force=True)
@@ -219,11 +259,21 @@ class BooksClient:
 
     # -- internals ------------------------------------------------------------------------
     def _enqueue(self, frame):
+        if len(frame) - 4 > MAX_FRAME:  # the writer could not parse it: never send it
+            self._count_drop(1, force=True)
+            return
         self._q.append(frame)
         self._bytes += len(frame)
         n = 0
         while self._bytes > self.max_bytes and len(self._q) > 1:
-            i = 1 if self._off else 0  # a half-sent frame must be completed, not dropped
+            if self._inflight:
+                # the writer has it (it only lacks the ack): release it before a row that
+                # certainly has not been delivered; its ack is then ignored
+                i = 0
+                self._inflight -= 1
+                self._absorb += 1
+            else:
+                i = 1 if self._off else 0  # a half-sent frame must be completed, not dropped
             old = self._q[i]
             del self._q[i]
             self._bytes -= len(old)
@@ -239,8 +289,9 @@ class BooksClient:
         now = time.monotonic()
         if force or now - self._last_drop_log > 5:
             print(
-                f"[{self.label}] books channel backlog over {self.max_bytes / 1e6:.0f} MB: "
-                f"dropped {self._drop_unlogged} rows ({self.dropped} in total)",
+                f"[{self.label}] books channel dropped {self._drop_unlogged} rows "
+                f"({self.dropped} in total; backlog bound {self.max_bytes / 1e6:.0f} MB, "
+                f"oversized frame or unacknowledged at close)",
                 flush=True,
             )
             self._last_drop_log, self._drop_unlogged = now, 0
@@ -256,21 +307,80 @@ class BooksClient:
             raise
         self._sock = s
         self.reconnects += 1
+        try:  # acks are read by the loop; without one (sync callers) pump polls
+            loop = asyncio.get_running_loop()
+            loop.add_reader(s.fileno(), self._read_acks)
+            self._loop = loop
+        except (RuntimeError, NotImplementedError):
+            self._loop = None
 
     def _disconnect(self):
         if self._sock is not None:
+            if self._loop is not None:
+                try:
+                    self._loop.remove_reader(self._sock.fileno())
+                except Exception:
+                    pass
+                self._loop = None
             try:
                 self._sock.close()
             except OSError:
                 pass
             self._sock = None
-        self._off = 0  # the reader discards a partial frame, so resend the whole one
+        # the writer may not have flushed what it received: everything unacknowledged is sent
+        # again on the next connection (whole frames: the reader discards a partial one)
+        self.resent += self._inflight
+        self._inflight = 0
+        self._off = 0
+        self._conn_acked = 0
+        self._absorb = 0
+        self._ackbuf.clear()
+
+    def _lost(self):
+        """The writer closed the connection or died."""
+        self._disconnect()
+        self._next_connect = time.monotonic() + 0.2
+        if self._q:
+            self._arm(0.2)
+
+    def _read_acks(self):
+        s = self._sock
+        if s is None:
+            return
+        try:
+            data = s.recv(4096)
+        except BlockingIOError:
+            return
+        except OSError:
+            self._lost()
+            return
+        if not data:
+            self._lost()
+            return
+        self._ackbuf += data
+        k = len(self._ackbuf) // _ACK.size
+        if k:
+            (count,) = _ACK.unpack_from(self._ackbuf, (k - 1) * _ACK.size)
+            del self._ackbuf[: k * _ACK.size]
+            self._on_ack(count)
+
+    def _on_ack(self, count):
+        delta = count - self._conn_acked
+        if delta <= 0:
+            return
+        self._conn_acked = count
+        absorbed = min(delta, self._absorb)
+        self._absorb -= absorbed
+        for _ in range(min(delta - absorbed, self._inflight)):
+            self._bytes -= len(self._q.popleft())
+            self._inflight -= 1
+            self.acked += 1
 
     def pump(self):
         """Send as much of the backlog as the socket takes; arm a retry if some is left."""
         if self._closed:
             return
-        if self._q and self._sock is None:
+        if len(self._q) > self._inflight and self._sock is None:
             now = time.monotonic()
             if now < self._next_connect:
                 self._arm()
@@ -281,8 +391,10 @@ class BooksClient:
                 self._next_connect = now + 0.5
                 self._arm(0.5)
                 return
-        while self._q:
-            frame = self._q[0]
+        if self._sock is not None and self._loop is None:
+            self._read_acks()  # no loop to do it
+        while self._sock is not None and self._inflight < len(self._q):
+            frame = self._q[self._inflight]
             try:
                 n = self._sock.send(memoryview(frame)[self._off :])
             except BlockingIOError:
@@ -291,16 +403,15 @@ class BooksClient:
             except OSError as e:  # EPIPE / ECONNRESET: the writer is gone; keep the backlog
                 if e.errno not in (errno.EPIPE, errno.ECONNRESET, errno.ENOTCONN):
                     print(f"[{self.label}] books channel send failed: {e}", flush=True)
-                self._disconnect()
-                self._next_connect = time.monotonic() + 0.2
-                self._arm(0.2)
+                self._lost()
                 return
             self._off += n
             if self._off >= len(frame):
-                self._q.popleft()
-                self._bytes -= len(frame)
                 self._off = 0
+                self._inflight += 1
                 self.sent += 1
+        if len(self._q) > self._inflight or (self._q and self._loop is None):
+            self._arm()
 
     def _arm(self, delay=None):
         if self._timer is not None or self._closed:

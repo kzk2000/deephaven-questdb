@@ -33,12 +33,28 @@ feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: bin
     `/tmp/qdb-books.sock`), one length-prefixed frame per row; the 2 x n float64 level arrays travel as
     raw bytes (no pickle). The producer extracts the levels (as before) and writes the frame with a
     non-blocking `send`, so it adds ~tens of microseconds, no thread hop and no extra flush wait.
-  - If the writer is down (restart), the producer keeps the frames in a bounded in-memory backlog
-    (`BOOKS_BUFFER_MB`, default 64 per process), reconnects every 0.2-0.5 s and replays them in
-    order (rows keep their `receipt_timestamp`; the server timestamp is the replay time, as with
-    the spool). Over the bound the oldest are dropped, counted (`ingest_stats.discarded`) and logged.
-    Rows the dead writer had received but not yet flushed (up to `flush_ms`, plus the kernel socket
-    buffer) are lost on a hard kill; the writer's own SF spool covers QuestDB outages as before.
+  - Delivery (at-least-once): the writer sends one u64 acknowledgement per connection after each
+    flush of its QuestDB sender (cumulative frames received on that connection, so the rows are in
+    the sender and its `QUESTDB_SF_DIR` spool), at most one small message per `flush_ms`, never per
+    row. The producer keeps a frame in its bounded backlog (`BOOKS_BUFFER_MB`, default 64 per
+    process) until it is acknowledged, not until the kernel took it, and after a lost connection
+    (writer crash, restart) sends every unacknowledged frame again in order (`resent`). A hard kill
+    therefore loses nothing; the price is duplicates: a crash between the writer's flush and its ack
+    repeats the frames of about one flush window (orderbooks and bbo have no DEDUP; rows keep their
+    `receipt_timestamp`, the server timestamp is the replay time). Measured send path unchanged
+    (`send_book` p50 10.8 us before, 11.3 us now; frame -> writer 1.1 ms; acks arrive within one
+    flush window after the last row). Rows are lost only beyond the backlog bound (oldest dropped,
+    `ingest_stats.discarded`, logged; frames the writer already has but did not ack yet are
+    released first and are counted too, so the number can over-count) or when a producer's
+    shutdown deadline passes with frames unacknowledged (also counted).
+  - Graceful stop: the supervisor stops the producers first (they send, wait for the acks up to
+    2 s and close their side), then gives the books writer its own 10 s: it stops accepting, reads
+    every connection to EOF (`BOOKS_DRAIN_SECONDS`, default 8), flushes and exits (compose
+    `stop_grace_period: 30s`). Perps reprobe restarts go through SIGTERM too, not `os._exit`.
+  - The writer takes `flush_ms` and `stats_seconds` from `feeds.yaml` `defaults` like the workers
+    (the supervisor passes them as `QUESTDB_AUTO_FLUSH_MS` / `STATS_SECONDS`).
+  - A frame whose body does not decode is skipped (counted, acknowledged); a broken length closes
+    the connection after the earlier frames were applied, flushed and acknowledged.
   - The writer reports as worker `<host>-books`, channels `orderbooks` and `bbo` (rows/s, loop
     lag, rejections). Producers still count `rows` for what they hand over. `QUESTDB_SERVER_TS`
     is read by the writer: unchanged semantics.
@@ -48,7 +64,7 @@ feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: bin
     4.64 -> 3.50 cores, receipt -> pushed p50/p90/p99 44/60/92 -> 34/55/80 ms (a 5-min repeat of
     per_worker under host load 22: 4.22 cores, 47/67/106 ms), worker loop lag p99 unchanged (max
     3-8 ms, books writer 8 ms). Hard kill of the writer: restarted by the supervisor in ~1 s, no
-    receipt gap above the usual 0.4 s on any exchange/symbol.
+    receipt gap above the usual 0.4 s on any exchange/symbol (measured before acks were added).
 - **Durability**: the QuestDB client's store-and-forward spool (`QUESTDB_SF_DIR`, volume
   `cryptofeed-spool`) keeps unacknowledged rows across QuestDB outages and container restarts.
 - **Health**: every 10 s each worker writes msgs/s, rows/s, exchange→receipt delay p50/p99,
