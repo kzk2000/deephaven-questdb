@@ -21,8 +21,8 @@ Other top-level names are prefixed `pd_` so they do not collide with other noteb
 Data flow: QuestDB does the compute, Deephaven only holds small state tables.
     Every input is a qdb_feed.feed_query: QuestDB re-runs the SQL every poll and only rows
     whose values changed are published, so a table ticks only when something moved.
-      latest liquidity    perps_liquidity LATEST ON ...            ~10 rows, 1 s
-      rolling windows     GROUP BY over perps_trades_10s (1/5/15m)  ~30 rows, 1 s
+      latest liquidity    perps_liquidity LATEST ON ...            ~18 rows, 1 s
+      rolling windows     one GROUP BY over perps_trades_10s (1/5/15m)  ~18 rows, 1 s
       spot reference      GROUP BY over spot_trades_10s             ~6 rows, 2 s
       10 s series         closed buckets of perps_trades_10s, 15 min ~1k rows, 5 s
       liquidity history   closed minutes of perps_liquidity_1m, 1 h ~600 rows, 10 s

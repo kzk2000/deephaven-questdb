@@ -24,9 +24,18 @@ from qdb_feed import _definition_for
 PUBSUB_CONF = "ws::addr=questdb:9010;"
 
 
-def push_table(table_name, snapshot="15m", capacity=200_000, conf=PUBSUB_CONF, symbols=None, symbol_column="symbol"):
+def push_table(
+    table_name,
+    snapshot="15m",
+    capacity=200_000,
+    conf=PUBSUB_CONF,
+    symbols=None,
+    symbol_column="symbol",
+):
     schema = qdb_qwp.QwpReader().schema(table_name)  # table columns (Deephaven-hinted)
-    schema = schema.append(pa.field("qdb_op", pa.int8())).append(pa.field("qdb_seq_txn", pa.int64()))
+    schema = schema.append(pa.field("qdb_op", pa.int8())).append(
+        pa.field("qdb_seq_txn", pa.int64())
+    )
     blink, publisher = table_publisher(f"push_{table_name}", _definition_for(schema))
     ctx = get_exec_ctx()
 

@@ -83,7 +83,7 @@ FALLBACK_FEE_BPS = 2.0  # a venue that is not in the table
 
 
 # Linear perpetuals on five venues, compared per underlying. Each venue lists one linear
-# contract per underlying: Deribit's is USDC-quoted, the others USDT-quoted. Inverse (-USD-PERP)
+# contract per underlying: Deribit's and Hyperliquid's are USDC-quoted, the others USDT-quoted. Inverse (-USD-PERP)
 # contracts are excluded everywhere (different size/PnL units), and so are the venues' other quote
 # currencies (Bybit's USDC perps). Deribit and Hyperliquid are USDC-quoted, the rest USDT, so
 # USDC-vs-USDT pairs also contain the USDT/USDC basis; it is not FX-adjusted. A venue that
@@ -128,8 +128,8 @@ def cross_quote_expr(buy_col: str, sell_col: str) -> str:
 def perp_membership(exchange: str, symbol: str):
     """(underlying, venue label) of a stored quote, or None when it is not compared.
 
-    Only the linear contract of each venue for BTC / ETH / SOL: DERIBIT `X-USDC-PERP`, and
-    `X-USDT-PERP` on OKX, BINANCE_FUTURES and BYBIT.
+    Only the linear contract of each venue for BTC / ETH / SOL: `X-USDC-PERP` on DERIBIT and
+    HYPERLIQUID, `X-USDT-PERP` on OKX, BINANCE_FUTURES and BYBIT.
     """
     spec = LINEAR_PERP_VENUES.get(exchange)
     if spec is None:
@@ -142,7 +142,7 @@ def perp_membership(exchange: str, symbol: str):
 
 
 def membership_rows() -> list:
-    """Every valid (stored venue label, stored symbol, underlying, venue label): the join table
+    """Every valid (exchange display name, stored symbol, underlying, venue label): the join table
     the notebook uses to apply `perp_membership` to the live quotes."""
     rows = []
     for ex, (quote, label) in LINEAR_PERP_VENUES.items():

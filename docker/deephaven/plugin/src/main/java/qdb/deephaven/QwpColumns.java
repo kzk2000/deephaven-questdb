@@ -331,7 +331,8 @@ final class QwpColumns {
         }
     }
 
-    /** [nDims u8][dim i32 x nDims][float64 row-major] -> double[] (1-D) or double[][] (2-D) */
+    /** [nDims u8][dim i32 x nDims][float64 row-major] -> double[][] (2-D), else double[] (any other
+     *  dimensionality, flattened row-major) */
     static Object doubleArray(long addr) {
         final sun.misc.Unsafe u = Unsafe.getUnsafe();
         final int nDims = u.getByte(addr) & 0xFF;

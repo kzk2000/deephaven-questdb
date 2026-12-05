@@ -70,14 +70,30 @@ class LiveIndex:
       live_ts(rows, k) -> [ticks]            up to k timestamps of newly inserted rows (op 0)
 
     Adaptive settle: the watermark trails now by the observed arrival lag (now - ts of pushed
-    live rows) at quantile `settle_quantile` over the last `settle_window` ticks, clamped to
+    live rows) at quantile `settle_quantile` over the last `settle_window` ticks, plus 20 %, clamped to
     [min_settle, max_settle]. Latency then follows what the pipeline really delivers, and only
     rows later than that quantile become LATE.
     """
 
-    def __init__(self, ops, w0, f0, history_bounds, history_cum, settle_ticks, align_ticks,
-                 segment_ticks, hot_budget_rows, adaptive=False, min_settle=None, max_settle=None,
-                 settle_quantile=0.99, settle_window=None, samples_per_batch=32, max_samples=4096):
+    def __init__(
+        self,
+        ops,
+        w0,
+        f0,
+        history_bounds,
+        history_cum,
+        settle_ticks,
+        align_ticks,
+        segment_ticks,
+        hot_budget_rows,
+        adaptive=False,
+        min_settle=None,
+        max_settle=None,
+        settle_quantile=0.99,
+        settle_window=None,
+        samples_per_batch=32,
+        max_samples=4096,
+    ):
         self.ops = ops
         self.adaptive = adaptive
         self.min_settle = settle_ticks if min_settle is None else min_settle
@@ -88,7 +104,7 @@ class LiveIndex:
         self._max_samples = max_samples
         self._lags = []  # (arrival tick, lag ticks)
         self._samples_seen = 0
-        self._settle_at = -10**9
+        self._settle_at = -(10**9)
         self.w0, self.f0 = w0, f0
         self.w = w0
         self.settle = settle_ticks
@@ -201,8 +217,12 @@ class LiveIndex:
             self.pending_rows = ops.num_rows(rest)
         lo, self.w = self.w, w_new
         last = self.segments[-1] if self.segments else None
-        mergeable = (last is not None and last.kind == RANGE and last.hi == lo
-                     and w_new - last.lo < self.segment_ticks)
+        mergeable = (
+            last is not None
+            and last.kind == RANGE
+            and last.hi == lo
+            and w_new - last.lo < self.segment_ticks
+        )
         if folded is None or ops.num_rows(folded) == 0:
             if mergeable:
                 last.hi = w_new  # extend over the empty interval: no positions change
@@ -258,7 +278,17 @@ class LiveIndex:
             if seg.kind == LATE or seg.hot is not None:
                 items.append(("rows", seg.rows if seg.kind == LATE else seg.hot, lo, k))
             else:
-                items.append(("cut", seg.lo, seg.hi, seg.count, dict(seg.excl) if seg.excl else None, lo, lo + k))
+                items.append(
+                    (
+                        "cut",
+                        seg.lo,
+                        seg.hi,
+                        seg.count,
+                        dict(seg.excl) if seg.excl else None,
+                        lo,
+                        lo + k,
+                    )
+                )
             pos += k
             i += 1
         return items
@@ -296,9 +326,15 @@ class LiveIndex:
 
     def stats(self):
         return {
-            "size": self.size, "segments": len(self.segments), "watermark": self.w, "settle": self.settle,
-            "pending_rows": self.pending_rows, "hot_rows": self.hot_rows,
-            "late_rows": self.late_rows, "extra_rows": self.extra_rows, "missing_rows": self.missing_rows,
+            "size": self.size,
+            "segments": len(self.segments),
+            "watermark": self.w,
+            "settle": self.settle,
+            "pending_rows": self.pending_rows,
+            "hot_rows": self.hot_rows,
+            "late_rows": self.late_rows,
+            "extra_rows": self.extra_rows,
+            "missing_rows": self.missing_rows,
         }
 
 
@@ -346,8 +382,17 @@ class LiveFeed:
     on_size(size) -> None, called outside the lock whenever the size grew
     """
 
-    def __init__(self, subscribe, now_ticks, on_size, tick_seconds=0.01, log=print, sleep=time.sleep,
-                 applied_txn=None, catch_up_seconds=0.5):
+    def __init__(
+        self,
+        subscribe,
+        now_ticks,
+        on_size,
+        tick_seconds=0.01,
+        log=print,
+        sleep=time.sleep,
+        applied_txn=None,
+        catch_up_seconds=0.5,
+    ):
         self._applied_txn = applied_txn
         self._catch_up = catch_up_seconds
         self.read_retries = 0

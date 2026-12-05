@@ -131,7 +131,9 @@ class ArrowOps:
         if self.array_cols:
             scalar = [t.column(c).to_pylist() for c in self.sort_cols]
             arrays = [t.column(c).to_pylist() for c in self.array_cols]
-            perm = qdb_prefix.tie_order(list(zip(*scalar)), lambda i: tuple(repr(a[i]) for a in arrays))
+            perm = qdb_prefix.tie_order(
+                list(zip(*scalar)), lambda i: tuple(repr(a[i]) for a in arrays)
+            )
             if perm is not None:
                 t = t.take(pa.array(perm, pa.int64()))
         return t
@@ -161,7 +163,9 @@ class ArrowOps:
         have = t.num_rows
         if have >= n:
             return t.slice(0, n), have - n, 0
-        pad = pa.table({f.name: pa.nulls(n - have, f.type) for f in self.schema}, schema=self.schema)
+        pad = pa.table(
+            {f.name: pa.nulls(n - have, f.type) for f in self.schema}, schema=self.schema
+        )
         return pa.concat_tables([t, pad]), 0, n - have
 
     @staticmethod
@@ -182,14 +186,24 @@ class ArrowOps:
 
 
 class HybridBackend(TableDataServiceBackend):
-    def __init__(self, table_name, history_seconds=None, settle_seconds=DEFAULT_SETTLE_SECONDS,
-                 conf=PUBSUB_CONF, hot_budget_rows=HOT_BUDGET_ROWS, verbose=False, adaptive=True):
+    def __init__(
+        self,
+        table_name,
+        history_seconds=None,
+        settle_seconds=DEFAULT_SETTLE_SECONDS,
+        conf=PUBSUB_CONF,
+        hot_budget_rows=HOT_BUDGET_ROWS,
+        verbose=False,
+        adaptive=True,
+    ):
         super().__init__()
         t = self.table_name = table_name
         self.conf = conf
         self.verbose = verbose
         self._reader = qdb_qwp.QwpReader(flatten_arrays=False)
-        cols = self._rows(f"SELECT \"column\", type, designated, upsertKey FROM table_columns('{t}')")
+        cols = self._rows(
+            f"SELECT \"column\", type, designated, upsertKey FROM table_columns('{t}')"
+        )
         ts = [c for c, _, d, _ in cols if d]
         if not ts:
             raise ValueError(f"{t} has no designated timestamp")
@@ -202,10 +216,17 @@ class HybridBackend(TableDataServiceBackend):
         upsert = [c for c, _, _, k in cols if k]
         order = qdb_prefix.order_by([c for c, _, _, _ in cols], upsert, self.ts_col, arrays)
         base = self._reader.schema(t)
-        self.schema = base.append(pa.field(OP_COLUMN, pa.int8())).append(pa.field(SEQ_COLUMN, pa.int64()))
+        self.schema = base.append(pa.field(OP_COLUMN, pa.int8())).append(
+            pa.field(SEQ_COLUMN, pa.int64())
+        )
         data_cols = list(base.names)
-        self.ops = ArrowOps(self.schema, self.ts_col, upsert or data_cols,
-                            [c for c in order if c not in arrays], arrays)
+        self.ops = ArrowOps(
+            self.schema,
+            self.ts_col,
+            upsert or data_cols,
+            [c for c in order if c not in arrays],
+            arrays,
+        )
         self._select = ", ".join(f'"{c}"' for c in data_cols)
         self._size_cbs = {}
         self._pages = PageCache(ttl_seconds=5.0, max_entries=16)
@@ -214,8 +235,13 @@ class HybridBackend(TableDataServiceBackend):
         def now_ticks():
             return time.time_ns() * tps // 1_000_000_000
 
-        self.feed = LiveFeed(self._subscribe, now_ticks, self._notify, tick_seconds=TICK_SECONDS,
-                             applied_txn=self._applied_txn)
+        self.feed = LiveFeed(
+            self._subscribe,
+            now_ticks,
+            self._notify,
+            tick_seconds=TICK_SECONDS,
+            applied_txn=self._applied_txn,
+        )
         align = tps // 1_000_000
         w0 = now_ticks() - int(settle_seconds * tps)
         w0 -= w0 % align
@@ -235,15 +261,23 @@ class HybridBackend(TableDataServiceBackend):
                 finally:
                     db.close()
                 b, n, f = (h.column(c).to_pylist() for c in ("bucket", "n", "seq_txn"))
-                bounds, cum = history_from_buckets(start, w0, [(x, y) for x, y in zip(b[:-1], n[:-1])])
+                bounds, cum = history_from_buckets(
+                    start, w0, [(x, y) for x, y in zip(b[:-1], n[:-1])]
+                )
                 return bounds, cum, f[-1]
             except Exception as e:  # noqa: BLE001
                 print(f"[Hybrid:{t}] HISTOGRAM unavailable ({e}); counting over SQL")
 
                 def build_index():
                     prefix = qdb_prefix.StablePrefix(
-                        count=self._count, max_ts=lambda: w0, buckets=self._buckets, start=start,
-                        settle_seconds=0, unit=unit, log=lambda m: print(f"[Hybrid:{t}] {m}"))
+                        count=self._count,
+                        max_ts=lambda: w0,
+                        buckets=self._buckets,
+                        start=start,
+                        settle_seconds=0,
+                        unit=unit,
+                        log=lambda m: print(f"[Hybrid:{t}] {m}"),
+                    )
                     prefix.target = lambda: max(prefix._floor(w0), prefix.start)
                     prefix.initialize()
                     return list(prefix.bounds), list(prefix.cum)
@@ -251,20 +285,33 @@ class HybridBackend(TableDataServiceBackend):
                 return freeze_history(self._applied_txn, build_index)
 
         def make_index(bounds, cum, f0):
-            return LiveIndex(self.ops, w0, f0, bounds, cum, settle_ticks=int(settle_seconds * tps),
-                             align_ticks=align, segment_ticks=int(SEGMENT_SECONDS * tps),
-                             hot_budget_rows=hot_budget_rows, adaptive=adaptive,
-                             min_settle=int(MIN_SETTLE_SECONDS * tps), max_settle=int(MAX_SETTLE_SECONDS * tps),
-                             settle_quantile=SETTLE_QUANTILE, settle_window=int(SETTLE_WINDOW_SECONDS * tps))
+            return LiveIndex(
+                self.ops,
+                w0,
+                f0,
+                bounds,
+                cum,
+                settle_ticks=int(settle_seconds * tps),
+                align_ticks=align,
+                segment_ticks=int(SEGMENT_SECONDS * tps),
+                hot_budget_rows=hot_budget_rows,
+                adaptive=adaptive,
+                min_settle=int(MIN_SETTLE_SECONDS * tps),
+                max_settle=int(MAX_SETTLE_SECONDS * tps),
+                settle_quantile=SETTLE_QUANTILE,
+                settle_window=int(SETTLE_WINDOW_SECONDS * tps),
+            )
 
         def start_thread(fn):
             threading.Thread(target=fn, daemon=True, name=f"QuestDB-Live-{t}").start()
 
         started = time.perf_counter()
         index = start_live(self.feed, w0, histogram, make_index, start_thread)
-        print(f"[Hybrid:{t}] {index.size:,} rows ({sum(1 for s in index.segments)} segments) in "
-              f"{time.perf_counter() - started:.2f} s; pushed from seqTxn {index.f0}, settle {settle_seconds}s, "
-              f"order {', '.join(order)}")
+        print(
+            f"[Hybrid:{t}] {index.size:,} rows ({sum(1 for s in index.segments)} segments) in "
+            f"{time.perf_counter() - started:.2f} s; pushed from seqTxn {index.f0}, settle {settle_seconds}s, "
+            f"order {', '.join(order)}"
+        )
 
     # ---- QuestDB I/O -----------------------------------------------------------------
 
@@ -275,24 +322,37 @@ class HybridBackend(TableDataServiceBackend):
         return f"cast({int(ticks)} as {self._cast})"
 
     def _count(self, lo, hi):
-        return int(self._rows(f"SELECT count() FROM '{self.table_name}' WHERE {self.ts_col} >= {self._lit(lo)} "
-                              f"AND {self.ts_col} < {self._lit(hi)}")[0][0])
+        return int(
+            self._rows(
+                f"SELECT count() FROM '{self.table_name}' WHERE {self.ts_col} >= {self._lit(lo)} "
+                f"AND {self.ts_col} < {self._lit(hi)}"
+            )[0][0]
+        )
 
     def _buckets(self, lo, hi):
         ts = self.ts_col
-        return self._rows(f"SELECT cast({ts} as long), n FROM (SELECT {ts}, count() n FROM '{self.table_name}' "
-                          f"WHERE {ts} >= {self._lit(lo)} AND {ts} < {self._lit(hi)} SAMPLE BY 1s) ORDER BY 1")
+        return self._rows(
+            f"SELECT cast({ts} as long), n FROM (SELECT {ts}, count() n FROM '{self.table_name}' "
+            f"WHERE {ts} >= {self._lit(lo)} AND {ts} < {self._lit(hi)} SAMPLE BY 1s) ORDER BY 1"
+        )
 
     def _applied_txn(self):
-        return int(self._rows(f"SELECT writerTxn FROM wal_tables() WHERE name = '{self.table_name}'")[0][0])
+        return int(
+            self._rows(f"SELECT writerTxn FROM wal_tables() WHERE name = '{self.table_name}'")[0][0]
+        )
 
     def _fetch_range(self, lo, hi):
         ts = self.ts_col
-        page = self._reader.page_sql(f"SELECT {self._select} FROM '{self.table_name}' WHERE {ts} >= {self._lit(lo)} "
-                                     f"AND {ts} < {self._lit(hi)} ORDER BY {ts}")
-        page = page.select(self.ops.data_cols).cast(pa.schema([self.schema.field(c) for c in self.ops.data_cols]))
-        page = (page.append_column(pa.field(OP_COLUMN, pa.int8()), pa.array([OP_HISTORY] * page.num_rows, pa.int8()))
-                .append_column(pa.field(SEQ_COLUMN, pa.int64()), pa.nulls(page.num_rows, pa.int64())))
+        page = self._reader.page_sql(
+            f"SELECT {self._select} FROM '{self.table_name}' WHERE {ts} >= {self._lit(lo)} "
+            f"AND {ts} < {self._lit(hi)} ORDER BY {ts}"
+        )
+        page = page.select(self.ops.data_cols).cast(
+            pa.schema([self.schema.field(c) for c in self.ops.data_cols])
+        )
+        page = page.append_column(
+            pa.field(OP_COLUMN, pa.int8()), pa.array([OP_HISTORY] * page.num_rows, pa.int8())
+        ).append_column(pa.field(SEQ_COLUMN, pa.int64()), pa.nulls(page.num_rows, pa.int64()))
         return self.ops.sort(page)
 
     def _subscribe(self, since):
@@ -320,7 +380,11 @@ class HybridBackend(TableDataServiceBackend):
     def stats(self):
         with self.feed.lock:
             s = self.feed.index.stats() if self.feed.index else {}
-        s.update(resubscribes=self.feed.resubscribes, read_retries=self.feed.read_retries, batches=self.feed.batches)
+        s.update(
+            resubscribes=self.feed.resubscribes,
+            read_retries=self.feed.read_retries,
+            batches=self.feed.batches,
+        )
         return s
 
     def size(self):
@@ -360,7 +424,9 @@ class HybridBackend(TableDataServiceBackend):
         except Exception as e:
             failure_cb(e)
 
-    def subscribe_to_table_location_size(self, table_key, table_location_key, size_cb, success_cb, failure_cb):
+    def subscribe_to_table_location_size(
+        self, table_key, table_location_key, size_cb, success_cb, failure_cb
+    ):
         token = object()
         try:
             self._size_cbs[token] = size_cb
@@ -370,19 +436,33 @@ class HybridBackend(TableDataServiceBackend):
             failure_cb(e)
         return lambda: self._size_cbs.pop(token, None)
 
-    def column_values(self, table_key, table_location_key, col, offset, min_rows, max_rows, values_cb, failure_cb):
+    def column_values(
+        self, table_key, table_location_key, col, offset, min_rows, max_rows, values_cb, failure_cb
+    ):
         """Deephaven asks per column; one read serves every column of the page."""
         try:
-            page = self._pages.get_range(offset, min_rows, max_rows,
-                                         lambda: self.feed.read(offset, max_rows, self._fetch_range))
+            page = self._pages.get_range(
+                offset,
+                min_rows,
+                max_rows,
+                lambda: self.feed.read(offset, max_rows, self._fetch_range),
+            )
             values_cb(pa.table({col: page.column(col)}))
         except Exception as e:
             failure_cb(e)
 
 
-def create_hybrid_table(table_name, history_seconds=None, settle_seconds=DEFAULT_SETTLE_SECONDS,
-                        conf=PUBSUB_CONF, page_size=DEFAULT_PAGE_SIZE, hot_budget_rows=HOT_BUDGET_ROWS,
-                        verbose=False, use_liveness_scope=True, adaptive=True):
+def create_hybrid_table(
+    table_name,
+    history_seconds=None,
+    settle_seconds=DEFAULT_SETTLE_SECONDS,
+    conf=PUBSUB_CONF,
+    page_size=DEFAULT_PAGE_SIZE,
+    hot_budget_rows=HOT_BUDGET_ROWS,
+    verbose=False,
+    use_liveness_scope=True,
+    adaptive=True,
+):
     """Ticking Deephaven table over a QuestDB table of any size (see module docstring).
 
     history_seconds: how far back the table starts (None: the whole table)
@@ -394,8 +474,15 @@ def create_hybrid_table(table_name, history_seconds=None, settle_seconds=DEFAULT
     with _HYBRID_LOCK:
         backend = _HYBRID_BACKENDS.get(table_name)
         if backend is None:
-            backend = HybridBackend(table_name, history_seconds, settle_seconds, conf, hot_budget_rows, verbose,
-                                    adaptive)
+            backend = HybridBackend(
+                table_name,
+                history_seconds,
+                settle_seconds,
+                conf,
+                hot_budget_rows,
+                verbose,
+                adaptive,
+            )
             _HYBRID_BACKENDS[table_name] = backend
     tds = TableDataService(backend=backend, page_size=page_size)
     key = QuestDBTableKey(table_name)

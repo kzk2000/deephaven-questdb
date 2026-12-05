@@ -24,7 +24,6 @@ services:
       - "10000:10000"
     volumes:
       - ./data/deephaven:/data/storage
-      - ./data/parquet:/data/parquet
       - ./docker/deephaven/app.d:/app.d:ro  # Application Mode: starts the crossarb dashboard
     depends_on:
       questdb:

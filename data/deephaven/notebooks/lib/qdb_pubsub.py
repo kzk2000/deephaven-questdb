@@ -113,7 +113,9 @@ class _ArrowLog:
         """Full-row tuples of rows at or after `cutoff` (for gap de-duplication on reconnect)."""
         seen = set()
         data_cols = [c for c in self.schema.names if c not in (OP_COLUMN, SEQ_COLUMN)]
-        for chunk in reversed(self._chunks + ([pa.concat_tables(self._tail)] if self._tail else [])):
+        for chunk in reversed(
+            self._chunks + ([pa.concat_tables(self._tail)] if self._tail else [])
+        ):
             ts = chunk.column(ts_col)
             if chunk.num_rows and ts[chunk.num_rows - 1].as_py() < cutoff:
                 break
@@ -132,8 +134,15 @@ def _hashable(v):
 class PubSubBackend(TableDataServiceBackend):
     """One QuestDB table -> one Deephaven table, fed by pushed, de-duplicated rows."""
 
-    def __init__(self, table_name: str, history: str = "15m", conf: str = PUBSUB_CONF, verbose: bool = False,
-                 symbols=None, symbol_column: str = "symbol"):
+    def __init__(
+        self,
+        table_name: str,
+        history: str = "15m",
+        conf: str = PUBSUB_CONF,
+        verbose: bool = False,
+        symbols=None,
+        symbol_column: str = "symbol",
+    ):
         super().__init__()
         self.table_name = table_name
         self.where = qdb_auth.symbol_filter(symbols, symbol_column)
@@ -143,15 +152,21 @@ class PubSubBackend(TableDataServiceBackend):
         reader = qdb_qwp.QwpReader(flatten_arrays=False)
         try:
             base = reader.schema(table_name)
-            ts = reader.arrow(
-                f"SELECT designatedTimestamp AS ts FROM tables() WHERE table_name = '{table_name}'"
-            ).column("ts")[0].as_py()
+            ts = (
+                reader.arrow(
+                    f"SELECT designatedTimestamp AS ts FROM tables() WHERE table_name = '{table_name}'"
+                )
+                .column("ts")[0]
+                .as_py()
+            )
         finally:
             reader.close()
         if not ts:
             raise ValueError(f"{table_name} has no designated timestamp")
         self.ts_col = ts
-        self.schema = base.append(pa.field(OP_COLUMN, pa.int8())).append(pa.field(SEQ_COLUMN, pa.int64()))
+        self.schema = base.append(pa.field(OP_COLUMN, pa.int8())).append(
+            pa.field(SEQ_COLUMN, pa.int64())
+        )
         self.log = _ArrowLog(self.schema)
         self.seq_txn = None  # last WAL transaction received
         self.resubscribes = 0
@@ -161,7 +176,9 @@ class PubSubBackend(TableDataServiceBackend):
         self._size_cbs = {}
         self._stop = threading.Event()
         self._db = None
-        self._thread = threading.Thread(target=self._run, daemon=True, name=f"QuestDB-PubSub-{table_name}")
+        self._thread = threading.Thread(
+            target=self._run, daemon=True, name=f"QuestDB-PubSub-{table_name}"
+        )
         self._thread.start()
         print(f"[PubSub] '{table_name}' subscribing via {conf} (snapshot {history})")
 
@@ -175,7 +192,11 @@ class PubSubBackend(TableDataServiceBackend):
                 if self._db is None:
                     self._db = questdb.connect(qdb_auth.conf(self.conf))
                 if first:
-                    sql = f"SUBSCRIBE {self.table_name}" + (f" SNAPSHOT {self.history}" if self.history else "") + self.where
+                    sql = (
+                        f"SUBSCRIBE {self.table_name}"
+                        + (f" SNAPSHOT {self.history}" if self.history else "")
+                        + self.where
+                    )
                     dedup = None
                 else:
                     secs = int(time.time() - gap_from_wallclock) + RECONNECT_OVERLAP_SECONDS
@@ -187,7 +208,11 @@ class PubSubBackend(TableDataServiceBackend):
                         self._on_batch(rb, dedup)
                         self._last_batch_time = time.time()
                         gap_from_wallclock = None
-                        if dedup is not None and rb.num_rows and rb.column(OP_COLUMN)[rb.num_rows - 1].as_py() != 3:
+                        if (
+                            dedup is not None
+                            and rb.num_rows
+                            and rb.column(OP_COLUMN)[rb.num_rows - 1].as_py() != 3
+                        ):
                             dedup = None  # snapshot part is over
                         first = False
                         if self._stop.is_set():
@@ -196,7 +221,9 @@ class PubSubBackend(TableDataServiceBackend):
             except Exception as e:  # stream ended: reset, disconnect, server restart
                 if self._stop.is_set():
                     return
-                print(f"[PubSub] '{self.table_name}' stream ended: {type(e).__name__}: {e}; resubscribing")
+                print(
+                    f"[PubSub] '{self.table_name}' stream ended: {type(e).__name__}: {e}; resubscribing"
+                )
                 try:
                     if self._db is not None:
                         self._db.close()
@@ -206,7 +233,9 @@ class PubSubBackend(TableDataServiceBackend):
                 if not first:
                     self.resubscribes += 1
                     # cover everything since the last batch we actually received
-                    gap_from_wallclock = min(gap_from_wallclock or self._last_batch_time, self._last_batch_time)
+                    gap_from_wallclock = min(
+                        gap_from_wallclock or self._last_batch_time, self._last_batch_time
+                    )
                 self._stop.wait(1.0)
                 continue
 
@@ -217,7 +246,9 @@ class PubSubBackend(TableDataServiceBackend):
         unit = getattr(ts_type, "unit", "us")
         scale = {"s": 1, "ms": 1_000, "us": 1_000_000, "ns": 1_000_000_000}[unit]
         cutoff = int((time.time() - secs) * scale)
-        return self.log.tail_rows_since(self.ts_col, pa.scalar(cutoff, pa.int64()).cast(ts_type).as_py())
+        return self.log.tail_rows_since(
+            self.ts_col, pa.scalar(cutoff, pa.int64()).cast(ts_type).as_py()
+        )
 
     def _on_batch(self, rb, dedup):
         if rb.num_rows == 0:
@@ -240,7 +271,9 @@ class PubSubBackend(TableDataServiceBackend):
             size = self.log.size
             cbs = list(self._size_cbs.values())
         if self.verbose:
-            print(f"[PubSub] '{self.table_name}' +{table.num_rows} rows, size {size:,}, seqTxn {self.seq_txn}")
+            print(
+                f"[PubSub] '{self.table_name}' +{table.num_rows} rows, size {size:,}, seqTxn {self.seq_txn}"
+            )
         for cb in cbs:
             cb(size)
 
@@ -279,7 +312,9 @@ class PubSubBackend(TableDataServiceBackend):
         except Exception as e:
             failure_cb(e)
 
-    def subscribe_to_table_location_size(self, table_key, table_location_key, size_cb, success_cb, failure_cb):
+    def subscribe_to_table_location_size(
+        self, table_key, table_location_key, size_cb, success_cb, failure_cb
+    ):
         token = object()
         try:
             with self._lock:
@@ -296,7 +331,9 @@ class PubSubBackend(TableDataServiceBackend):
 
         return unsubscribe
 
-    def column_values(self, table_key, table_location_key, col, offset, min_rows, max_rows, values_cb, failure_cb):
+    def column_values(
+        self, table_key, table_location_key, col, offset, min_rows, max_rows, values_cb, failure_cb
+    ):
         try:
             with self._lock:
                 page = self.log.slice(offset, max_rows)
@@ -322,12 +359,22 @@ def create_pubsub_table(
     symbols: only rows whose `symbol_column` (SYMBOL) is one of these, filtered by QuestDB.
     The backend is shared per (table, symbols); re-running a notebook reuses it.
     """
-    bkey = (table_name, tuple(symbols) if symbols and not isinstance(symbols, str) else symbols, symbol_column)
+    bkey = (
+        table_name,
+        tuple(symbols) if symbols and not isinstance(symbols, str) else symbols,
+        symbol_column,
+    )
     with _PUBSUB_LOCK:
         backend = _PUBSUB_BACKENDS.get(bkey)
         if backend is None:
-            backend = PubSubBackend(table_name, history=history, conf=conf, verbose=verbose,
-                                    symbols=symbols, symbol_column=symbol_column)
+            backend = PubSubBackend(
+                table_name,
+                history=history,
+                conf=conf,
+                verbose=verbose,
+                symbols=symbols,
+                symbol_column=symbol_column,
+            )
             _PUBSUB_BACKENDS[bkey] = backend
     tds = TableDataService(backend=backend, page_size=page_size)
     key = QuestDBTableKey(table_name)
@@ -340,7 +387,14 @@ def create_pubsub_table(
 
 def get_pubsub_backend(table_name: str):
     with _PUBSUB_LOCK:
-        return next((b for k, b in _PUBSUB_BACKENDS.items() if (k[0] if isinstance(k, tuple) else k) == table_name), None)
+        return next(
+            (
+                b
+                for k, b in _PUBSUB_BACKENDS.items()
+                if (k[0] if isinstance(k, tuple) else k) == table_name
+            ),
+            None,
+        )
 
 
 def stop_pubsub():

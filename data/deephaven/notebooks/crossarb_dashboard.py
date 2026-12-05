@@ -298,7 +298,7 @@ with _ca_persist.open():
 ca_engine = _ca_registry["engine"][1]
 
 # Live parameters (fees per venue, stale-after, threshold) are rows of two tiny tables that the
-# pair formulas join against, so editing a parameter updates ~7 rows and recomputes the sampled
+# pair formulas join against, so editing a parameter updates ~6 rows and recomputes the sampled
 # edge columns in place: no derived table, sampler or chart figure is rebuilt. The writers persist
 # across re-runs (the last edit by any browser tab wins, like the episode tracker).
 with _ca_persist.open():

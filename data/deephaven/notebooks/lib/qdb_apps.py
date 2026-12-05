@@ -26,9 +26,13 @@ def info(app):
     """What the portal knows about a published app you may view: state, fields, connection."""
     token = qdb_auth.token()
     if not token:
-        raise RuntimeError("no server token (QDB_TOKEN_FILE): published apps need multi-tenant mode")
-    req = urllib.request.Request(f"{PORTAL_URL}/internal/apps/connect?app={urllib.parse.quote(app)}",
-                                 headers={"Authorization": f"Bearer {token}"})
+        raise RuntimeError(
+            "no server token (QDB_TOKEN_FILE): published apps need multi-tenant mode"
+        )
+    req = urllib.request.Request(
+        f"{PORTAL_URL}/internal/apps/connect?app={urllib.parse.quote(app)}",
+        headers={"Authorization": f"Bearer {token}"},
+    )
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
             return json.load(r)
@@ -42,10 +46,13 @@ def info(app):
 
 def _session(app, meta):
     from deephaven.barrage import barrage_session
+
     cached = _sessions.get(app)
     if cached and cached[0] == meta["psk"]:
         return cached[1]
-    s = barrage_session(host=meta["host"], port=meta["port"], auth_type=PSK_AUTH, auth_token=meta["psk"])
+    s = barrage_session(
+        host=meta["host"], port=meta["port"], auth_type=PSK_AUTH, auth_token=meta["psk"]
+    )
     _sessions[app] = (meta["psk"], s)
     return s
 

@@ -5,7 +5,7 @@ http://localhost:10000/iframe/widget/?name=crossarb_dashboard works right after 
 It exec()s the notebook in this script's globals, which are the console's global scope, so the
 widget and every `ca_*` table are ordinary globals: re-running the notebook from the IDE reuses
 the same registry (push subscription, episode tracker, log) and rebinds the widget.
-A failure (QuestDB not ready yet) is retried a few times, then logged: the server still starts.
+A failure (QuestDB not ready yet) is retried, 5 attempts 5 s apart, then logged: the server still starts.
 """
 
 import time

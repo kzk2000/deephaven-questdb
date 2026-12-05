@@ -1,7 +1,7 @@
 #!/bin/bash
 # run_dh.sh <targetCycleMillis> <minRefreshMillis> <logfile>
 # Env: DH_HOME (unpacked server-jetty-<v> release), QDB_PLUGIN_JAR (../target/qdb-deephaven.jar),
-# QDB_CLIENT_JAR (questdb-client-<v>.jar), JAVA_HOME (JDK 21+). QuestDB + pub/sub on localhost:9010.
+# QDB_CLIENT_JAR (questdb-client-<v>.jar), JAVA_HOME (JDK 25+: the plugin is built with --release 25). QuestDB + pub/sub on localhost:9010.
 HERE=$(cd "$(dirname "$0")" && pwd)
 : "${DH_HOME:?set DH_HOME}" "${QDB_CLIENT_JAR:?set QDB_CLIENT_JAR}"
 export PATH=${JAVA_HOME:+$JAVA_HOME/bin:}$PATH

@@ -34,7 +34,7 @@ import numpy as np
 class Venue:
     exchange: str  # value of the `exchange` column
     label: str  # short display name
-    symbols: tuple  # perps this venue offers (mirrors docker/cryptofeed/src/perps.py)
+    symbols: tuple  # BTC / ETH perps this venue offers (mirrors docker/cryptofeed/src/perps.py; SOL is not shown here)
     note: str  # shown when the venue has no data, explains the likely reason
     # Seconds without a new row before the venue is STALE. Per venue because cadences differ:
     # Hyperliquid's public book arrives only every ~6 s, the others update many times a second

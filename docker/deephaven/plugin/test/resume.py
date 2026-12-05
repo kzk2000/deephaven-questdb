@@ -19,7 +19,6 @@ against disposable containers (Deephaven whose host `questdb` is the disposable 
 """
 
 import os
-
 import socket
 import time
 import urllib.parse

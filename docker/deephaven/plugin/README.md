@@ -49,7 +49,7 @@ sees the table through Barrage, whose minimum update interval is 100 ms in compo
   rows, batches, resubscribes and skippedOnResume per subscription.
 - **Retries** back off 1, 2, 4, 8 s and stay at 8 s (`QuestDbSubscription.java`); the log gets an error line
   every 2^n consecutive failures from 16 (16, 32, 64, ...), otherwise a warning per failure.
-- Types: numeric, bool, char, timestamps (as Instant), symbol and varchar (as String), DOUBLE[] / DOUBLE[][] (as double[] / double[][]). Other types arrive as text.
+- Types: numeric, bool, char, timestamps (as Instant), symbol and varchar (as String), DOUBLE[] / DOUBLE[][] (values are double[] / double[][] in a column typed Object, so cast in formulas: `((double[][])bids)[0][0]`; 3-D and deeper arrive flattened as double[]). Other types arrive as text.
 
 ## Credentials
 

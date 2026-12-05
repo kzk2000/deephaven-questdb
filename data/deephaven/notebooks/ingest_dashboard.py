@@ -35,8 +35,20 @@ ingest_health = (
     )
     .view(
         [
-            "worker", "channel", "status", "msgs_per_s", "rows_per_s", "symbols", "loop_lag_p99_ms",
-            "delay_p50_ms", "delay_p99_ms", "rejections", "rss_mb", "venues", "age_s", "timestamp",
+            "worker",
+            "channel",
+            "status",
+            "msgs_per_s",
+            "rows_per_s",
+            "symbols",
+            "loop_lag_p99_ms",
+            "delay_p50_ms",
+            "delay_p99_ms",
+            "rejections",
+            "rss_mb",
+            "venues",
+            "age_s",
+            "timestamp",
         ]
     )
     .sort(["status", "worker", "channel"])
@@ -44,9 +56,9 @@ ingest_health = (
 
 _bucketed = ingest_stats.update("t = lowerBin(timestamp, 10 * SECOND)")
 
-ingest_rates = _bucketed.agg_by(
-    [agg.sum_(["msgs_per_s", "rows_per_s"])], by=["t", "channel"]
-).sort(["t", "channel"])
+ingest_rates = _bucketed.agg_by([agg.sum_(["msgs_per_s", "rows_per_s"])], by=["t", "channel"]).sort(
+    ["t", "channel"]
+)
 
 ingest_lag = _bucketed.agg_by(
     [agg.max_(["loop_lag_p99_ms", "delay_p99_ms"])], by=["t", "worker"]
@@ -61,7 +73,9 @@ ingest_rates_fig = (
 
 ingest_lag_fig = (
     Figure()
-    .plot_xy(series_name="loop lag p99 (ms)", t=ingest_lag, x="t", y="loop_lag_p99_ms", by=["worker"])
+    .plot_xy(
+        series_name="loop lag p99 (ms)", t=ingest_lag, x="t", y="loop_lag_p99_ms", by=["worker"]
+    )
     .chart_title(title="Event-loop lag p99 per worker (ms): above 50 = saturated")
     .show()
 )
