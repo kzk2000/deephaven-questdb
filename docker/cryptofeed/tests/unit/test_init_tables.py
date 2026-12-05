@@ -88,3 +88,63 @@ def test_ten_second_views_back_the_dashboard_windows():
     assert "contract_type = 'spot'" in init.SPOT_TRADES_10S_DDL
     assert "SAMPLE BY 10s" in init.SPOT_TRADES_10S_DDL
     assert init.PERPS_TRADES_10S_TTL_SQL.startswith("ALTER MATERIALIZED VIEW perps_trades_10s")
+
+
+def test_parse_ttl_sql():
+    assert init.parse_ttl_sql("ALTER TABLE perps_liquidity SET TTL 3 DAYS") == (
+        "perps_liquidity",
+        3,
+        "DAY",
+    )
+    assert init.parse_ttl_sql("ALTER MATERIALIZED VIEW perps_trades_10s SET TTL 2 DAYS")[2] == "DAY"
+    assert init.parse_ttl_sql("ALTER TABLE orderbooks SET TTL 1 HOURS") == ("orderbooks", 1, "HOUR")
+    assert init.parse_ttl_sql("ALTER TABLE t DEDUP ENABLE UPSERT KEYS(a)") is None
+
+
+def _fake_server(monkeypatch, state):
+    """execute_sql stand-in: answers the state queries, records every statement that changes."""
+    changes = []
+
+    def fake(host, port, sql):
+        up = sql.upper()
+        if "FROM TABLES()" in up:
+            return {"dataset": [list(state["ttl"])]}
+        if "FROM TABLE_COLUMNS" in up:
+            return {"dataset": state["columns"]}
+        if up.startswith(("ALTER", "CREATE")):
+            changes.append(sql)
+        return {"ddl": "OK"}
+
+    monkeypatch.setattr(init, "execute_sql", fake)
+    return changes
+
+
+def _trades_columns(keys=init.TRADES_DEDUP_KEYS):
+    names = ["timestamp", "exchange", "symbol", "price", "size", "side", "trade_id"]
+    names += [n for n, _ in init.TRADES_EXTRA_COLUMNS]
+    return [[n, "TIMESTAMP_NS" if n == "timestamp" else "X", n in keys] for n in names]
+
+
+def test_ttl_is_only_altered_when_it_differs(monkeypatch):
+    state = {"ttl": (1, "HOUR"), "columns": []}
+    changes = _fake_server(monkeypatch, state)
+    init.ensure_ttl("h", 1, "ALTER TABLE orderbooks SET TTL 1 HOURS")
+    assert changes == []  # same TTL: no ALTER, no metadata bump
+    init.ensure_ttl("h", 1, "ALTER TABLE orderbooks SET TTL 2 HOURS")
+    assert changes == ["ALTER TABLE orderbooks SET TTL 2 HOURS"]
+
+
+def test_up_to_date_trades_table_issues_no_alter(monkeypatch):
+    changes = _fake_server(monkeypatch, {"ttl": (0, "HOUR"), "columns": _trades_columns()})
+    init.ensure_trades_table("h", 1, table="test_trades")
+    assert [c for c in changes if c.upper().startswith("ALTER")] == []
+
+
+def test_missing_column_and_dedup_are_the_only_alters(monkeypatch):
+    cols = [c for c in _trades_columns(keys=()) if c[0] != "notional_usd"]
+    changes = _fake_server(monkeypatch, {"ttl": (0, "HOUR"), "columns": cols})
+    init.ensure_trades_table("h", 1, table="test_trades")
+    alters = [c for c in changes if c.upper().startswith("ALTER")]
+    assert len(alters) == 2
+    assert "ADD COLUMN IF NOT EXISTS notional_usd" in alters[0]
+    assert alters[1].startswith("ALTER TABLE test_trades DEDUP ENABLE UPSERT KEYS(timestamp")

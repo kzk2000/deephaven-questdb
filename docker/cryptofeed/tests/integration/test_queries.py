@@ -60,20 +60,32 @@ def test_query_with_aggregation(writer):
 
 
 def test_init_script_is_idempotent_and_leaves_contract_columns(writer):
-    """Start-up runs this on every container start; it must be safe to run again."""
+    """Start-up runs init on every container start; it must be safe to run again.
+
+    Runs against the throwaway test table only: an ALTER on a live table ends every push
+    subscription on it."""
     import init_questdb_tables as init
 
-    init.init_tables(host="localhost", wait_for_db=False)
+    table = writer.trades_table
+    for _ in range(2):
+        init.ensure_trades_table("localhost", 9000, table=table)
     columns = {
         row[0]: row[1]
-        for row in writer.execute_sql("SELECT \"column\", type FROM table_columns('trades')")[
+        for row in writer.execute_sql(f"SELECT \"column\", type FROM table_columns('{table}')")[
             "dataset"
         ]
     }
     for name, _ in init.TRADES_EXTRA_COLUMNS:
-        assert name in columns, f"trades.{name} missing"
+        assert name in columns, f"{table}.{name} missing"
     assert columns["contract_size"] == "DOUBLE"
     assert columns["contract_type"] == "SYMBOL"
+    # a second run must not touch an up-to-date table (an ALTER would add a sequencer txn)
+    version = lambda: writer.execute_sql(  # noqa: E731
+        f"SELECT sequencerTxn FROM wal_tables() WHERE name = '{table}'"
+    )["dataset"][0][0]
+    before = version()
+    init.ensure_trades_table("localhost", 9000, table=table)
+    assert version() == before
 
 
 if __name__ == "__main__":

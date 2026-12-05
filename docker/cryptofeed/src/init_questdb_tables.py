@@ -1,9 +1,10 @@
-import os
 """
 Initialize QuestDB tables with proper TTL settings at startup.
 This script should be run before starting cryptofeed to ensure tables exist with correct configuration.
 """
 
+import os
+import re
 import sys
 import time
 
@@ -106,6 +107,106 @@ SPOT_TRADES_10S_DDL = """
 SPOT_TRADES_10S_TTL_SQL = "ALTER MATERIALIZED VIEW spot_trades_10s SET TTL 2 DAYS"
 
 
+# ---------------------------------------------------------------------------------------------
+# Idempotent changes. Every ALTER (also a no-op SET TTL, DEDUP ENABLE, ADD COLUMN IF NOT EXISTS)
+# bumps the table's metadata version, which ends every push subscription on it (qdb.pubsub) and
+# makes live readers resnapshot. init runs at each container start and in the test suite, so it
+# reads the current state first and only alters what actually differs.
+# ---------------------------------------------------------------------------------------------
+
+_TTL_RE = re.compile(
+    r"^ALTER\s+(TABLE|MATERIALIZED\s+VIEW)\s+(\w+)\s+SET\s+TTL\s+(\d+)\s+(HOUR|DAY|WEEK|MONTH|YEAR)S?$",
+    re.IGNORECASE,
+)
+
+
+def parse_ttl_sql(sql):
+    """'ALTER TABLE t SET TTL 3 DAYS' -> ('t', 3, 'DAY'), or None."""
+    m = _TTL_RE.match(sql.strip().rstrip(";"))
+    return (m.group(2), int(m.group(3)), m.group(4).upper()) if m else None
+
+
+def ttl_differs(current, value, unit):
+    """current: (ttlValue, ttlUnit) from tables(), or None when unknown (then alter)."""
+    return current is None or (current[0], str(current[1]).upper().rstrip("S")) != (value, unit)
+
+
+def missing_columns(existing, wanted):
+    """wanted: (name, type) pairs; existing: iterable of column names."""
+    have = set(existing)
+    return [(name, typ) for name, typ in wanted if name not in have]
+
+
+def dedup_differs(table_columns_rows, keys):
+    """table_columns_rows: (column, upsertKey) pairs; True unless the key set equals `keys`."""
+    return {c for c, k in table_columns_rows if k} != set(keys)
+
+
+def _rows(host, http_port, sql):
+    res = execute_sql(host, http_port, sql)
+    return (res or {}).get("dataset") if res and "error" not in res else None
+
+
+def ensure_ttl(host, http_port, sql):
+    """Run an ALTER ... SET TTL statement only if the table's TTL differs. Returns a result dict."""
+    parsed = parse_ttl_sql(sql)
+    if parsed is None:
+        return execute_sql(host, http_port, sql)
+    table, value, unit = parsed
+    rows = _rows(
+        host, http_port, f"SELECT ttlValue, ttlUnit FROM tables() WHERE table_name = '{table}'"
+    )
+    current = tuple(rows[0]) if rows else None
+    if not ttl_differs(current, value, unit):
+        return {"ddl": "OK", "unchanged": True}
+    return execute_sql(host, http_port, sql)
+
+
+def ensure_trades_table(host, http_port, table="trades"):
+    """Create `table` with the trades schema and bring it up to date; no ALTER when nothing differs.
+    `table` is a parameter so tests can run this against a throwaway test_* table."""
+    ddl = f"""
+        CREATE TABLE IF NOT EXISTS {table} (
+            timestamp TIMESTAMP_NS,
+            exchange SYMBOL CAPACITY 256 CACHE,
+            symbol SYMBOL CAPACITY 256 CACHE,
+            price DOUBLE,
+            size DOUBLE,
+            side SYMBOL CAPACITY 256 CACHE,
+            trade_id VARCHAR,
+            size_native DOUBLE,
+            size_unit SYMBOL CAPACITY 16 CACHE,
+            contract_size DOUBLE,
+            contract_type SYMBOL CAPACITY 16 CACHE,
+            notional_usd DOUBLE,
+            exchange_timestamp TIMESTAMP_NS
+        ) TIMESTAMP(timestamp) PARTITION BY HOUR WAL
+    """
+    result = execute_sql(host, http_port, ddl)
+    if not (result and "error" not in result):
+        print(f"    ⚠️  {table}: {'no response' if result is None else result.get('error', result)}")
+    rows = (
+        _rows(host, http_port, f"SELECT \"column\", type, upsertKey FROM table_columns('{table}')")
+        or []
+    )
+    for column, typ in missing_columns((r[0] for r in rows), TRADES_EXTRA_COLUMNS):
+        sql = f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {typ}"
+        r = execute_sql(host, http_port, sql)
+        if not (r and r.get("ddl") == "OK"):
+            print(f"    ⚠️  {sql}: {r}")
+    ts = next((r for r in rows if r[0] == "timestamp"), None)
+    if ts and ts[1] != "TIMESTAMP_NS":
+        print(
+            f"    ⚠️  WARNING: {table}.timestamp has type {ts[1]}, expected TIMESTAMP_NS (drop and recreate)"
+        )
+    if not rows or dedup_differs([(r[0], r[2]) for r in rows], TRADES_DEDUP_KEYS):
+        sql = f"ALTER TABLE {table} DEDUP ENABLE UPSERT KEYS({', '.join(TRADES_DEDUP_KEYS)})"
+        r = execute_sql(host, http_port, sql)
+        print(
+            f"    {'✅ DEDUP UPSERT KEYS set for ' + table if r and r.get('ddl') == 'OK' else '⚠️  DEDUP warning: ' + str(r)}"
+        )
+
+
 def init_perps_liquidity(host, http_port):
     """Create the liquidity table and the views the perps dashboard reads (idempotent)."""
     print("\n  Creating perps liquidity table and views")
@@ -119,7 +220,13 @@ def init_perps_liquidity(host, http_port):
         ("TTL spot_trades_10s (2 DAYS)", SPOT_TRADES_10S_TTL_SQL),
     )
     for label, sql in steps:
-        result = execute_sql(host, http_port, sql)
+        if (
+            sql.upper().startswith(("ALTER TABLE", "ALTER MATERIALIZED VIEW"))
+            and " SET TTL " in sql
+        ):
+            result = ensure_ttl(host, http_port, sql)
+        else:
+            result = execute_sql(host, http_port, sql)
         if result and (result.get("ddl") == "OK" or result.get("dataset") is not None):
             print(f"    ✅ {label}")
         else:
@@ -206,7 +313,9 @@ def _raise_symbol_capacity(host, http_port, table, column="symbol"):
         sql = f"ALTER TABLE {table} ALTER COLUMN {column} SYMBOL CAPACITY {SYMBOL_CAPACITY}"
         r = execute_sql(host, http_port, sql)
         ok = r and r.get("ddl") == "OK"
-        print(f"    {'✅' if ok else '⚠️ '} {table}.{column} symbol capacity {rows[0][0]} -> {SYMBOL_CAPACITY}{'' if ok else f': {r}'}")
+        print(
+            f"    {'✅' if ok else '⚠️ '} {table}.{column} symbol capacity {rows[0][0]} -> {SYMBOL_CAPACITY}{'' if ok else f': {r}'}"
+        )
 
 
 def init_scale_tables(host, http_port):
@@ -231,12 +340,18 @@ def init_scale_tables(host, http_port):
 def refresh_invalid_views(host, http_port):
     """A materialized view goes 'invalid' after e.g. TRUNCATE of its base table and then stops
     refreshing; rebuild such views from their base tables."""
-    res = execute_sql(host, http_port, "SELECT view_name, invalidation_reason FROM materialized_views() "
-                                       "WHERE view_status = 'invalid'")
+    res = execute_sql(
+        host,
+        http_port,
+        "SELECT view_name, invalidation_reason FROM materialized_views() "
+        "WHERE view_status = 'invalid'",
+    )
     for name, reason in (res or {}).get("dataset") or []:
         r = execute_sql(host, http_port, f"REFRESH MATERIALIZED VIEW {name} FULL")
         ok = r and r.get("ddl") == "OK"
-        print(f"    {'✅' if ok else '⚠️ '} refreshed invalid view {name} ({reason}){'' if ok else f': {r}'}")
+        print(
+            f"    {'✅' if ok else '⚠️ '} refreshed invalid view {name} ({reason}){'' if ok else f': {r}'}"
+        )
 
 
 def execute_sql(host, port, sql):
@@ -253,7 +368,11 @@ def execute_sql(host, port, sql):
     # QUESTDB_TOKEN: bearer token when QuestDB runs with access control (multi-tenant mode)
     import os
 
-    headers = {"Authorization": f"Bearer {os.environ['QUESTDB_TOKEN']}"} if os.environ.get("QUESTDB_TOKEN") else {}
+    headers = (
+        {"Authorization": f"Bearer {os.environ['QUESTDB_TOKEN']}"}
+        if os.environ.get("QUESTDB_TOKEN")
+        else {}
+    )
     try:
         with urllib.request.urlopen(urllib.request.Request(full_url, headers=headers)) as response:
             result_text = response.read().decode()
@@ -294,75 +413,8 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
 
     print("\n📊 Initializing QuestDB tables...")
 
-    # Create trades table with proper crypto data types
     print("  Creating table: trades")
-    trades_sql = """
-        CREATE TABLE IF NOT EXISTS trades (
-            timestamp TIMESTAMP_NS,
-            exchange SYMBOL CAPACITY 256 CACHE,
-            symbol SYMBOL CAPACITY 256 CACHE,
-            price DOUBLE,
-            size DOUBLE,
-            side SYMBOL CAPACITY 256 CACHE,
-            trade_id VARCHAR,
-            size_native DOUBLE,
-            size_unit SYMBOL CAPACITY 16 CACHE,
-            contract_size DOUBLE,
-            contract_type SYMBOL CAPACITY 16 CACHE,
-            notional_usd DOUBLE,
-            exchange_timestamp TIMESTAMP_NS
-        ) TIMESTAMP(timestamp) PARTITION BY HOUR WAL
-    """
-    result = execute_sql(host, http_port, trades_sql)
-    if result and result.get("ddl") == "OK":
-        print("    ✅ trades table created successfully")
-    elif (
-        result
-        and "error" in result
-        and "TABLE" in result["error"]
-        and "exists" in result["error"].lower()
-    ):
-        print("    ⚠️  Table already exists (expected during recreation)")
-    else:
-        print(
-            f"    ⚠️  Warning: {'Unknown error' if result is None else result.get('error', 'Unknown error')}"
-        )
-
-    # Verify trades table has correct timestamp type
-    print("    Verifying trades table schema...")
-    verify_sql = "SHOW COLUMNS FROM trades"
-    result = execute_sql(host, http_port, verify_sql)
-    if result and "dataset" in result:
-        timestamp_col = next((col for col in result["dataset"] if col[0] == "timestamp"), None)
-        if timestamp_col:
-            actual_type = timestamp_col[1]
-            if actual_type == "TIMESTAMP_NS":
-                print(
-                    f"    ✅ trades.timestamp has correct type: {actual_type} (nanosecond precision)"
-                )
-            else:
-                print(
-                    f"    ⚠️  WARNING: trades.timestamp has type {actual_type}, expected TIMESTAMP_NS"
-                )
-                print("       This may cause precision issues. Consider dropping and recreating.")
-
-    # Contract / notional columns (idempotent; upgrades tables created before they existed)
-    for column, column_type in TRADES_EXTRA_COLUMNS:
-        sql = f"ALTER TABLE trades ADD COLUMN IF NOT EXISTS {column} {column_type}"
-        result = execute_sql(host, http_port, sql)
-        if not (result and result.get("ddl") == "OK"):
-            print(f"    ⚠️  {sql}: {result}")
-
-    # Enable deduplication (idempotent: also applies to tables created before this was added;
-    # rows already stored are not rewritten)
-    print("    Configuring DEDUP: trades (" + ", ".join(TRADES_DEDUP_KEYS) + ")")
-    result = execute_sql(host, http_port, TRADES_DEDUP_SQL)
-    if result and result.get("ddl") == "OK":
-        print("    ✅ DEDUP UPSERT KEYS set for trades")
-    else:
-        print(
-            f"    ⚠️  DEDUP warning: {'Unknown error' if result is None else result.get('error', result)}"
-        )
+    ensure_trades_table(host, http_port)
 
     # Create orderbooks table with QuestDB double arrays for efficient storage
     # SDK v3.0.0+ supports 2D numpy arrays natively for DOUBLE[][] columns
@@ -410,18 +462,9 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
                 )
                 print("       This may cause precision issues. Consider dropping and recreating.")
 
-    # Apply TTL to orderbooks (1 hour retention)
+    # Apply TTL to orderbooks (1 hour retention); only when it differs (see ensure_ttl)
     print("    Configuring TTL: orderbooks (1 HOURS)")
-    ttl_sql = "ALTER TABLE orderbooks SET TTL 1 HOURS"
-    result = execute_sql(host, http_port, ttl_sql)
-    if result and result.get("ddl") == "OK":
-        print("    ✅ TTL set to 1 HOURS for orderbooks")
-    elif result and "error" in result and "already" in result["error"].lower():
-        print("    ✅ TTL already configured for orderbooks")
-    elif result and "error" in result:
-        print(f"    ⚠️  TTL warning: {result['error']}")
-    else:
-        print("    ✅ TTL applied to orderbooks")
+    ensure_ttl(host, http_port, "ALTER TABLE orderbooks SET TTL 1 HOURS")
 
     # Create materialized view with IF NOT EXISTS
     print("  Creating materialized view: orderbooks_1s")
