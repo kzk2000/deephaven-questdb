@@ -929,14 +929,14 @@ def ca_app():
         ca_section(
             f"{symbol}: net edge per pair (bp), fresh quotes only, last ~6 min",
             ui.view(built["chart"], flex="1 1 0", min_height=0, key=f"ch-{key}"),
-            flex="1 1 520px",
+            flex="1 1 420px",
             min_width=0,
         ),
         ca_section(
             "Opportunity log (all underlyings)",
             ca_log_table(ca_log, key="log"),
             note="episode = a fresh pair's net edge above the threshold; profit at top-of-book size",
-            flex="1.15 1 600px",  # the log has more columns than the chart needs width
+            flex="1.6 1 600px",  # 11 columns: at 1900 px the last (Est. profit) was clipped
             min_width=0,
         ),
         gap="size-200",
