@@ -87,6 +87,7 @@ OKX_SAMPLE = {
         {"instId": "BTC-USDT-SWAP", "ctType": "linear", "ctVal": "0.01", "ctValCcy": "BTC"},
         {"instId": "ETH-USD-SWAP", "ctType": "inverse", "ctVal": "10", "ctValCcy": "USD"},
         {"instId": "ETH-USDT-SWAP", "ctType": "linear", "ctVal": "0.1", "ctValCcy": "ETH"},
+        {"instId": "SOL-USDT-SWAP", "ctType": "linear", "ctVal": "1", "ctValCcy": "SOL"},
     ]
 }
 
@@ -98,7 +99,29 @@ def test_okx_specs_from_instrument_list():
     assert specs["BTC-USDT-PERP"] == SizeSpec("base", 0.01, "CONTRACTS")
     assert specs["ETH-USD-PERP"] == SizeSpec("inverse", 10.0, "CONTRACTS")
     assert specs["ETH-USDT-PERP"] == SizeSpec("base", 0.1, "CONTRACTS")
-    assert "SOL-USDT-PERP" not in specs  # not listed
+    assert specs["SOL-USDT-PERP"] == SizeSpec("base", 1.0, "CONTRACTS")  # 1 SOL per contract
+    assert perps.okx_specs(["SOL-USD-PERP"], fetch=lambda url: OKX_SAMPLE) == {}  # no SOL inverse
+
+
+def test_sol_linear_trade_size_and_notional():
+    spec = perps.okx_specs(["SOL-USDT-PERP"], fetch=lambda url: OKX_SAMPLE)["SOL-USDT-PERP"]
+    assert spec.to_base(150.0, 12) == 12.0
+    assert spec.notional_usd(150.0, 12) == 1800.0
+    assert spec.contract_type == "linear"
+    for fn in (perps.deribit_specs, perps.bybit_specs, perps.binance_futures_specs):
+        assert fn(["SOL-USDT-PERP"])["SOL-USDT-PERP"] == BASE
+    assert perps.deribit_specs(["SOL-USDC-PERP"])["SOL-USDC-PERP"] == BASE
+
+
+def test_sol_is_linear_only_and_on_the_four_comparison_venues():
+    wanted = {k: {s for s in v.symbols if s.startswith("SOL")} for k, v in perps.VENUES.items()}
+    assert wanted == {
+        "deribit": {"SOL-USDC-PERP"},
+        "okx": {"SOL-USDT-PERP"},
+        "binance_futures": {"SOL-USDT-PERP"},
+        "hyperliquid": {"SOL-USD-PERP"},  # stored as SOL-USDC-PERP
+        "bybit": {"SOL-USDT-PERP"},
+    }
 
 
 def test_deribit_bybit_and_binance_futures_specs_by_symbol_suffix():
@@ -133,13 +156,19 @@ def test_hyperliquid_perps_are_linear_base_coin_despite_the_usd_suffix():
 
 def test_binance_is_usdt_margined_only():
     assert "binance_delivery" not in perps.VENUES  # COIN-M (inverse) is not wanted
-    assert perps.VENUES["binance_futures"].symbols == ("BTC-USDT-PERP", "ETH-USDT-PERP")
+    assert perps.VENUES["binance_futures"].symbols == (
+        "BTC-USDT-PERP",
+        "ETH-USDT-PERP",
+        "SOL-USDT-PERP",
+    )
 
 
-def test_every_venue_wants_btc_and_eth_perpetuals_only():
+def test_every_venue_wants_btc_eth_sol_perpetuals_only():
     for venue in perps.VENUES.values():
         assert venue.symbols, venue.key
-        assert all(s.endswith("-PERP") and s.split("-")[0] in ("BTC", "ETH") for s in venue.symbols)
+        assert all(
+            s.endswith("-PERP") and s.split("-")[0] in ("BTC", "ETH", "SOL") for s in venue.symbols
+        )
     assert set(perps.DEFAULT_VENUES) == set(perps.VENUES)
 
 

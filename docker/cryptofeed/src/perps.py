@@ -1,5 +1,5 @@
 """
-BTC / ETH perpetual futures: which venues and symbols to stream, and how to make their trade
+BTC / ETH / SOL perpetual futures (SOL linear only): which venues and symbols to stream, and how to make their trade
 and book sizes comparable.
 
 Venues report size in different units:
@@ -148,6 +148,9 @@ class Venue:
     deep_sig_figs: tuple = ()
     # "module:function" returning a feed class to use instead of cryptofeed.exchanges.<feed_class>
     feed_factory: str = ""
+    # > 0: also stream the venue's L1_BOOK (best bid/ask) and write a 1-level orderbooks row at
+    # most this often per symbol, for venues whose full-book channel is slow
+    bbo_interval: float = 0.0
 
     def stored_symbol(self, symbol: str) -> str:
         return self.aliases.get(symbol, symbol)
@@ -157,19 +160,31 @@ VENUES: Dict[str, Venue] = {
     "deribit": Venue(
         "deribit",
         "Deribit",
-        ("BTC-USD-PERP", "BTC-USDC-PERP", "ETH-USD-PERP", "ETH-USDC-PERP"),
+        (
+            "BTC-USD-PERP",
+            "BTC-USDC-PERP",
+            "ETH-USD-PERP",
+            "ETH-USDC-PERP",
+            "SOL-USDC-PERP",  # linear only; no SOL inverse
+        ),
         deribit_specs,
     ),
     "okx": Venue(
         "okx",
         "OKX",
-        ("BTC-USD-PERP", "BTC-USDT-PERP", "ETH-USD-PERP", "ETH-USDT-PERP"),
+        (
+            "BTC-USD-PERP",
+            "BTC-USDT-PERP",
+            "ETH-USD-PERP",
+            "ETH-USDT-PERP",
+            "SOL-USDT-PERP",  # linear only; ctVal from the instrument list
+        ),
         okx_specs,
     ),
     "binance_futures": Venue(
         "binance_futures",
         "BinanceFutures",
-        ("BTC-USDT-PERP", "ETH-USDT-PERP"),  # USDT-M only
+        ("BTC-USDT-PERP", "ETH-USDT-PERP", "SOL-USDT-PERP"),  # USDT-M only
         binance_futures_specs,
         # WebSocket only (REST answers HTTP 451): 20-level partial books, see binance_ws.py
         feed_factory="binance_ws:binance_feed_class",
@@ -177,9 +192,16 @@ VENUES: Dict[str, Venue] = {
     "hyperliquid": Venue(
         "hyperliquid",
         "Hyperliquid",
-        ("BTC-USD-PERP", "ETH-USD-PERP"),  # cryptofeed's names for the USDC-margined perps
+        ("BTC-USD-PERP", "ETH-USD-PERP", "SOL-USD-PERP"),  # cryptofeed's names, USDC-margined
         hyperliquid_specs,
-        aliases={"BTC-USD-PERP": "BTC-USDC-PERP", "ETH-USD-PERP": "ETH-USDC-PERP"},
+        aliases={
+            "BTC-USD-PERP": "BTC-USDC-PERP",
+            "ETH-USD-PERP": "ETH-USDC-PERP",
+            "SOL-USD-PERP": "SOL-USDC-PERP",
+        },
+        # the l2Book channel pushes only ~6-10 snapshots/min; the `bbo` channel ticks ~10/s, so
+        # a top-of-book row is written from it at most every bbo_interval seconds per symbol
+        bbo_interval=0.1,
         # the raw book is 20 levels (~2 bps BTC); 4 / 3 significant figures reach ~25 / ~250 bps
         deep_sig_figs=(4, 3),
     ),
@@ -193,6 +215,7 @@ VENUES: Dict[str, Venue] = {
             "ETH-USDT-PERP",
             "ETH-USDC-PERP",
             "ETH-USD-PERP",
+            "SOL-USDT-PERP",
         ),
         bybit_specs,
         feed_factory="bybit_ws:bybit_feed_class",  # WebSocket only: REST is blocked (HTTP 403)

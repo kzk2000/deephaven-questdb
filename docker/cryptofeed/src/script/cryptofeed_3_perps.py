@@ -1,5 +1,5 @@
 """
-BTC / ETH perpetual futures (linear and inverse) from Binance, Bybit, Deribit, Hyperliquid
+BTC / ETH / SOL perpetual futures (linear and inverse) from Binance, Bybit, Deribit, Hyperliquid
 and OKX.
 
 Trades and L2 books go to the same `trades` / `orderbooks` tables as the spot feeds.
@@ -26,12 +26,14 @@ Environment:
     PERP_REPROBE_SECONDS   seconds between re-probes of skipped venues (default 600, 0 = never)
 """
 
+import asyncio
 import contextlib
 import logging
 import os
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -99,6 +101,59 @@ def book_callback(writer, specs, aliases=None):
             print(f"Error writing {book.exchange} {book.symbol} orderbook: {e}")
 
     return on_book
+
+
+def bbo_callback(writer, specs, aliases=None, interval=0.1, clock=time.monotonic):
+    """Write best bid / ask (cryptofeed L1Book) as a 1-level orderbooks row, at most one per
+    `interval` seconds per symbol. For venues whose full book channel updates only every ~10 s.
+
+    The first update after a quiet interval is written at once; updates inside the interval keep
+    only the latest and a timer writes it when the interval has passed, so the last state of a
+    burst is never lost (it would otherwise wait for the next update, possibly seconds)."""
+
+    aliases = aliases or {}
+    last_emit = {}
+    pending = {}  # symbol -> (book, receipt) not yet written; a timer is armed while it is set
+
+    def emit(book, receipt_timestamp):
+        spec = specs.get(book.symbol)
+        last_emit[book.symbol] = clock()
+        side = SimpleNamespace
+        shim = side(
+            exchange=book.exchange,
+            symbol=book.symbol,
+            timestamp=book.timestamp,
+            book=side(bids={book.bid_price: book.bid_size}, asks={book.ask_price: book.ask_size}),
+        )
+        try:
+            writer.write_orderbook(
+                shim,
+                receipt_timestamp,
+                depth=1,
+                size_fn=spec.to_base_array,
+                symbol=aliases.get(book.symbol),
+            )
+        except Exception as e:
+            print(f"Error writing {book.exchange} {book.symbol} bbo: {e}")
+
+    def flush(symbol):
+        item = pending.pop(symbol, None)
+        if item is not None:
+            emit(*item)
+
+    async def on_bbo(book, receipt_timestamp):
+        if specs.get(book.symbol) is None:
+            return
+        wait = interval - (clock() - last_emit.get(book.symbol, float("-inf")))
+        if wait <= 0:
+            pending.pop(book.symbol, None)
+            emit(book, receipt_timestamp)
+            return
+        if book.symbol not in pending:
+            asyncio.get_running_loop().call_later(wait, flush, book.symbol)
+        pending[book.symbol] = (book, receipt_timestamp)
+
+    return on_bbo
 
 
 @contextlib.contextmanager
@@ -273,7 +328,7 @@ def watch_skipped(skipped, interval):
 
 def main():
     from cryptofeed import FeedHandler
-    from cryptofeed.defines import L2_BOOK, TRADES
+    from cryptofeed.defines import L1_BOOK, L2_BOOK, TRADES
 
     names = perps.selected_venues(os.environ.get("PERP_VENUES"))
     reprobe = int(os.environ.get("PERP_REPROBE_SECONDS", "600"))
@@ -314,6 +369,16 @@ def main():
                 callbacks={TRADES: [trade_callback(writer, specs, venue.aliases)]},
             )
         )
+        if venue.bbo_interval > 0:
+            handler.add_feed(
+                feed_class(
+                    channels=[L1_BOOK],
+                    symbols=symbols,
+                    callbacks={
+                        L1_BOOK: [bbo_callback(writer, specs, venue.aliases, venue.bbo_interval)]
+                    },
+                )
+            )
         handler.add_feed(
             feed_class(
                 channels=[L2_BOOK],

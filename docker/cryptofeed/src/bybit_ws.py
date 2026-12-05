@@ -3,7 +3,7 @@ cryptofeed's Bybit feed without the REST calls.
 
 Bybit's public WebSocket (stream.bybit.com) is reachable from regions where its REST API
 (api.bybit.com) answers HTTP 403, and cryptofeed's Bybit feed needs REST only once: to list
-instruments when the feed is created. The instruments we stream (BTC and ETH perpetuals) are
+instruments when the feed is created. The instruments we stream (BTC, ETH and SOL perpetuals) are
 fixed, so they are listed here instead, and the feed subscribes to the venue's deepest book
 (1000 levels per side, snapshot then deltas over the same socket) rather than the 200 levels
 cryptofeed hard-codes.
@@ -41,6 +41,7 @@ STATIC_INSTRUMENTS = [
                 _instrument("ETHUSDT", "ETH", "USDT", "LinearPerpetual", "0.01"),
                 _instrument("BTCPERP", "BTC", "USDC", "LinearPerpetual", "0.10"),
                 _instrument("ETHPERP", "ETH", "USDC", "LinearPerpetual", "0.01"),
+                _instrument("SOLUSDT", "SOL", "USDT", "LinearPerpetual", "0.001"),
             ]
         }
     },

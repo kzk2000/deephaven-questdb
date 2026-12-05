@@ -294,3 +294,68 @@ def test_liquidity_callback_extends_the_raw_book_with_deep_books(script):
     writer.reset_mock()
     asyncio.run(script.liquidity_callback(writer, specs)(book, 1.0))
     assert writer.write_row.call_args.kwargs["columns"]["bid_levels"] == 1
+
+
+def _bbo(bid, ask):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        exchange="HYPERLIQUID",
+        symbol="SOL-USD-PERP",
+        bid_price=Decimal(bid),
+        bid_size=Decimal("10"),
+        ask_price=Decimal(ask),
+        ask_size=Decimal("20"),
+        timestamp=1.0,
+    )
+
+
+def test_bbo_callback_writes_one_level_rows_throttled_per_symbol(script):
+    writer = MagicMock()
+    cb = script.bbo_callback(
+        writer,
+        {"SOL-USD-PERP": perps.BASE},
+        aliases={"SOL-USD-PERP": "SOL-USDC-PERP"},
+        interval=0.05,
+    )
+
+    async def feed():
+        await cb(_bbo("56.9", "57.0"), 1.0)  # emitted at once
+        await cb(_bbo("56.8", "56.9"), 1.01)  # inside the interval: held
+        await cb(_bbo("56.7", "56.8"), 1.02)  # replaces the held one
+        assert writer.write_orderbook.call_count == 1
+        await asyncio.sleep(0.15)  # the trailing write of the latest state
+        assert writer.write_orderbook.call_count == 2
+        await cb(_bbo("56.6", "56.7"), 1.2)  # quiet interval: at once again
+        assert writer.write_orderbook.call_count == 3
+
+    asyncio.run(feed())
+    first, trailing = writer.write_orderbook.call_args_list[:2]
+    assert trailing.args[1] == 1.02  # latest receipt
+    shim = trailing.args[0]
+    assert trailing.kwargs["symbol"] == "SOL-USDC-PERP"
+    assert trailing.kwargs["depth"] == 1
+    assert shim.book.bids == {Decimal("56.7"): Decimal("10")}
+    assert shim.book.asks == {Decimal("56.8"): Decimal("20")}
+    assert first.args[0].book.bids == {Decimal("56.9"): Decimal("10")}
+
+
+def test_bbo_callback_burst_ends_with_the_last_state_written(script):
+    writer = MagicMock()
+    cb = script.bbo_callback(writer, {"SOL-USD-PERP": perps.BASE}, interval=0.05)
+
+    async def feed():
+        for i in range(10):
+            await cb(_bbo(f"50.{i}", "51.0"), float(i))
+        await asyncio.sleep(0.15)
+
+    asyncio.run(feed())
+    last = writer.write_orderbook.call_args_list[-1].args[0]
+    assert last.book.bids == {Decimal("50.9"): Decimal("10")}
+
+
+def test_hyperliquid_has_sol_and_bbo_stream():
+    venue = perps.VENUES["hyperliquid"]
+    assert venue.stored_symbol("SOL-USD-PERP") == "SOL-USDC-PERP"
+    assert venue.bbo_interval > 0
+    assert all(v.bbo_interval == 0 for k, v in perps.VENUES.items() if k != "hyperliquid")

@@ -6,7 +6,7 @@ Binance's futures WebSocket (fstream.binance.com) is reachable from regions wher
 instruments when the feed is created, and to fetch a snapshot to anchor the incremental
 `@depth` stream. Both are replaced here:
 
-  - the BTC and ETH USDT perpetuals are listed statically;
+  - the BTC, ETH and SOL USDT perpetuals are listed statically;
   - the order book comes from the partial book stream `<symbol>@depth20@100ms`, a complete
     top-20 snapshot every 100 ms (no snapshot call, no update-id bookkeeping), the same shape
     Hyperliquid serves. Twenty levels reach only ~0.25 bps from mid for BTC, so every depth
@@ -35,7 +35,11 @@ def _symbol(symbol, base, tick_size):
 
 # What /fapi/v1/exchangeInfo returns for these contracts, in the shape cryptofeed parses.
 STATIC_EXCHANGE_INFO = {
-    "symbols": [_symbol("BTCUSDT", "BTC", "0.10"), _symbol("ETHUSDT", "ETH", "0.01")]
+    "symbols": [
+        _symbol("BTCUSDT", "BTC", "0.10"),
+        _symbol("ETHUSDT", "ETH", "0.01"),
+        _symbol("SOLUSDT", "SOL", "0.0100"),
+    ]
 }
 
 
