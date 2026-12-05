@@ -1,5 +1,6 @@
 package qdb.deephaven;
 
+import io.deephaven.base.clock.Clock;
 import io.deephaven.chunk.WritableChunk;
 import io.deephaven.chunk.attributes.Values;
 import io.deephaven.engine.context.ExecutionContext;
@@ -16,9 +17,8 @@ import io.deephaven.stream.StreamToBlinkTableAdapter;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
-import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
+import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -40,7 +40,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * repeats after a QuestDB restart.
  * <p>
  * Authentication: every (re)connect sends {@code Authorization: Bearer <token>}, read fresh from
- * {@link #token()} -- so a token file the portal rewrites before expiry keeps long-lived
+ * {@link QdbToken#get()} -- so a token file the portal rewrites before expiry keeps long-lived
  * subscriptions alive across reconnects.
  */
 public final class QuestDbSubscription implements StreamPublisher, AutoCloseable {
@@ -53,15 +53,15 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
     private final String table;
     private final String initialQuery;
     private final String where; // "" or " WHERE <symbol column> IN (...)": kept on every resubscribe
-    private final long overlapMicros;
     private final long minRefreshNanos;
     private final UpdateGraph updateGraph;
     private final Thread thread;
+    private final Thread watchdog;
     private final CountDownLatch schemaReady = new CountDownLatch(1);
     private volatile boolean closed;
+    private volatile Runnable onClose;
     private volatile QwpQueryClient client;
     private volatile Throwable startFailure;
-    private static final int[] NOT_COMPATIBLE = QwpColumns.INCOMPATIBLE;
     private int[] colMap;   // our column index -> batch column index; null = identical layout
     private volatile boolean verifyShape = true; // check the next batch's shape (first batch of each connection)
 
@@ -73,12 +73,7 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
     private StreamConsumer consumer;
     private StreamToBlinkTableAdapter adapter;
 
-    // resume de-duplication
-    private long maxTs = Long.MIN_VALUE;   // raw wire ticks
-    private long ticksPerMicro = 1;  // 1 for TIMESTAMP (us), 1000 for TIMESTAMP_NS
-    private final ArrayDeque<long[]> recent = new ArrayDeque<>(); // {ts, hash}
-    private final Long2IntOpenHashMap recentCount = new Long2IntOpenHashMap();
-    private boolean dedupActive;
+    private final ResumeDedup dedup; // guarded by its own monitor
 
     // stats
     public final AtomicLong rows = new AtomicLong();
@@ -94,8 +89,7 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
     private final long stallMillis = Long.getLong("qdb.stall.seconds", 30L) * 1000L;
     private volatile int failures;
     private long lastRefresh;
-    /** age of rows when they arrive from QuestDB (ns), before Deephaven: splits push vs engine latency */
-    public final org.HdrHistogram.Histogram arrivalAge = new org.HdrHistogram.Histogram(60_000_000_000L, 3);
+    private final ArrivalLatency arrival = new ArrivalLatency();
 
     private QuestDbSubscription(String host, int port, String table, String initialQuery, String where,
             long overlapMicros, long minRefreshNanos, UpdateGraph updateGraph) {
@@ -104,17 +98,14 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
         this.port = port;
         this.table = table;
         this.initialQuery = initialQuery;
-        this.overlapMicros = overlapMicros;
+        this.dedup = new ResumeDedup(overlapMicros);
         this.minRefreshNanos = minRefreshNanos;
         this.updateGraph = updateGraph;
         this.thread = new Thread(this::run, "questdb-sub-" + table);
         this.thread.setDaemon(true);
-        Thread w = new Thread(this::watchdog, "questdb-sub-watchdog-" + table);
-        w.setDaemon(true);
-        this.watchdog = w;
+        this.watchdog = new Thread(this::watchdog, "questdb-sub-watchdog-" + table);
+        this.watchdog.setDaemon(true);
     }
-
-    private final Thread watchdog;
 
     /** Milliseconds since the last pushed batch (any batch, also an empty one). */
     public long millisSinceLastBatch() {
@@ -140,15 +131,20 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
                 log.warn().append("questdb subscription to ").append(table).append(" silent for ").append(silent)
                         .append(" ms; reconnecting").endl();
                 lastActivityNanos = System.nanoTime(); // one cancel per stall
-                try {
-                    c.cancel();
-                } catch (Throwable ignored) {
-                }
-                try {
-                    c.close();
-                } catch (Throwable ignored) {
-                }
+                abort(c);
             }
+        }
+    }
+
+    /** ends a stream from outside its thread; the run loop notices and reconnects (or exits when closed) */
+    private static void abort(QwpQueryClient c) {
+        try {
+            c.cancel();
+        } catch (Throwable ignored) {
+        }
+        try {
+            c.close();
+        } catch (Throwable ignored) {
         }
     }
 
@@ -229,8 +225,6 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
         }
     }
 
-    private volatile Runnable onClose;
-
     @Override
     public void close() {
         closed = true;
@@ -242,14 +236,7 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
         watchdog.interrupt();
         QwpQueryClient c = client;
         if (c != null) {
-            try {
-                c.cancel();
-            } catch (Throwable ignored) {
-            }
-            try {
-                c.close();
-            } catch (Throwable ignored) {
-            }
+            abort(c);
         }
         thread.interrupt();
     }
@@ -261,7 +248,7 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
         while (!closed) {
             try (QwpQueryClient c = QwpQueryClient.newPlainText(host, port)) {
                 client = c;
-                String token = token();
+                String token = QdbToken.get();
                 if (token != null) {
                     c.withBearerToken(token);
                 }
@@ -332,47 +319,19 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
             }
             sleepQuietly(Math.min(10_000L, 1000L << Math.min(3, n - 1))); // 1, 2, 4, 8, 8 ... s
             lastActivityNanos = System.nanoTime();
-            synchronized (this) {
-                if (maxTs != Long.MIN_VALUE) {
-                    // resume: re-send from shortly before the newest row we have, drop what we have
-                    long since = maxTs - overlapMicros * ticksPerMicro;
-                    query = "SUBSCRIBE " + table + " SINCE " + since + where;
-                    dedupActive = true;
-                } else {
-                    query = initialQuery;
-                }
+            synchronized (dedup) {
+                // resume: re-send from shortly before the newest row we have, drop what we have
+                long since = dedup.beginResume();
+                query = since == Long.MIN_VALUE ? initialQuery : "SUBSCRIBE " + table + " SINCE " + since + where;
             }
         }
     }
 
     private void onPush(QwpColumnBatch b) {
         if (definition == null) {
-            cols = QwpColumns.of(b);
-            definition = QwpColumns.definition(cols);
-            for (int i = 0; i < cols.size(); i++) {
-                String n = cols.get(i).name;
-                if (tsCol < 0 && QwpColumns.isInstant(cols.get(i))) {
-                    tsCol = i;
-                    byte t = cols.get(i).wireType;
-                    ticksPerMicro = t == io.questdb.client.cutlass.qwp.protocol.QwpConstants.TYPE_TIMESTAMP_NANOS ? 1000 : 1;
-                }
-                if (n.equals("qdb_op")) {
-                    opCol = i;
-                } else if (n.equals("qdb_seq_txn")) {
-                    seqCol = i;
-                }
-            }
-            schemaReady.countDown();
+            defineFrom(b);
         } else if (verifyShape || b.getRowCount() == 0) {
-            // First batch of every (re)subscribe, whatever its row count: the table may have been altered
-            // while we were away. Columns are matched by name and type, so an added column is ignored
-            // (the Deephaven table keeps its definition) and the rest keeps resuming exactly; a dropped
-            // or retyped column cannot be served and fails loudly instead of misreading the batch.
-            colMap = QwpColumns.map(cols, QwpColumns.of(b));
-            if (colMap == NOT_COMPATIBLE) {
-                colMap = null;
-                throw new IllegalStateException("schema of " + table + " changed (a column was dropped or retyped); recreate the table");
-            }
+            matchSchema(b);
         }
         verifyShape = false;
         final int n = b.getRowCount();
@@ -384,26 +343,12 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
         if (cons == null) {
             return;
         }
-        // rows to deliver (resume de-duplication only right after a reconnect)
-        int[] keep = null;
+        int[] keep = null; // rows to deliver; null = all (resume filtering only right after a reconnect)
         int kept = n;
-        synchronized (this) {
-            if (dedupActive) {
-                keep = new int[n];
-                kept = 0;
-                boolean snapshotSeen = false;
-                for (int r = 0; r < n; r++) {
-                    boolean snap = opCol >= 0 && b.getByteValue(bc(opCol), r) == OP_SNAPSHOT;
-                    snapshotSeen |= snap;
-                    if (snap && recentCount.get(rowHash(b, r)) > 0) {
-                        skippedOnResume.incrementAndGet();
-                        continue;
-                    }
-                    keep[kept++] = r;
-                }
-                if (!snapshotSeen) {
-                    dedupActive = false; // the re-sent snapshot is over
-                }
+        synchronized (dedup) {
+            if (dedup.active()) {
+                keep = dropResent(b, n);
+                kept = keep.length;
             }
             if (tsCol >= 0) {
                 remember(b, keep, kept);
@@ -413,20 +358,85 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
             return;
         }
         if (tsCol >= 0) {
-            final long nowNs = io.deephaven.base.clock.Clock.system().currentTimeNanos();
-            final long toNs = ticksPerMicro == 1000 ? 1 : 1000;
-            synchronized (arrivalAge) {
-                for (int i = 0; i < kept; i++) {
-                    int r = keep == null ? i : keep[i];
-                    if (!b.isNull(bc(tsCol), r) && opCol >= 0 && b.getByteValue(bc(opCol), r) != OP_SNAPSHOT) {
-                        long age = nowNs - b.getLongValue(bc(tsCol), r) * toNs;
-                        if (age >= 0 && age < 60_000_000_000L) {
-                            arrivalAge.recordValue(age);
-                        }
-                    }
+            recordArrival(b, keep, kept);
+        }
+        cons.accept(toChunks(b, keep, kept)); // one cycle sees the whole batch
+        rows.addAndGet(kept);
+        final long now = System.nanoTime();
+        if (minRefreshNanos == 0 || now - lastRefresh >= minRefreshNanos) {
+            lastRefresh = now;
+            updateGraph.requestRefresh();
+        }
+    }
+
+    /** first batch ever: the table definition and the special columns come from it */
+    private void defineFrom(QwpColumnBatch b) {
+        cols = QwpColumns.of(b);
+        definition = QwpColumns.definition(cols);
+        for (int i = 0; i < cols.size(); i++) {
+            String n = cols.get(i).name;
+            if (tsCol < 0 && QwpColumns.isInstant(cols.get(i))) {
+                tsCol = i;
+                dedup.setTicksPerMicro(cols.get(i).wireType == QwpConstants.TYPE_TIMESTAMP_NANOS ? 1000 : 1);
+            }
+            if (n.equals("qdb_op")) {
+                opCol = i;
+            } else if (n.equals("qdb_seq_txn")) {
+                seqCol = i;
+            }
+        }
+        schemaReady.countDown();
+    }
+
+    /**
+     * First batch of every (re)subscribe, whatever its row count: the table may have been altered
+     * while we were away. Columns are matched by name and type, so an added column is ignored
+     * (the Deephaven table keeps its definition) and the rest keeps resuming exactly; a dropped
+     * or retyped column cannot be served and fails loudly instead of misreading the batch.
+     */
+    private void matchSchema(QwpColumnBatch b) {
+        colMap = QwpColumns.map(cols, QwpColumns.of(b));
+        if (colMap == QwpColumns.INCOMPATIBLE) {
+            colMap = null;
+            throw new IllegalStateException("schema of " + table + " changed (a column was dropped or retyped); recreate the table");
+        }
+    }
+
+    /** the rows of a resumed stream's snapshot that were not delivered before (see {@link ResumeDedup}) */
+    private int[] dropResent(QwpColumnBatch b, int n) {
+        final int[] keep = new int[n];
+        int kept = 0;
+        boolean snapshotSeen = false;
+        for (int r = 0; r < n; r++) {
+            boolean snap = opCol >= 0 && b.getByteValue(bc(opCol), r) == OP_SNAPSHOT;
+            snapshotSeen |= snap;
+            if (snap && dedup.seen(rowHash(b, r))) {
+                skippedOnResume.incrementAndGet();
+                continue;
+            }
+            keep[kept++] = r;
+        }
+        if (!snapshotSeen) {
+            dedup.finish();
+        }
+        return kept == n ? keep : java.util.Arrays.copyOf(keep, kept);
+    }
+
+    private void recordArrival(QwpColumnBatch b, int[] keep, int kept) {
+        final long nowNs = Clock.system().currentTimeNanos();
+        final long toNs = dedup.ticksPerMicro() == 1000 ? 1 : 1000;
+        synchronized (arrival.lock()) {
+            for (int i = 0; i < kept; i++) {
+                int r = keep == null ? i : keep[i];
+                if (!b.isNull(bc(tsCol), r) && opCol >= 0 && b.getByteValue(bc(opCol), r) != OP_SNAPSHOT) {
+                    arrival.record(nowNs - b.getLongValue(bc(tsCol), r) * toNs);
                 }
             }
         }
+    }
+
+    /** the delivered rows as stream chunks of at most {@link #CHUNK} rows */
+    private List<WritableChunk<Values>[]> toChunks(QwpColumnBatch b, int[] keep, int kept) {
         final List<WritableChunk<Values>[]> out = new ArrayList<>((kept + CHUNK - 1) / CHUNK);
         for (int lo = 0; lo < kept; lo += CHUNK) {
             final int len = Math.min(CHUNK, kept - lo);
@@ -444,13 +454,7 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
             }
             out.add(chunks);
         }
-        cons.accept(out);  // one cycle sees the whole batch
-        rows.addAndGet(kept);
-        final long now = System.nanoTime();
-        if (minRefreshNanos == 0 || now - lastRefresh >= minRefreshNanos) {
-            lastRefresh = now;
-            updateGraph.requestRefresh();
-        }
+        return out;
     }
 
     private int bc(int c) {
@@ -483,55 +487,17 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
 
     /** keep hashes of delivered rows within the resume overlap of the newest timestamp */
     private void remember(QwpColumnBatch b, int[] keep, int kept) {
-        final long window = 2 * overlapMicros * ticksPerMicro;
         for (int i = 0; i < kept; i++) {
             int r = keep == null ? i : keep[i];
             if (b.isNull(bc(tsCol), r)) {
                 continue;
             }
             long ts = b.getLongValue(bc(tsCol), r);
-            if (ts > maxTs) {
-                maxTs = ts;
-            }
-            if (ts >= maxTs - window) {
-                long h = rowHash(b, r);
-                recent.addLast(new long[]{ts, h});
-                recentCount.addTo(h, 1);
+            if (dedup.track(ts)) {
+                dedup.add(ts, rowHash(b, r));
             }
         }
-        while (!recent.isEmpty() && recent.peekFirst()[0] < maxTs - window) {
-            long h = recent.pollFirst()[1];
-            if (recentCount.addTo(h, -1) <= 1) {
-                recentCount.remove(h);
-            }
-        }
-    }
-
-    /**
-     * The bearer token for QuestDB, or null: system property {@code qdb.token.file} / env
-     * {@code QDB_TOKEN_FILE} (re-read on every call), else {@code qdb.token} / {@code QDB_TOKEN}.
-     */
-    public static String token() {
-        String file = prop("qdb.token.file", "QDB_TOKEN_FILE");
-        if (file != null) {
-            try {
-                String t = java.nio.file.Files.readString(java.nio.file.Path.of(file)).trim();
-                if (!t.isEmpty()) {
-                    return t;
-                }
-            } catch (java.io.IOException e) {
-                log.warn().append("cannot read token file ").append(file).append(": ").append(e.getMessage()).endl();
-            }
-        }
-        return prop("qdb.token", "QDB_TOKEN");
-    }
-
-    private static String prop(String key, String env) {
-        String v = System.getProperty(key);
-        if (v == null || v.isBlank()) {
-            v = System.getenv(env);
-        }
-        return v == null || v.isBlank() ? null : v.trim();
+        dedup.expire();
     }
 
     private static void sleepQuietly(long ms) {
@@ -543,19 +509,11 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
     }
 
     public String arrivalReport() {
-        synchronized (arrivalAge) {
-            org.HdrHistogram.Histogram h = arrivalAge;
-            return h.getTotalCount() == 0 ? "arrival: no rows" : String.format(
-                    "arrival from QuestDB (ms): p50=%.2f p90=%.2f p99=%.2f p99.9=%.2f max=%.2f",
-                    h.getValueAtPercentile(50) / 1e6, h.getValueAtPercentile(90) / 1e6, h.getValueAtPercentile(99) / 1e6,
-                    h.getValueAtPercentile(99.9) / 1e6, h.getMaxValue() / 1e6);
-        }
+        return arrival.report();
     }
 
     public void resetArrival() {
-        synchronized (arrivalAge) {
-            arrivalAge.reset();
-        }
+        arrival.reset();
     }
 
     @Override
