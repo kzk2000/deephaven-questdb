@@ -43,15 +43,15 @@ def get(handler, path, user, login_page):
         return False
     if not user:
         if path == "/api/preview/overview":
-            handler._json(401, {"error": "Sign in to continue."})
+            handler.reply_json(401, {"error": "Sign in to continue."})
         else:
-            handler._send(200, login_page(next_url="/preview/"))
+            handler.reply(200, login_page(next_url="/preview/"))
         return True
     if path == "/api/preview/overview":
         try:
-            handler._json(200, overview(handler.app, user))
+            handler.reply_json(200, overview(handler.app, user))
         except Exception:
-            handler._json(
+            handler.reply_json(
                 503, {"error": "Workspace status is temporarily unavailable. Please retry."}
             )
         return True
@@ -60,16 +60,16 @@ def get(handler, path, user, login_page):
         return True
     relative = path[len("/preview/") :]
     if relative and not relative.startswith("assets/"):
-        handler._send(404, b"Not found", "text/plain")
+        handler.reply(404, b"Not found", "text/plain")
         return True
     target = (DIST / (relative or "index.html")).resolve()
     if not target.is_relative_to(DIST.resolve()) or not target.is_file():
-        handler._send(
+        handler.reply(
             404, b"Preview asset unavailable. Build docker/portal/frontend first.", "text/plain"
         )
         return True
     mime = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-    handler._send(200, target.read_bytes(), mime)
+    handler.reply(200, target.read_bytes(), mime)
     return True
 
 
@@ -77,14 +77,14 @@ def post(handler, path, user):
     if path != "/api/preview/server/start":
         return False
     if not user or handler.headers.get("X-Qdb-Preview") != "1":
-        handler._json(403, {"error": "Request not allowed."})
+        handler.reply_json(403, {"error": "Request not allowed."})
         return True
     try:
         handler.app.servers.state.setdefault(user, {}).pop("stopped_by_user", None)
         handler.app.servers.ensure(user)
-        handler._json(200, {"state": handler.app.servers.status(user)["state"]})
+        handler.reply_json(200, {"state": handler.app.servers.status(user)["state"]})
     except Exception:
-        handler._json(
+        handler.reply_json(
             503,
             {"error": "Could not start your workspace. Please retry or contact an administrator."},
         )

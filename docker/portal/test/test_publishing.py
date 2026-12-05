@@ -97,8 +97,8 @@ class PublishingTest(unittest.TestCase):
             h = SimpleNamespace(
                 headers={"X-Qdb-Publish": "1"},
                 app=self.app,
-                _body_json=lambda body=body: body,
-                _json=lambda code, payload: sent.append((code, payload)),
+                read_json=lambda body=body: body,
+                reply_json=lambda code, payload: sent.append((code, payload)),
             )
             self.assertTrue(publishing.post(h, "/api/publish/prepare", "alice"))
         self.assertEqual([c for c, _ in sent], [400] * 8)

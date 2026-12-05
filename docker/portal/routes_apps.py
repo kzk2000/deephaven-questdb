@@ -11,14 +11,14 @@ from pages import not_found_page
 
 
 class AppsRoutes:
-    """Mixed into `handler.Handler`; uses its `_send`, `_json`, `_query`, `_form`, `_redirect`, `app`."""
+    """Mixed into `handler.Handler`; uses its `reply`, `reply_json`, `_query`, `_form`, `_redirect`, `app`."""
 
     def _apps_catalog(self, user, msg="", publish_name=""):
         apps = self.app.apps
         sums = [apps.summary(user, n) for n in apps.visible(user)]
         u = self.app.users.get(user)
         can = u is not None and may_publish(self.app.cfg, u)
-        return self._send(
+        return self.reply(
             200,
             apps_ui.catalog_page(
                 user, sums, can, msg, chat=self.app.chat.enabled, publish_name=publish_name
@@ -34,7 +34,7 @@ class AppsRoutes:
         parts = path.split("/")[2:]
         name = parts[0]
         if not apps.can_view(user, name):
-            return self._send(
+            return self.reply(
                 404,
                 not_found_page(
                     "<p>No such app, or it is not shared with you.</p>",
@@ -43,14 +43,14 @@ class AppsRoutes:
             )
         if parts[1:] == ["logs"]:
             if not apps.can_manage(user, name):
-                return self._send(403, b"owner or admin only", "text/plain")
-            return self._send(
+                return self.reply(403, b"owner or admin only", "text/plain")
+            return self.reply(
                 200,
                 apps.logs(name, self._query().get("lines", 300)).encode(),
                 "text/plain; charset=utf-8",
             )
         if parts[1:]:
-            return self._send(404, not_found_page())
+            return self.reply(404, not_found_page())
         a, st = apps.get(name), apps.status(name)
         origin = apps.origin(name)
         if origin is None and st.get("psk"):  # port routing: the app's published port
@@ -82,7 +82,7 @@ class AppsRoutes:
             "message": msg,
             "error": st.get("error") if apps.can_manage(user, name) else None,
         }
-        return self._send(
+        return self.reply(
             200,
             apps_ui.viewer_page(cfg),
             frame_origin=self.app.servers.origin(user) if a.get("preview") else None,
@@ -105,7 +105,7 @@ class AppsRoutes:
                     f"/apps?msg={urllib.parse.quote('Published; it starts in about 30 s.')}"
                 )
             if len(parts) != 2:
-                return self._send(404, not_found_page())
+                return self.reply(404, not_found_page())
             name, action = parts
             apps.need_manage(user, name)
             if action in ("start", "restart"):
@@ -119,7 +119,7 @@ class AppsRoutes:
             elif action == "delete":
                 apps.delete(name)
             else:
-                return self._send(404, not_found_page())
+                return self.reply(404, not_found_page())
             return self._redirect("/apps")
         except tools.ToolError as e:
             return self._apps_catalog(user, str(e))
@@ -137,17 +137,17 @@ class AppsRoutes:
             else None
         )
         if claims is None:
-            return self._json(401, {"error": "a valid server token is required"})
+            return self.reply_json(401, {"error": "a valid server token is required"})
         if apps is None:
-            return self._json(404, {"error": "published apps are turned off"})
+            return self.reply_json(404, {"error": "published apps are turned off"})
         name = self._query().get("app", "")
         user = claims.get("sub", "")
         if not apps.can_view(user, name):
-            return self._json(404, {"error": f"no app {name!r} shared with {user}"})
+            return self.reply_json(404, {"error": f"no app {name!r} shared with {user}"})
         st = apps.status(name)
         if st["state"] not in ("running", "starting"):
-            return self._json(409, {"error": f"{name} is {st['state']}", "state": st["state"]})
-        return self._json(
+            return self.reply_json(409, {"error": f"{name} is {st['state']}", "state": st["state"]})
+        return self.reply_json(
             200,
             {
                 "app": name,

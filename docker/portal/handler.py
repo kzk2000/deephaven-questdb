@@ -24,7 +24,7 @@ class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
     app = None  # set by main
 
     # -- helpers
-    def _send(self, code, body, ctype="text/html; charset=utf-8", headers=(), frame_origin=None):
+    def reply(self, code, body, ctype="text/html; charset=utf-8", headers=(), frame_origin=None):
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
@@ -54,10 +54,10 @@ class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
             for k, v in urllib.parse.parse_qs(self.rfile.read(min(n, 65536)).decode()).items()
         }
 
-    def _json(self, code, obj, headers=()):
-        return self._send(code, json.dumps(obj, default=str).encode(), "application/json", headers)
+    def reply_json(self, code, obj, headers=()):
+        return self.reply(code, json.dumps(obj, default=str).encode(), "application/json", headers)
 
-    def _body_json(self):
+    def read_json(self):
         n = int(self.headers.get("Content-Length") or 0)
         if n > 1 << 20:
             raise ValueError("request too large")
@@ -114,25 +114,25 @@ class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
 
     def _deny(self, err):
         if err == "forbidden":
-            return self._send(403, b"forbidden", "text/plain")
-        return self._send(403, no_access_page(err, self.app.cfg.logout_url))
+            return self.reply(403, b"forbidden", "text/plain")
+        return self.reply(403, no_access_page(err, self.app.cfg.logout_url))
 
     def _authz(self):
         """Traefik forward-auth for <user>.<domain>: the owner and admins only."""
         user, err = self._user()
         if err:
-            return self._send(403, b"forbidden", "text/plain")
+            return self.reply(403, b"forbidden", "text/plain")
         host = (self.headers.get("X-Forwarded-Host") or "").split(":")[0].lower()
         u = self.app.users.get(user)
         apps = self.app.apps
         app_name = apps.name_from_host(host) if apps is not None else None
         if app_name is not None:  # app-<name>.<domain>: its viewers
             if apps.can_view(user, app_name):
-                return self._send(200, b"", "text/plain")
-            return self._send(403, b"not shared with you", "text/plain")
+                return self.reply(200, b"", "text/plain")
+            return self.reply(403, b"not shared with you", "text/plain")
         if host == self.app.servers.host_of(user) or (u is not None and u.is_admin):
-            return self._send(200, b"", "text/plain")
-        return self._send(403, b"not your server", "text/plain")
+            return self.reply(200, b"", "text/plain")
+        return self.reply(403, b"not your server", "text/plain")
 
     def log_message(self, fmt, *args):
         sys.stdout.write("%s %s\n" % (self.address_string(), fmt % args))
@@ -141,7 +141,7 @@ class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
         if path == "/healthz":
-            return self._send(200, b"ok", "text/plain")
+            return self.reply(200, b"ok", "text/plain")
         if path == "/internal/apps/connect":
             return self._app_connect()
         if self.app.cfg.auth == "proxy":
@@ -161,11 +161,11 @@ class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
         if self._extra_get(path, user):
             return
         if path in ("/", "/login"):
-            return self._home(user) if user else self._send(200, login_page())
+            return self._home(user) if user else self.reply(200, login_page())
         if path == "/api/me" and user:
             st = self.app.servers.status(user)
             st.pop("psk", None)
-            return self._send(
+            return self.reply(
                 200, json.dumps({"user": user, "server": st}).encode(), "application/json"
             )
         if path == "/open" and user:
@@ -173,7 +173,7 @@ class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
             if st["state"] != "ready":
                 return self._redirect("/")
             return self._redirect(self.app.servers.url(user, st, self.headers.get("Host")))
-        return self._redirect("/") if not user else self._send(404, not_found_page())
+        return self._redirect("/") if not user else self.reply(404, not_found_page())
 
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
@@ -191,11 +191,11 @@ class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
             user = (f.get("user") or "").strip().lower()
             nxt = f.get("next") or ""
             if not self.app.authenticate(user, f.get("password") or "", self.client_address[0]):
-                return self._send(401, login_page("Wrong user name or password.", nxt))
+                return self.reply(401, login_page("Wrong user name or password.", nxt))
             try:
                 self.app.servers.ensure(user)
             except Exception as e:
-                return self._send(500, login_page(f"Could not start your server: {e}"))
+                return self.reply(500, login_page(f"Could not start your server: {e}"))
             if self.app.apps is not None:
                 self.app.apps.unblock(user)
             to = (
@@ -208,7 +208,7 @@ class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
         user = self._session_user()
         if not user:
             if path == "/oauth/authorize":
-                return self._send(401, login_page("Sign in first."))
+                return self.reply(401, login_page("Sign in first."))
             return self._redirect("/")
         if path == "/logout":
             return self._redirect(
@@ -236,7 +236,7 @@ class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
                 if NAME_RE.match(target):
                     self.app.servers.stop(target)
         except Exception as e:
-            return self._send(500, error_page(str(e), back=True))
+            return self.reply(500, error_page(str(e), back=True))
         return self._redirect("/")
 
     def _extra_get(self, path, user):
@@ -272,10 +272,10 @@ class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
         """POST /internal/offboard?user=x from inside the portal container (sso-user.sh disable):
         revoke Claude access, forget the user's groups, stop their server."""
         if self.client_address[0] not in ("127.0.0.1", "::1"):
-            return self._send(403, b"forbidden", "text/plain")
+            return self.reply(403, b"forbidden", "text/plain")
         user = self._query().get("user", "")
         if not NAME_RE.match(user):
-            return self._send(400, b"bad user", "text/plain")
+            return self.reply(400, b"bad user", "text/plain")
         n, napps, failures = self.app.offboard(user)
         msg = f"{user}: {n} Claude grant(s) revoked, {napps} app(s) stopped, server stopped\n"
         if failures:
@@ -284,7 +284,7 @@ class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
                 + "; ".join(failures)
                 + "\n"
             )
-        return self._send(200, msg.encode(), "text/plain")
+        return self.reply(200, msg.encode(), "text/plain")
 
     def _home(self, user):
         app = self.app
@@ -297,12 +297,12 @@ class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
             try:  # first sign-in, or stopped by the system (idle, offboarding): start it right away
                 app.servers.ensure(user)
             except Exception as e:
-                return self._send(500, error_page(f"Could not start your server: {e}"))
+                return self.reply(500, error_page(f"Could not start your server: {e}"))
             st = app.servers.status(user)
         link = (
             app.servers.url(user, st, self.headers.get("Host")) if st["state"] == "ready" else None
         )
-        return self._send(
+        return self.reply(
             200,
             home_page(
                 user=user,

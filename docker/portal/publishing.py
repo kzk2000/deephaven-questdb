@@ -238,12 +238,12 @@ def get(h, path, user, login_page):
     if path != "/publish" and not path.startswith("/api/publish/") and not path.startswith("/ide/"):
         return False
     if not user:
-        h._json(401, {"error": "Sign in to the portal to publish."})
+        h.reply_json(401, {"error": "Sign in to the portal to publish."})
         return True
     if path.startswith("/ide/"):
         if path == "/ide/portal-config.json":
             own = (h.headers.get("Host") or "").split(":")[0] == h.app.servers.host_of(user)
-            h._json(
+            h.reply_json(
                 200,
                 {"portal": h.app.cfg.public_url, "can_publish": own and can_publish(h.app, user)},
             )
@@ -254,17 +254,17 @@ def get(h, path, user, login_page):
         root = ROOT / "ide_dist"
         target = (root / (rel or "index.html")).resolve()
         if not target.is_relative_to(root.resolve()) or not target.is_file():
-            h._send(404, b"IDE asset not found", "text/plain")
+            h.reply(404, b"IDE asset not found", "text/plain")
         else:
             content = target.read_bytes()
             if target.name == "index.html":
                 content = content.replace(b'<base href="./" />', b'<base href="/ide/" />')
-            h._send(
+            h.reply(
                 200, content, mimetypes.guess_type(str(target))[0] or "application/octet-stream"
             )
         return True
     if path == "/publish":
-        h._send(
+        h.reply(
             200,
             (ROOT / "frontend/dist/index.html").read_bytes(),
             frame_origin=h.app.servers.origin(user),
@@ -275,20 +275,20 @@ def get(h, path, user, login_page):
             raise tools.ToolError("Publishing is not enabled for your account.")
         q = h._query()
         if path == "/api/publish/context":
-            h._json(200, context(h.app, user, q.get("widget", ""), q.get("notebook", "")))
+            h.reply_json(200, context(h.app, user, q.get("widget", ""), q.get("notebook", "")))
         elif path == "/api/publish/status":
             name = q.get("id", "")
             own_preview(h.app, user, name)
             st = h.app.apps.status(name)
-            h._json(
+            h.reply_json(
                 200,
                 {k: st[k] for k in ("state", "error", "fields") if k in st}
                 | {"url": h.app.apps.page_url(name)},
             )
         else:
-            h._json(404, {"error": "Not found"})
+            h.reply_json(404, {"error": "Not found"})
     except (tools.ToolError, ValueError) as e:
-        h._json(400, {"error": str(e)})
+        h.reply_json(400, {"error": str(e)})
     return True
 
 
@@ -296,24 +296,24 @@ def post(h, path, user):
     if not path.startswith("/api/publish/"):
         return False
     if not user or h.headers.get("X-Qdb-Publish") != "1":
-        h._json(403, {"error": "Request not allowed"})
+        h.reply_json(403, {"error": "Request not allowed"})
         return True
     try:
-        body = _checked(h._body_json())
+        body = _checked(h.read_json())
         if path == "/api/publish/prepare":
-            h._json(200, prepare(h.app, user, body))
+            h.reply_json(200, prepare(h.app, user, body))
         elif path == "/api/publish/promote":
-            h._json(200, promote(h.app, user, body.get("id", "")))
+            h.reply_json(200, promote(h.app, user, body.get("id", "")))
         elif path == "/api/publish/discard":
             own_preview(h.app, user, body.get("id", ""), allow_expired=True)
             h.app.apps.delete(body["id"])
-            h._json(200, {})
+            h.reply_json(200, {})
         else:
-            h._json(404, {"error": "Not found"})
+            h.reply_json(404, {"error": "Not found"})
     except (tools.ToolError, ValueError, TypeError) as e:
-        h._json(400, {"error": str(e)})
+        h.reply_json(400, {"error": str(e)})
     except Exception:
-        h._json(
+        h.reply_json(
             503,
             {
                 "error": "The app server could not complete this operation. Check the portal logs and retry."

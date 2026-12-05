@@ -9,7 +9,7 @@ from pages import authorize_page, cannot_connect_page, connect_page, login_page,
 
 
 class ClaudeRoutes:
-    """Mixed into `handler.Handler`; uses its `_send`, `_json`, `_query`, `_form`, `app`."""
+    """Mixed into `handler.Handler`; uses its `reply`, `reply_json`, `_query`, `_form`, `app`."""
 
     # GET path -> handler(user); handled here, others fall through (the handler returns False)
     _CLAUDE_GET = {
@@ -39,15 +39,15 @@ class ClaudeRoutes:
             "psk": st.get("psk"),
             "suggestions": chat_ui.SUGGESTIONS,
         }
-        self._send(200, chat_ui.chat_page(cfg))
+        self.reply(200, chat_ui.chat_page(cfg))
 
     def _api_server(self, user):
-        self._json(200, {"state": self.app.servers.status(user)["state"]})
+        self.reply_json(200, {"state": self.app.servers.status(user)["state"]})
 
     def _api_chat_list(self, user):
         chat = self.app.chat
         b = chat.budget(user)
-        self._json(
+        self.reply_json(
             200,
             {
                 "conversations": chat.list(user),
@@ -64,8 +64,8 @@ class ClaudeRoutes:
         except ValueError:
             c = None
         if c is None:
-            return self._json(404, {"error": "no such chat"})
-        self._json(
+            return self.reply_json(404, {"error": "no such chat"})
+        self.reply_json(
             200,
             {
                 "id": c["id"],
@@ -86,24 +86,24 @@ class ClaudeRoutes:
             if (
                 self.headers.get("X-Qdb-Chat") != "1"
             ):  # plain forms cannot set it: no cross-site requests
-                self._json(403, {"error": "forbidden"})
+                self.reply_json(403, {"error": "forbidden"})
                 return True
             try:
-                body = self._body_json()
+                body = self.read_json()
                 chat = self.app.chat
                 if path == "/api/chat/send":
                     cid = chat.send(user, body.get("conv"), body.get("text"), body.get("model"))
-                    self._json(200, {"conv": cid, "since": 0})
+                    self.reply_json(200, {"conv": cid, "since": 0})
                 elif path == "/api/chat/stop":
                     chat.stop(user, body.get("conv", ""))
-                    self._json(200, {})
+                    self.reply_json(200, {})
                 elif path == "/api/chat/delete":
                     chat.delete(user, body.get("conv", ""))
-                    self._json(200, {})
+                    self.reply_json(200, {})
                 else:
-                    self._json(404, {"error": "not found"})
+                    self.reply_json(404, {"error": "not found"})
             except ValueError as e:
-                self._json(400, {"error": str(e)})
+                self.reply_json(400, {"error": str(e)})
             return True
         if path == "/connect/token":
             f = self._form()
@@ -142,11 +142,11 @@ class ClaudeRoutes:
     def _connect_page(self, user, new_token=None):
         cfg = self.app.cfg
         if not cfg.mcp_enabled:
-            return self._send(
+            return self.reply(
                 404,
                 page("<h1>Not available</h1><p>The MCP endpoint is turned off (PORTAL_MCP).</p>"),
             )
-        return self._send(
+        return self.reply(
             200,
             connect_page(
                 cfg.mcp_url, self.app.oauth.grants_of(user), cfg.mcp_stale_days, new_token
@@ -158,16 +158,16 @@ class ClaudeRoutes:
         try:
             client, p = oauth.check_authorize(q)
         except Exception as e:  # bad client or redirect URI: never redirect, show it
-            return self._send(400, cannot_connect_page(str(e)))
+            return self.reply(400, cannot_connect_page(str(e)))
         if p.get("error"):
             return self._redirect(oauth.error_redirect(p, *p["error"]))
         if not user:
             nxt = "/oauth/authorize?" + urllib.parse.urlencode(q)
-            return self._send(200, login_page("Sign in to connect an app.", nxt))
+            return self.reply(200, login_page("Sign in to connect an app.", nxt))
         host = urllib.parse.urlsplit(p["redirect_uri"]).hostname or "?"
         local = oauth_mod.LOOPBACK.match(p["redirect_uri"]) is not None
         groups = self.app.users.get(user).groups
-        return self._send(
+        return self.reply(
             200, authorize_page(client, user, groups, host, local, q, oauth.consent_token(user, p))
         )
 
@@ -177,11 +177,11 @@ class ClaudeRoutes:
         try:
             client, p = oauth.check_authorize(f)
         except Exception as e:
-            return self._send(400, cannot_connect_page(str(e)))
+            return self.reply(400, cannot_connect_page(str(e)))
         if p.get("error"):
             return self._redirect(oauth.error_redirect(p, *p["error"]))
         if not user or not oauth.check_consent(user, p, f.get("consent")):
-            return self._send(
+            return self.reply(
                 400,
                 page(
                     '<h1>Expired</h1><p class="err">This page expired; start again from the app.</p>'
