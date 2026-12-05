@@ -22,11 +22,13 @@ Widget created:
 Other top-level names are prefixed `ca_` so they do not collide with other notebooks.
 
 Data flow (why the push path): an arbitrage window can last tens of milliseconds, so the board
-reads the `orderbooks` table through the QuestDB push subscription (qdb_java.push_table, rows
+reads the `orderbooks` and `bbo` tables (bbo = Hyperliquid's 1-level top of book, whose full
+book channel updates only every ~10 s) through QuestDB push subscriptions (qdb_java.push_table, rows
 reach Deephaven ~ms after the commit) instead of a polled feed (0.25 s+) or the position
 addressed TableDataService table (~0.4 s). Only the best level is needed, so the book arrays
 are reduced to scalars at once and Deephaven keeps small state:
     push (blink, snapshot 2 m)  ->  best bid/ask view  ->  last_by(exchange, symbol)   ~20 rows
+    (orderbooks and bbo each; per key the row with the newest `timestamp` wins)
     latest x latest on symbol   ->  every ordered pair                                  ~50 rows
     pairs sampled every 0.2 s   ->  the live matrix / ladder / pairs tables (fees, staleness
                                      and threshold are applied per sample, so editing them is
@@ -51,7 +53,7 @@ import deephaven.plot.express as dx
 import deephaven.ui as ui
 import qdb_feed
 import qdb_java
-from deephaven import DynamicTableWriter, agg, dtypes, new_table, time_table
+from deephaven import DynamicTableWriter, agg, dtypes, merge, new_table, time_table
 from deephaven.column import string_col
 from deephaven.liveness_scope import LivenessScope
 from deephaven.table_factory import ring_table
@@ -87,7 +89,9 @@ CA_NUM = {"fontVariantNumeric": "tabular-nums"}
 
 _ca_registry = qdb_feed.__dict__.setdefault("_ca_state", {})
 _ca_persist = qdb_feed.__dict__.setdefault("_ca_persist_scope", LivenessScope())
-_ca_lib_hash = hashlib.md5(Path(ca_lib.__file__).read_bytes()).hexdigest()
+# the sources of the latest-quote table are part of the version: a change rebuilds the engine too
+CA_SOURCES = b"orderbooks+bbo"
+_ca_lib_hash = hashlib.md5(Path(ca_lib.__file__).read_bytes() + CA_SOURCES).hexdigest()
 
 
 def _ca_best(col, level_row):
@@ -99,28 +103,59 @@ def _ca_best(col, level_row):
     )
 
 
+def _ca_quote_view(push, bid, bid_sz, ask, ask_sz):
+    """Best bid / ask rows (Symbol, Venue, Ts, TsNs, Bid, BidSz, Ask, AskSz) of a pushed table."""
+    return (
+        push.view(
+            [
+                "Ts = timestamp",
+                "Exchange = exchange",
+                "Symbol = symbol",
+                f"Bid = {bid}",
+                f"BidSz = {bid_sz}",
+                f"Ask = {ask}",
+                f"AskSz = {ask_sz}",
+            ]
+        )
+        .where("Bid > 0 && Ask >= Bid && BidSz > 0 && AskSz > 0")
+        .update_view(["Venue = " + ca_lib.label_expr("Exchange"), "TsNs = epochNanos(Ts)"])
+        .view(["Symbol", "Venue", "Ts", "TsNs", "Bid", "BidSz", "Ask", "AskSz"])
+    )
+
+
 with _ca_persist.open():
     if "quotes" not in _ca_registry:
         # blink table: only rows of the current cycle are held, last_by keeps one row per key
         _ca_push = qdb_java.push_table("orderbooks", snapshot=CA_SNAPSHOT, capacity=0)
-        _ca_quotes = (
-            _ca_push.view(
-                [
-                    "Ts = timestamp",
-                    "Exchange = exchange",
-                    "Symbol = symbol",
-                    "Bid = " + _ca_best("bids", 0),
-                    "BidSz = " + _ca_best("bids", 1),
-                    "Ask = " + _ca_best("asks", 0),
-                    "AskSz = " + _ca_best("asks", 1),
-                ]
-            )
-            .where("Bid > 0 && Ask >= Bid && BidSz > 0 && AskSz > 0")
-            .update_view(["Venue = " + ca_lib.label_expr("Exchange"), "TsNs = epochNanos(Ts)"])
-            .view(["Symbol", "Venue", "Ts", "TsNs", "Bid", "BidSz", "Ask", "AskSz"])
+        _ca_quotes = _ca_quote_view(
+            _ca_push,
+            _ca_best("bids", 0),
+            _ca_best("bids", 1),
+            _ca_best("asks", 0),
+            _ca_best("asks", 1),
         )
         _ca_registry["quotes"] = (_ca_push, _ca_quotes.last_by(["Symbol", "Venue"]))
-ca_push, ca_latest_base = _ca_registry["quotes"]
+    if "bbo" not in _ca_registry:  # one subscription for the life of the server, like orderbooks
+        _ca_bbo_push = qdb_java.push_table("bbo", snapshot=CA_SNAPSHOT, capacity=0)
+        _ca_bbo = _ca_quote_view(_ca_bbo_push, "bid", "bid_size", "ask", "ask_size")
+        _ca_registry["bbo"] = (_ca_bbo_push, _ca_bbo.last_by(["Symbol", "Venue"]))
+ca_push, ca_books_latest = _ca_registry["quotes"]
+ca_bbo_push, ca_bbo_latest = _ca_registry["bbo"]
+
+# the freshest of the 20-level book row and the 1-level bbo row wins per (symbol, venue)
+with _ca_persist.open():
+    if "latest_base" not in _ca_registry or _ca_registry.get("base_hash") != _ca_lib_hash:
+        # (the order-by column is not part of the result, so TsNs is carried under an alias)
+        _ca_registry["latest_base"] = (
+            merge([ca_books_latest, ca_bbo_latest])
+            .agg_by(
+                [agg.sorted_last("TsNs", ["Ts", "TsN = TsNs", "Bid", "BidSz", "Ask", "AskSz"])],
+                by=["Symbol", "Venue"],
+            )
+            .view(["Symbol", "Venue", "Ts", "TsNs = TsN", "Bid", "BidSz", "Ask", "AskSz"])
+        )
+        _ca_registry["base_hash"] = _ca_lib_hash
+ca_latest_base = _ca_registry["latest_base"]
 
 # keep only the linear perps of the four venues and rename them to (underlying, venue label)
 # (crossarb_lib.perp_membership is the definition; this join table is built from it)
@@ -891,7 +926,7 @@ def ca_app():
                 step=0.1,
                 format_options=CA_FMT,
                 min_value=0,
-                width="size-1000",  # values like 2.5: compact, so the row fits at ~1900 px
+                width="size-1600",  # one line for the longest label ("Hyperliquid (USDC)"), same for all
                 flex="none",
                 key=f"fee-{v}",
             )
@@ -913,7 +948,7 @@ def ca_app():
             step=0.1,  # Spectrum snaps typed values to the step: 0.5 turned 0.1 into 0.0
             format_options=CA_FMT,
             min_value=0,
-            width="size-1400",
+            width="size-1250",
             flex="none",
         ),
         gap="size-150",
