@@ -3,7 +3,7 @@
 # bash is required for `read -n` and `[[ ]]` in the clean target
 SHELL := /bin/bash
 
-.PHONY: help backup restore build build_with_drop up down restart clean rebuild ps logs logs-dh logs-qdb logs-cf test pytest urls format lock-cryptofeed lock-deephaven cold-up cold-down
+.PHONY: help backup restore restore-drillbuild build_with_drop up down restart clean rebuild ps logs logs-dh logs-qdb logs-cf test pytest urls format lock-cryptofeed lock-deephaven cold-up cold-down
 
 help:
 	@echo "Deephaven-QuestDB Development Commands"
@@ -20,6 +20,7 @@ help:
 	@echo "  make restart   - Restart all services"
 	@echo "  make clean     - Stop and remove the compose volumes (asks; FORCE=1 skips)"
 	@echo "  make backup    - Consistent copy of data/questdb into backups/ (CHECKPOINT CREATE/RELEASE)"
+	@echo "  make restore-drill BACKUP=backups/<file>.tar - Restore into a throwaway QuestDB and verify it"
 	@echo "  make restore BACKUP=backups/<file>.tar - Replace data/questdb from a backup (asks; FORCE=1 skips)"
 	@echo ""
 	@echo "Monitoring:"
@@ -127,6 +128,8 @@ clean:
 # .checkpoint); compress it afterwards if wanted (gzip, zstd). QDB_URL and QDB_TOKEN (bearer, if
 # access control is on) override the defaults.
 QDB_URL ?= http://localhost:9000
+# Number of backups/questdb-*.tar kept; older ones are deleted after a successful new backup.
+BACKUP_KEEP ?= 7
 backup:
 	@set -e; mkdir -p backups; \
 	out="backups/questdb-$$(date +%Y%m%d-%H%M%S).tar"; \
@@ -140,7 +143,8 @@ backup:
 	if [ $$rc = 1 ]; then echo "note: tar saw files change while reading (QuestDB's own non-WAL sys.* tables; WAL tables are covered by the checkpoint)"; fi; \
 	mv "$$out.part" "$$out"; \
 	tar -tf "$$out" >/dev/null; \
-	echo "✓ $$out ($$(du -h "$$out" | cut -f1))"
+	echo "✓ $$out ($$(du -h "$$out" | cut -f1))"; \
+	ls -1t backups/questdb-*.tar | tail -n +$$(($(BACKUP_KEEP) + 1)) | while read -r old; do echo "retention: removing $$old"; rm -f -- "$$old"; done
 
 # Replace the contents of data/questdb with a backup (the directory itself stays: it carries the
 # Dropbox ignore attribute). Stops questdb, moves the current contents aside into
@@ -163,6 +167,13 @@ restore:
 		 tar -xf - -C $$d; touch $$d/_restore'; \
 	docker compose up -d questdb; \
 	echo "✓ restored from $(BACKUP); watch: docker compose logs -f questdb"
+
+# Prove a backup restores: unpack it into a throwaway QuestDB (own container and ports, data under
+# /tmp), check tables / views / row counts / DEDUP / pub-sub, remove everything. Never touches the
+# live stack. BACKUP=backups/questdb-<timestamp>.tar[.gz]
+restore-drill:
+	@test -n "$(BACKUP)" || { echo "usage: make restore-drill BACKUP=backups/questdb-<timestamp>.tar"; exit 2; }
+	scripts/restore_drill.sh "$(BACKUP)"
 
 # Show service status
 ps:

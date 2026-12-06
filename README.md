@@ -190,6 +190,7 @@ Storage policies and cold storage are **off by default**: no table has a policy 
 | `make pytest` | Pinned Python suite; some tests need a running QuestDB |
 | `python -m unittest discover -s docker/portal/test` | Portal tests (37: rotation, preview, publishing, claude) |
 | `make backup` | Consistent copy of `data/questdb` into `backups/questdb-<timestamp>.tar` (gitignored) |
+| `make restore-drill BACKUP=backups/<file>.tar` | Unpack a backup into a throwaway QuestDB (own container/ports, data in /tmp), verify, remove |
 | `make restore BACKUP=backups/<file>.tar` | Replace `data/questdb` from a backup (asks; `FORCE=1` skips) |
 | `make clean` | Stop the stack and remove its compose volumes (asks; `FORCE=1` skips); `data/questdb` stays |
 | `make cold-up`, `make cold-down` | Base stack with the optional cold-storage overlay |
@@ -214,6 +215,18 @@ current contents of `data/questdb` aside into `data/questdb/.pre-restore-<timest
 once the restore is verified), unpacks the backup, places QuestDB's `_restore` marker and starts
 QuestDB again; the directory itself is kept (it carries the Dropbox ignore attribute). Rows
 written after the backup are lost.
+
+`make backup` keeps the newest `BACKUP_KEEP` (default 7) `backups/questdb-*.tar` and deletes older
+ones after a successful new backup. Nothing schedules it; a sample crontab line (daily 03:30, not
+installed by this repo). Stopping cryptofeed for the copy gives a lean backup but pauses ingest;
+the checkpoint alone already makes the copy consistent, so leaving it running is fine:
+
+    30 3 * * * cd /path/to/deephaven-questdb && make backup BACKUP_KEEP=7 >> backups/cron.log 2>&1
+
+`make restore-drill BACKUP=backups/<file>.tar` (`scripts/restore_drill.sh`) proves a backup is
+usable without touching the live stack: it unpacks into a temporary data dir, starts a throwaway
+`qdb-restore-drill` container (ports 39000/39010/39812), checks tables, view status, row counts,
+DEDUP keys and a pub/sub `SUBSCRIBE`, then removes both. About 30 s for a 2.2 GB backup.
 
 CI (`.github/workflows/ci.yml`, on push and pull request): `ruff` format and check on
 `docker/cryptofeed`, `docker/portal`, `data/deephaven/notebooks/lib` and `scripts` (not
