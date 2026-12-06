@@ -73,10 +73,6 @@ ca_scope = LivenessScope()
 
 CA_SAMPLE = "PT0.2S"  # live tables tick at 5 Hz (the push itself is faster)
 CA_HIST_SAMPLE = "PT0.5S"  # chart / KPI history
-# tables read by use_table_data (matrix tiles, KPI tiles): every update of one re-renders its
-# component on the server and ships a document patch to the browser (~13 renders/s at 5 Hz, each
-# 30-180 ms), and a click waits behind them, so these tick slower than the ui.table ones
-CA_UI_SAMPLE = "PT0.5S"
 CA_HIST_ROWS = 36_000  # ~6 min at ~50 pairs x 2 Hz
 CA_SNAPSHOT = "2m"  # initial rows of the subscription (a quiet venue still shows a quote)
 CA_DEFAULT_STALE_S = 2.0
@@ -328,7 +324,6 @@ def ca_write_params(fees, stale_s, threshold_bps):
 with ca_scope.open():
     ca_trigger = time_table(CA_SAMPLE)
     ca_hist_trigger = time_table(CA_HIST_SAMPLE)
-    ca_ui_trigger = time_table(CA_UI_SAMPLE)
 
     # every ordered pair of venues quoting the same symbol: buy the ask of A, sell the bid of B
     _ca_buy = ca_latest.view(["Symbol", "BuyEx = Venue", "AskTs = Ts", "Ask", "AskSz"])
@@ -372,7 +367,7 @@ with ca_scope.open():
             agg.sum_("TotalProfit = ProfitUsd"),
             agg.max_("BestNet = PeakNetBps"),
         ]
-    ).snapshot_when(ca_log_trigger)  # an episode row ticks ~2/s; the KPI tile needs 1 Hz
+    )
 
 
 def ca_apply(table):
@@ -387,7 +382,7 @@ def ca_apply(table):
     )
 
 
-def ca_build(symbol, all_pairs, hist_all, ui_pairs):
+def ca_build(symbol, all_pairs, hist_all):
     """Every table one underlying needs."""
     sel = f"Symbol == `{symbol}`"
     hist_sel = hist_all.where([sel]).view(["SampleTs", "Pair", "NetBps"])
@@ -398,8 +393,7 @@ def ca_build(symbol, all_pairs, hist_all, ui_pairs):
         ["Pair", "Basis", "BuyEx", "SellEx", "Ask", "Bid", "GrossBps", "NetBps", "Size"]
         + ["SizeUsd", "ProfitUsd", "Age", "Status"]
     ).sort_descending(["NetBps"])
-    ui_sel = ui_pairs.where([sel])
-    kpi_all = ui_sel.view(
+    kpi_all = pairs_sel.view(
         ["Symbol", "Pair", "BuyEx", "SellEx", "NetBps", "GrossBps", "Stale", "Open"]
     )
     kpi_max = hist_all.where([sel]).view(["Symbol", "Pair", "NetBps"]).sort_descending(["NetBps"])
@@ -419,7 +413,7 @@ def ca_build(symbol, all_pairs, hist_all, ui_pairs):
         .sort(["Venue"])
     )
     return {
-        "matrix": ui_sel.view(
+        "matrix": pairs_sel.view(
             ["BuyEx", "SellEx", "NetBps", "GrossBps", "SizeUsd", "Size", "ProfitUsd", "Age"]
             + ["Status"]
         ),
@@ -802,10 +796,7 @@ with ca_scope.open():
     ca_opts = ca_opt_writer.table.last_by(["K"])
     _ca_all_pairs = ca_apply(ca_samples)
     _ca_hist_all = ca_apply(ca_hist_raw).where(["!Stale"])
-    _ca_ui_pairs = _ca_all_pairs.snapshot_when(ca_ui_trigger)  # slower copy for the tiles
-    ca_views = {
-        s: ca_build(s, _ca_all_pairs, _ca_hist_all, _ca_ui_pairs) for s in ca_lib.UNDERLYINGS
-    }
+    ca_views = {s: ca_build(s, _ca_all_pairs, _ca_hist_all) for s in ca_lib.UNDERLYINGS}
 
 
 # =============================================================================
