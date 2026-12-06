@@ -443,9 +443,7 @@ def init_scale_tables(host, http_port):
     # discarded: rows a producer discarded because the shared books writer was down too long
     # resent: frames a producer sent again after a lost books-writer connection (possible
     # duplicates in orderbooks / bbo)
-    ensure_columns(
-        host, http_port, "ingest_stats", (("discarded", "LONG"), ("resent", "LONG"))
-    )
+    ensure_columns(host, http_port, "ingest_stats", (("discarded", "LONG"), ("resent", "LONG")))
     for table in ("trades", "orderbooks", "bbo"):
         _raise_symbol_capacity(host, http_port, table)
     refresh_invalid_views(host, http_port)
