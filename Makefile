@@ -3,7 +3,7 @@
 # bash is required for `read -n` and `[[ ]]` in the clean target
 SHELL := /bin/bash
 
-.PHONY: help backup restore restore-drillbuild build_with_drop up down restart clean rebuild ps logs logs-dh logs-qdb logs-cf test pytest urls format lock-cryptofeed lock-deephaven cold-up cold-down
+.PHONY: help backup restore restore-drill build build_with_drop up down restart clean rebuild ps logs logs-dh logs-qdb logs-cf test pytest urls format lock-cryptofeed lock-deephaven cold-up cold-down
 
 help:
 	@echo "Deephaven-QuestDB Development Commands"
