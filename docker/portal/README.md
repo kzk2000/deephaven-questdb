@@ -42,6 +42,7 @@ make tenants-up                     # later start
 make tenants-down                   # stop all deployments from this checkout; retain volumes
 ```
 
+- The tenant stack and the main stack cannot run together: both use the subnet 100.223.1.0/24 (and host ports 9000, 8812, 9010). `setup.sh` and `make tenants-up` run `preflight.sh` first and stop with "stop the main stack first: make down" instead of failing with "Pool overlaps". They never stop the main stack for you.
 - Grants: `conf/acl.conf` (`group:quant select *`, `group:research select trades`, ...).
 - Keycloak admin console: `http://keycloak.dh.localhost:8000/admin` (user `admin`,
   `KEYCLOAK_ADMIN_PASSWORD` in `.env`). Users created there need email, first and last name, and

@@ -240,6 +240,7 @@ TENANTS = docker compose -f docker-compose.yml -f docker-compose.tenants.yml
 tenants-setup:
 	docker/portal/setup.sh
 tenants-up:
+	docker/portal/preflight.sh
 	$(TENANTS) up -d
 	@echo "portal: http://dh.localhost:8000"
 tenants-down: down  # same checkout-scoped shutdown, including user/app containers
