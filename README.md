@@ -232,6 +232,9 @@ Deephaven server passed the runtime smoke checks. Snapshot/reconnect races and
 parts of app/MCP runtime behavior remain outside that assurance; this is not a
 blanket production-readiness claim. The 2026-12-05 upgrade to QuestDB 10.2.0 and
 Deephaven 43.1 is recorded in [CURRENT_STATUS.md](docs/CURRENT_STATUS.md#2026-12-05-questdb-1020--deephaven-431).
+On that date, from a wiped data directory and a no-cache rebuild: `make pytest` 273 passed /
+12 skipped (the skips need cryptofeed, run on 3.13 in CI: 281 cryptofeed unit tests), 100
+notebook-lib tests, 55 portal tests, and `verify.py` EXACT (Deephaven = QuestDB).
 
 - [Documentation index](docs/README.md)
 - [Architecture, deployment and current validation](docs/CURRENT_STATUS.md)

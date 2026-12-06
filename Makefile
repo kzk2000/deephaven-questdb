@@ -46,7 +46,7 @@ build:
 build_with_drop:
 	@echo "Dropping QuestDB tables..."
 	@# views over trades / orderbooks first (init_questdb_tables.py recreates them)
-	@for v in orderbooks_1s perps_trades_10s spot_trades_10s; do \
+	@for v in orderbooks_1s perps_trades_10s; do \
 		curl -s "http://localhost:9000/exec?query=DROP%20MATERIALIZED%20VIEW%20IF%20EXISTS%20$$v" >/dev/null 2>&1 || true; \
 	done
 	@curl -s "http://localhost:9000/exec?query=DROP%20TABLE%20IF%20EXISTS%20orderbooks" >/dev/null 2>&1 || true

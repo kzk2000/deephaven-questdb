@@ -64,5 +64,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      # test_preview serves the built frontend (docker/portal/frontend/dist, gitignored).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.23.0"
+      - run: npm ci && npm run build
+        working-directory: docker/portal/frontend
       - run: pip install pydeephaven==43.1.0
       - run: python -m unittest discover -s docker/portal/test
