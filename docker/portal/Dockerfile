@@ -1,13 +1,13 @@
 # Multi-tenant entry point (portal.py + the Claude modules). pydeephaven runs Claude's code in a
 # user's Deephaven session; it must match the server version (deephaven-qdb:43.1).
-FROM node:24.23.0-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 AS frontend
+FROM node:26.13.1-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS frontend
 WORKDIR /frontend
 COPY frontend/package*.json ./
 RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
 RUN npm run build
 
-FROM node:24.23.0-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54 AS ide
+FROM node:26.13.1-alpine@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS ide
 RUN apk add --no-cache git
 WORKDIR /ide
 # Match the frontend bundled with deephaven-qdb:43.1 exactly.
@@ -19,7 +19,7 @@ COPY ide-patch/publish.patch /patch/publish.patch
 RUN git apply /patch/publish.patch && npm run build:necessary \
     && npm run build:packages && npm run build:app
 
-FROM python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+FROM python:3.15.2-slim@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e
 ARG PYDEEPHAVEN_VERSION=43.1.0
 # (pydeephaven up to 42.7 needed bitstring==4.3.1; 43.x no longer depends on it.)
 RUN pip install --no-cache-dir "pydeephaven==${PYDEEPHAVEN_VERSION}"
