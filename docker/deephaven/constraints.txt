@@ -2,8 +2,8 @@
 # tag pins everything else). Applied with `pip install -c`.
 # Regenerate deliberately with `make lock-deephaven`, then rebuild and run the tests.
 connectorx==0.4.6
-deephaven-plugin-tradingview-lightweight==0.0.1
+deephaven-plugin-tradingview-lightweight==0.1.0
 psycopg2-binary==2.9.13
 questdb==6.1.0
-SQLAlchemy==2.1.4
+SQLAlchemy==2.1.9
 typing_extensions==4.16.0
