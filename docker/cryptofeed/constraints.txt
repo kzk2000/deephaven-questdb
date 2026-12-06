@@ -14,7 +14,6 @@ msgspec==0.22.0
 multidict==6.9.1
 numpy==2.5.3
 order_book==1.1.0
-packaging==26.3  # wheel's dependency, used in build isolation of `pip install .`
 propcache==0.5.4
 pycares==5.1.0
 pycparser==3.11
