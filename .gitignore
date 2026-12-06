@@ -35,5 +35,3 @@ docker/portal/frontend/playwright-report/
 # make backup output
 backups/
 
-# Soak monitor output (scripts/soak_monitor.py)
-soak/

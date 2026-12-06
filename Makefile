@@ -215,7 +215,7 @@ test:
 # Python tests (unit + integration + simulation; needs the stack running for the latter two).
 # Tool and library versions are pinned so the result does not depend on what is latest today.
 pytest:
-	uvx --with numpy==2.5.3 --with questdb==6.1.0 --with pyarrow==26.0.0 pytest@9.1.1 docker/cryptofeed/tests -q
+	uvx --with numpy==2.5.3 --with questdb==6.1.0 --with pyarrow==26.0.0 --with PyYAML==6.0.3 pytest@9.1.1 docker/cryptofeed/tests -q
 
 # Health check of the running stack (exit 1 + one line per problem). Includes the :9010 push probe.
 # Thresholds: scripts/health_check.py --help; `make health ARGS="--json --set lag_p99_ms=80"`.
