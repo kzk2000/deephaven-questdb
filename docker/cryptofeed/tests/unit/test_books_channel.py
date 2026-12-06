@@ -131,6 +131,25 @@ class SinkErrors(unittest.TestCase):
         self.assertIsInstance(err, ValueError)
 
 
+class StatsSurfaceResent(unittest.TestCase):
+    def test_report_writes_discarded_and_resent(self):
+        q = FakeQuestDB()
+        q.books_client = NS(dropped=3, resent=7)
+        st = Stats("w", "all", 0, q)
+        st.channel("books")
+        st.report(10.0)
+        cols = q.rows[0][1]["columns"]
+        self.assertEqual((cols["discarded"], cols["resent"]), (3, 7))
+
+    def test_report_without_books_client_writes_none(self):
+        q = FakeQuestDB()
+        st = Stats("w", "all", 0, q)
+        st.channel("trades")
+        st.report(10.0)
+        cols = q.rows[0][1]["columns"]
+        self.assertIsNone(cols["resent"])
+
+
 class SupervisorSettings(unittest.TestCase):
     def test_books_writer_gets_the_plans_flush_and_stats_settings(self):
         cfg = {
