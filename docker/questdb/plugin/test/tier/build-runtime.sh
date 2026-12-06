@@ -16,10 +16,12 @@ mkdir -p "$T/ann/org/jetbrains/annotations" "$T/annc"
 for a in NotNull Nullable TestOnly; do
   echo "package org.jetbrains.annotations; public @interface $a { String value() default \"\"; }" > "$T/ann/org/jetbrains/annotations/$a.java"; done
 echo 'module org.jetbrains.annotations { exports org.jetbrains.annotations; }' > "$T/ann/module-info.java"
+# shellcheck disable=SC2046  # find output: source paths without spaces
 javac -d "$T/annc" $(find "$T/ann" -name '*.java')
 mkdir -p "$T/src" "$T/cls"
 ( cd "$T/q" && (git diff --name-only; git ls-files --others --exclude-standard) | sort -u | grep '\.java$' | grep -v module-info ) |
   while read -r f; do d="$T/src/${f#core/src/main/java/}"; mkdir -p "$(dirname "$d")"; cp "$T/q/$f" "$d"; done
+# shellcheck disable=SC2046  # find output: source paths without spaces
 javac --system "$STOCK" -p "$T/annc" --add-modules org.jetbrains.annotations --patch-module io.questdb="$T/src" \
   -implicit:none -nowarn -d "$T/cls" $(find "$T/src" -name '*.java')
 jimage extract --dir "$T/ext" --include 'regex:/io.questdb/.*' "$STOCK/lib/modules"

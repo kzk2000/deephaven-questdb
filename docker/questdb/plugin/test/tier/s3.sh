@@ -1,7 +1,8 @@
 #!/bin/bash
 # s3.sh reset|stop|start|unmount|mount -- rclone's S3 server (bucket "cold") + the read-only FUSE mount the nodes read
 source "$(dirname "$0")/env.sh"
-cd $W
+cd "$W" || exit 1
+# shellcheck disable=SC2046  # `kill` of an empty pid file must pass no argument
 stop_s3() { kill $(cat s3.pid 2>/dev/null) 2>/dev/null; sleep 0.5; }
 start_s3() {
   mkdir -p s3data/cold
@@ -9,7 +10,8 @@ start_s3() {
 mount_ro() {
   setsid rclone --config rclone.conf mount s3:cold mnt --read-only --vfs-cache-mode full --cache-dir vfscache \
     --dir-cache-time 5s > mount.log 2>&1 & echo $! > mount.pid
-  for i in $(seq 20); do mountpoint -q mnt && break; sleep 0.5; done; mountpoint mnt; }
+  for _ in $(seq 20); do mountpoint -q mnt && break; sleep 0.5; done; mountpoint mnt; }
+# shellcheck disable=SC2046  # as above
 unmount() { fusermount -u mnt 2>/dev/null || umount -l mnt 2>/dev/null; kill $(cat mount.pid 2>/dev/null) 2>/dev/null; sleep 0.5; }
 case $1 in
   stop) stop_s3;;

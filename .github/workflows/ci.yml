@@ -3,27 +3,34 @@ name: ci
 on:
   push:
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# A newer push to the same ref supersedes the run in progress.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   ruff:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
       # Paths that are clean today. Not covered: docker/questdb/plugin/test/tier/* (pre-existing
-      # ruff errors), the plugin test scripts under docker/{questdb,deephaven}/plugin/test, and
-      # data/deephaven/notebooks/examples.
+      # ruff errors) and the plugin test scripts under docker/{questdb,deephaven}/plugin/test.
       - run: |
-          paths="docker/cryptofeed docker/portal data/deephaven/notebooks/lib scripts"
+          paths="docker/cryptofeed docker/portal data/deephaven/notebooks docker/deephaven/app.d scripts"
           uvx ruff@0.17.0 format --check $paths
           uvx ruff@0.17.0 check $paths
 
   cryptofeed-py313:
+    timeout-minutes: 15
     # cryptofeed 3.x needs Python 3.13. No QuestDB: tests/unit mocks the SDK (the integration
-    # and simulation suites need a server and run locally with `make pytest`). With cryptofeed
+    # and simulation suites run in the questdb-integration job). With cryptofeed
     # installed the Binance/Bybit/Coinbase subclass tests run instead of skipping.
     runs-on: ubuntu-latest
     steps:
@@ -31,12 +38,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: docker/cryptofeed/constraints.txt
       - run: |
           pip install -r docker/cryptofeed/requirements.txt -c docker/cryptofeed/constraints.txt
           pip install pytest==9.1.1 pyarrow==26.0.0
       - run: python -m pytest docker/cryptofeed/tests/unit -q -rs
 
   notebook-lib-py312:
+    timeout-minutes: 15
     # Deephaven's notebook libraries run on its Python (3.12 floor; 43.1 ships 3.14). These
     # unit tests need no cryptofeed.
     runs-on: ubuntu-latest
@@ -58,6 +68,7 @@ jobs:
           docker/cryptofeed/tests/unit/test_subscribe.py
 
   portal:
+    timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -68,7 +79,169 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24.23.0"
+          cache: npm
+          cache-dependency-path: docker/portal/frontend/package-lock.json
       - run: npm ci && npm run build
         working-directory: docker/portal/frontend
       - run: pip install pydeephaven==43.1.0
       - run: python -m unittest discover -s docker/portal/test
+
+  static:
+    # Cheap linters: workflow syntax, shell scripts, Dockerfiles, compose files.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      # dummy values for the `${VAR:?...}` entries of docker-compose.tenants.yml (docker/portal/setup.sh
+      # writes the real ones into .env)
+      PORTAL_PROXY_SECRET: ci
+      PORTAL_SECRET: ci
+      QDB_JWT_SECRET: ci
+      QDB_ADMIN_PASSWORD: ci
+      CRYPTOFEED_TOKEN: ci
+      QDB_OIDC_CLIENT_SECRET: ci
+      OAUTH2_PROXY_COOKIE_SECRET: ci
+      KEYCLOAK_ADMIN_PASSWORD: ci
+      KEYCLOAK_DB_PASSWORD: ci
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
+      - name: actionlint
+        run: uvx --from actionlint-py actionlint
+      - name: shellcheck (warnings and errors)
+        # Info-level notes (unquoted variables in the test-bed scripts) are not enforced.
+        run: uvx --from shellcheck-py shellcheck -x -S warning $(git ls-files '*.sh')
+      - name: hadolint
+        # Ignored rules and why: .hadolint.yaml
+        run: |
+          for f in docker/*/Dockerfile; do
+            echo "== $f"
+            docker run --rm -i -v "$PWD/.hadolint.yaml:/.config/hadolint.yaml:ro" \
+              hadolint/hadolint@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d \
+              hadolint --failure-threshold warning - < "$f"
+          done
+      - name: docker compose config
+        run: |
+          docker compose -f docker-compose.yml config -q
+          docker compose -f docker-compose.yml -f docker-compose.cold.yml config -q
+          docker compose -f docker-compose.yml -f docker-compose.tenants.yml config -q
+          docker compose -f docker-compose.yml -f docker-compose.tenants.yml \
+            --profile keycloak --profile shared-dh config -q
+
+  pip-audit:
+    # Known vulnerabilities in the pinned dependency sets. Report only: a new advisory must not
+    # turn unrelated pull requests red (dependabot proposes the bumps).
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
+      - run: |
+          status=0
+          for f in docker/cryptofeed/constraints.txt docker/deephaven/constraints.txt; do
+            echo "== $f"
+            uvx pip-audit -r "$f" --no-deps --disable-pip || status=1
+          done
+          exit $status
+
+  docker-build:
+    # Builds every image from its Dockerfile, as docker-compose does, without running it. Catches
+    # a Java plugin compile error (both plugins compile inside the builds), a QuestDB patch that no
+    # longer applies, the cryptofeed version guard of src/coinbase.py, a changed jar / base image
+    # digest and a failing portal npm build. Heavy (the QuestDB image builds QuestDB from source),
+    # so only for pull requests, master and manual runs.
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {image: questdb, context: docker/questdb}
+          - {image: deephaven, context: docker/deephaven}
+          - {image: cryptofeed, context: docker/cryptofeed}
+          - {image: portal, context: docker/portal}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Free disk space
+        # The QuestDB build (Maven, web console, jlink) plus the Deephaven base image need more than
+        # the ~14 GB a hosted runner has free.
+        if: matrix.image == 'questdb' || matrix.image == 'deephaven'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force > /dev/null
+          df -h /
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          push: false
+          tags: ci/${{ matrix.image }}:test
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,scope=${{ matrix.image }},mode=max
+
+  questdb-integration:
+    # The cryptofeed integration and simulation suites and the QuestDB plugin's own checks against
+    # a real QuestDB: the plugin image with QUESTDB_FLAVOR=stock (released QuestDB + the qdb.pubsub /
+    # qdb.acl plugin compiled against it; the patched source build is covered by docker-build).
+    # No exchange connection is needed: the tests write to throwaway test_* tables.
+    # Not run here: hub_multiwal.py (asserts push latency, timing sensitive on shared runners) and
+    # snapshot_limit.py (3M rows, needs the container's logs and more memory).
+    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      QDB_IMAGE: ci/questdb-stock:test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: docker/questdb
+          build-args: QUESTDB_FLAVOR=stock
+          load: true
+          tags: ${{ env.QDB_IMAGE }}
+          cache-from: type=gha,scope=questdb-stock
+          cache-to: type=gha,scope=questdb-stock,mode=max
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: docker/cryptofeed/constraints.txt
+      - run: |
+          pip install -r docker/cryptofeed/requirements.txt -c docker/cryptofeed/constraints.txt
+          pip install pytest==9.1.1 pyarrow==26.0.0
+      - name: Start QuestDB (plugin image) and create the tables
+        run: |
+          docker run -d --name qdb -p 9000:9000 -p 9009:9009 -p 9010:9010 \
+            -e QDB_TELEMETRY_ENABLED=false "$QDB_IMAGE"
+          for _ in $(seq 60); do curl -sf "http://localhost:9000/exec?query=select%201" > /dev/null && break; sleep 1; done
+          curl -sf "http://localhost:9000/exec?query=select%201"
+          cd docker/cryptofeed/src
+          python -c "import init_questdb_tables as i; i.init_tables('localhost')"
+      - name: cryptofeed integration and simulation tests
+        run: python -m pytest docker/cryptofeed/tests/integration docker/cryptofeed/tests/simulation -q -rs
+      - name: qdb.pubsub checks
+        env:
+          QDB_HTTP: http://127.0.0.1:9000
+          QDB_PUBSUB: 127.0.0.1:9010
+        run: python docker/questdb/plugin/test/pubsub_checks.py
+      - name: qdb.acl checks (second container with access control)
+        env:
+          QDB_HTTP: http://127.0.0.1:19000
+          QDB_PUBSUB: 127.0.0.1:19010
+          ACL_FILE: ${{ runner.temp }}/acl/acl.conf
+          ACL_SECRET: acl-test-secret-0123456789abcdef
+        run: |
+          mkdir -p "${{ runner.temp }}/acl" && : > "$ACL_FILE" && chmod 666 "$ACL_FILE"
+          docker run -d --name qdb-acl -p 127.0.0.1:19000:9000 -p 127.0.0.1:19010:9010 \
+            -v "${{ runner.temp }}/acl:/acl" -e QDB_ACL_JWT_HS256_SECRET="$ACL_SECRET" \
+            -e QDB_ACL_GRANTS_FILE=/acl/acl.conf -e QDB_HTTP_USER=admin -e QDB_HTTP_PASSWORD=quest \
+            -e QDB_TELEMETRY_ENABLED=false "$QDB_IMAGE"
+          for _ in $(seq 60); do curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19000/ | grep -qE '^(200|401)$' && break; sleep 1; done
+          python docker/questdb/plugin/test/acl_checks.py
+      - name: QuestDB logs on failure
+        if: failure()
+        run: |
+          docker logs --tail 200 qdb || true
+          docker logs --tail 200 qdb-acl || true

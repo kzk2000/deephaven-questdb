@@ -7,7 +7,7 @@ ENV IS_DOCKER=True
 # isolation of `pip install .` below via PIP_CONSTRAINT)
 COPY requirements.txt constraints.txt /
 ENV PIP_CONSTRAINT=/constraints.txt
-RUN pip3 install -r /requirements.txt
+RUN pip3 install --no-cache-dir -r /requirements.txt
 
 # local hack to avoid auth requirements by using the public Coinbase Exchange feed
 # (src/coinbase.py is ported to cryptofeed 3.0.1; refuse to override a different version)
@@ -20,7 +20,7 @@ COPY setup.py /cryptofeed/setup.py
 COPY src/ /cryptofeed/src
 
 WORKDIR /cryptofeed
-RUN pip3 install .
+RUN pip3 install --no-cache-dir .
 
 # What to subscribe to (mounted over by docker-compose so edits need no rebuild)
 COPY feeds.yaml /cryptofeed/feeds.yaml

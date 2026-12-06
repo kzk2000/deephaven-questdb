@@ -38,6 +38,7 @@ uvx pytest docker/cryptofeed/tests/unit/test_writer.py -v   # one file (needs nu
 
 Integration and simulation tests need QuestDB: `docker compose up -d questdb` (`make test` also
 checks it). A `Connection refused` means QuestDB is not up yet (wait for its healthcheck).
+`QUESTDB_TEST_HOST` / `QUESTDB_TEST_PORT` point them at a disposable QuestDB instead (REST and QWP share the port); CI runs them that way against the plugin image.
 
 ## Writing tests
 

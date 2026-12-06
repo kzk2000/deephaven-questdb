@@ -56,6 +56,7 @@ FROM ${JDK_IMAGE} AS build
 # /app is QuestDB's jlinked runtime (io.questdb is a system module there): compile against it
 COPY --from=questdb /app /questdb-runtime
 COPY plugin/src /src
+# hadolint ignore=SC2046
 RUN javac --system /questdb-runtime -nowarn -d /classes $(find /src/main/java -name '*.java') \
  && jar --create --file /questdb-pubsub.jar --main-class qdb.pubsub.PubSubServerMain -C /classes .
 

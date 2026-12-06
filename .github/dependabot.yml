@@ -1,0 +1,45 @@
+# Weekly update PRs, grouped per ecosystem to keep the noise down. Digest-pinned base images
+# (tag@sha256) are bumped together with their tag. Pins that must move together with code are
+# ignored here and bumped by hand (CLAUDE.md "Upgrading QuestDB or Deephaven"): cryptofeed
+# (src/coinbase.py is ported to one release), pydeephaven (equals the Deephaven server version).
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: {interval: weekly}
+    groups:
+      actions: {patterns: ["*"]}
+
+  - package-ecosystem: pip
+    directory: /docker/cryptofeed
+    schedule: {interval: weekly}
+    ignore:
+      - dependency-name: cryptofeed
+    groups:
+      cryptofeed-python: {patterns: ["*"]}
+
+  - package-ecosystem: pip
+    directory: /docker/deephaven
+    schedule: {interval: weekly}
+    groups:
+      deephaven-python: {patterns: ["*"]}
+
+  - package-ecosystem: npm
+    directory: /docker/portal/frontend
+    schedule: {interval: weekly}
+    groups:
+      portal-frontend: {patterns: ["*"]}
+
+  - package-ecosystem: docker
+    directories:
+      - /docker/cryptofeed
+      - /docker/deephaven
+      - /docker/portal
+      - /docker/questdb
+    schedule: {interval: weekly}
+    ignore:
+      # the Java version follows the Deephaven / QuestDB images (runbook step 1)
+      - dependency-name: eclipse-temurin
+        update-types: ["version-update:semver-major"]
+    groups:
+      base-images: {patterns: ["*"]}

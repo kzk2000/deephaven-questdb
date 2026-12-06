@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from ..conftest import TEST_HOST, TEST_PORT
+
 # Add src directory to path
 src_path = Path(__file__).parent.parent.parent / "src"
 sys.path.insert(0, str(src_path))
@@ -81,7 +83,7 @@ def test_init_script_is_idempotent_and_leaves_contract_columns(writer):
             time.sleep(0.1)
 
     for _ in range(2):
-        init.ensure_trades_table("localhost", 9000, table=table)
+        init.ensure_trades_table(TEST_HOST, TEST_PORT, table=table)
         applied()
     columns = {
         row[0]: row[1]
@@ -101,7 +103,7 @@ def test_init_script_is_idempotent_and_leaves_contract_columns(writer):
     )["dataset"][0][0]
     applied()
     before = version()
-    init.ensure_trades_table("localhost", 9000, table=table)
+    init.ensure_trades_table(TEST_HOST, TEST_PORT, table=table)
     applied()
     assert version() == before
 
@@ -113,7 +115,7 @@ def test_materialized_view_ttl_is_set_once(writer):
 
     table = writer.trades_table
     view = f"{table}_mv"
-    init.ensure_trades_table("localhost", 9000, table=table)
+    init.ensure_trades_table(TEST_HOST, TEST_PORT, table=table)
     try:
         r = writer.execute_sql(
             f"CREATE MATERIALIZED VIEW IF NOT EXISTS {view} AS "
@@ -121,7 +123,7 @@ def test_materialized_view_ttl_is_set_once(writer):
         )
         assert r and "error" not in r, r
         sql = f"ALTER MATERIALIZED VIEW {view} SET TTL 3 DAYS"
-        assert init.ensure_ttl("localhost", 9000, sql).get("unchanged") is not True
+        assert init.ensure_ttl(TEST_HOST, TEST_PORT, sql).get("unchanged") is not True
         for _ in range(100):  # tables() shows the applied state
             row = writer.execute_sql(
                 f"SELECT ttlValue, ttlUnit FROM tables() WHERE table_name = '{view}'"
@@ -130,7 +132,7 @@ def test_materialized_view_ttl_is_set_once(writer):
                 break
             time.sleep(0.1)
         assert row == [[3, "DAY"]]
-        assert init.ensure_ttl("localhost", 9000, sql).get("unchanged") is True
+        assert init.ensure_ttl(TEST_HOST, TEST_PORT, sql).get("unchanged") is True
     finally:
         writer.execute_sql(f"DROP MATERIALIZED VIEW IF EXISTS {view}")
 

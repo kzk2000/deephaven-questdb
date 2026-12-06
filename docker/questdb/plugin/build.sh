@@ -9,6 +9,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 OUT="$HERE/target"
 rm -rf "$OUT" && mkdir -p "$OUT/classes"
 if [ -d "$QDB" ]; then SRCPATH=(--system "$QDB"); else SRCPATH=(--release 25 -p "$QDB"); fi
+# shellcheck disable=SC2046  # find output: source paths without spaces
 javac "${SRCPATH[@]}" -nowarn -d "$OUT/classes" $(find "$HERE/src/main/java" -name '*.java')
 jar --create --file "$OUT/questdb-pubsub.jar" --main-class qdb.pubsub.PubSubServerMain -C "$OUT/classes" .
 echo "built $OUT/questdb-pubsub.jar"

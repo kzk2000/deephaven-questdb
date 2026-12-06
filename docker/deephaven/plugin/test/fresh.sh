@@ -10,5 +10,5 @@ q() { curl -s -G "$QDB_HTTP/exec" --data-urlencode "query=$1" >/dev/null; }
 q "drop table trades_dh"; q "create table trades_dh (timestamp timestamp_ns, exchange symbol, symbol symbol, trade_id varchar, side symbol, size double, price double) timestamp(timestamp) partition by HOUR WAL dedup upsert keys(timestamp, exchange, symbol, trade_id)"
 LOG=$QDB_WORK/dh1.log
 rm -f "$LOG"; (setsid nohup "$(dirname "$0")"/run_dh.sh $1 $2 "$LOG" < /dev/null &)
-for i in $(seq 1 120); do grep -qE "QDB-LATENCY-READY|Caused by" "$LOG" 2>/dev/null && break; sleep 1; done
+for _ in $(seq 1 120); do grep -qE "QDB-LATENCY-READY|Caused by" "$LOG" 2>/dev/null && break; sleep 1; done
 grep -E "QDB-LATENCY-READY|Caused by" "$LOG" | cut -c1-120

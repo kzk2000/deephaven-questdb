@@ -18,6 +18,7 @@ export QDB_PUBSUB_PORT=$S QDB_TIER_ENABLED=true QDB_TIER_NODE=$N QDB_TIER_S3_END
   QDB_TIER_MOUNT=$W/mnt QDB_TIER_INTERVAL_SECONDS=3600 QDB_TIER_START_DELAY_SECONDS=3600 QDB_TIER_SEAL_SECONDS=2 \
   QDB_TIER_LEASE_SECONDS=30 QDB_TIER_GC_GRACE_SECONDS=5 QDB_STORAGE_POLICY_CHECK_INTERVAL=2000 \
   QDB_STORAGE_POLICY_RETRY_INTERVAL=1000 QDB_CAIRO_PARTITION_ENCODER_PARQUET_ROW_GROUP_SIZE=500
+# shellcheck disable=SC2163  # "$kv" is a NAME=value pair on purpose
 for kv in "$@"; do export "$kv"; done
 exec $QDB_RT/bin/java -ea -Dnoebug -XX:+UseParallelGC --sun-misc-unsafe-memory-access=allow \
  --enable-native-access=io.questdb --add-opens=java.base/java.lang=io.questdb --add-opens=java.base/java.lang.reflect=io.questdb \

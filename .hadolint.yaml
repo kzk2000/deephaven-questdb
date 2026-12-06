@@ -1,0 +1,10 @@
+# hadolint (CI job `static`). Base images are pinned by digest; distro packages are not pinned
+# on purpose (the rebuilds are reproducible through the base digest, and Debian/Alpine/Fedora
+# drop old package versions from their mirrors, which breaks pinned builds).
+ignored:
+  - DL3008  # apt-get install: pin versions
+  - DL3018  # apk add: pin versions
+  - DL3041  # microdnf/dnf install: pin versions
+  - DL3006  # FROM questdb-${QUESTDB_FLAVOR}: a build stage name chosen by an ARG
+  - DL4006  # RUN with a pipe: the pipes end in grep -q / are covered by the following checks
+  - DL3025  # HEALTHCHECK CMD python3 -c '...': shell form needed for the quoting

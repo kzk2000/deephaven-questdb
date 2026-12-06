@@ -16,7 +16,7 @@ if [ "${QDB_TIER_ENABLED:-false}" = "true" ] && [ "${QDB_TIER_MOUNT_MODE:-rclone
   export RCLONE_S3_SECRET_ACCESS_KEY; RCLONE_S3_SECRET_ACCESS_KEY=$(secret QDB_TIER_S3_SECRET_KEY)
   BUCKET=${QDB_TIER_S3_BUCKET:?QDB_TIER_S3_BUCKET is required}
   if [ "${QDB_TIER_CREATE_BUCKET:-false}" = "true" ]; then
-    for i in $(seq 30); do rclone mkdir ":s3:$BUCKET" && break; echo "tier: waiting for $RCLONE_S3_ENDPOINT"; sleep 2; done
+    for _ in $(seq 30); do rclone mkdir ":s3:$BUCKET" && break; echo "tier: waiting for $RCLONE_S3_ENDPOINT"; sleep 2; done
   fi
   CACHE=${QDB_TIER_CACHE_DIR:-/var/cache/qdb-tier}
   mkdir -p "$MNT" "$CACHE"
@@ -27,7 +27,7 @@ if [ "${QDB_TIER_ENABLED:-false}" = "true" ] && [ "${QDB_TIER_MOUNT_MODE:-rclone
     --vfs-cache-max-age "${QDB_TIER_CACHE_MAX_AGE:-720h}" \
     --cache-dir "$CACHE/vfs" --dir-cache-time 10s \
     --log-file "$CACHE/mount.log" --log-level NOTICE
-  for i in $(seq 60); do mountpoint -q "$MNT" && break; sleep 0.5; done
+  for _ in $(seq 60); do mountpoint -q "$MNT" && break; sleep 0.5; done
   mountpoint -q "$MNT" || { echo "tier: could not mount $BUCKET at $MNT (see $CACHE/mount.log)"; exit 1; }
   echo "tier: $BUCKET mounted read-only at $MNT"
 fi

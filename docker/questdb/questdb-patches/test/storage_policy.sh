@@ -18,11 +18,11 @@ ko() { echo "FAIL  $1 :: $2"; FAIL=$((FAIL+1)); }
 val() { Q "$1" | tail -1; }
 expect() { local got; got=$(val "$2"); [ "$got" == "$3" ] && ok "$1" || ko "$1" "got [$got] want [$3]"; }
 # like expect, but polls up to 10 s (status counters for WAL tables lag the conversion by one job pass)
-expect_soon() { local got; for i in $(seq 20); do got=$(val "$2"); [ "$got" == "$3" ] && break; sleep 0.5; done
+expect_soon() { local got; for _ in $(seq 20); do got=$(val "$2"); [ "$got" == "$3" ] && break; sleep 0.5; done
   [ "$got" == "$3" ] && ok "$1" || ko "$1" "got [$got] want [$3]"; }
 expect_err() { local got; got=$(Q "$2"); echo "$got" | grep -q "ERROR: .*$3" && ok "$1" || ko "$1" "$got"; }
 wait_parquet() { # table, expected parquet partition count, timeout s
-  for i in $(seq 1 $3); do [ "$(val "select count() from table_partitions('$1') where isParquet")" == "$2" ] && return 0; sleep 1; done; return 1; }
+  for _ in $(seq 1 $3); do [ "$(val "select count() from table_partitions('$1') where isParquet")" == "$2" ] && return 0; sleep 1; done; return 1; }
 csv() { curl -sG "${AUTH[@]}" "$URL/exp" --data-urlencode "query=select * from $1 order by ts, k" | sha256sum | cut -c1-16; }
 
 for t in t_wal t_nonwal t_ctas t_ren t_ren2 t_drop t_dis t_types; do Q "drop table if exists $t" >/dev/null; done
