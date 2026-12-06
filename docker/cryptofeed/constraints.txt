@@ -20,9 +20,7 @@ pycares==5.1.0
 pycparser==3.11
 PyYAML==6.0.3
 questdb==6.1.0
-setuptools==84.0.0  # build backend for `pip install .` (build isolation)
 uvloop==0.23.0
 websockets==17.2
-wheel==0.48.0  # build helper for `pip install .`
 yarl==1.25.1
 zstandard==0.25.0

@@ -209,7 +209,7 @@ pytest:
 # Regenerate the pinned dependency sets. Deliberate upgrades only: review the diff, rebuild, run tests.
 lock-cryptofeed:
 	docker run --rm -v "$(CURDIR)/docker/cryptofeed/requirements.txt:/r.txt:ro" python:3.13.16-bookworm \
-		sh -c "pip install -q -r /r.txt setuptools wheel && pip freeze --exclude-editable | grep -v '^src'" \
+		sh -c "pip install -q -r /r.txt && pip freeze --exclude-editable" \
 		> docker/cryptofeed/constraints.txt.new && mv docker/cryptofeed/constraints.txt.new docker/cryptofeed/constraints.txt
 	@echo "Updated docker/cryptofeed/constraints.txt (re-add the header comment if you want it back)"
 
