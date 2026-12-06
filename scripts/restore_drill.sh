@@ -11,7 +11,7 @@ BACKUP=${1:?usage: restore_drill.sh backups/questdb-<ts>.tar[.gz]}
 test -f "$BACKUP" || { echo "no such file: $BACKUP"; exit 2; }
 DIR=${DRILL_DIR:-/tmp/qdb-restore-drill}; NAME=${DRILL_NAME:-qdb-restore-drill}
 B=${DRILL_PORT_BASE:-39000}; IMG=${QDB_IMAGE:-questdb-pubsub:10.2.0}
-case "$BACKUP" in *.gz) unpack="gzip -dc";; *) unpack=cat;; esac
+case "$BACKUP" in *.gz) unpack="gzip -dc";; *) unpack="cat";; esac
 cleanup() {
   if [ "${DRILL_KEEP:-0}" != 1 ]; then
     docker rm -f "$NAME" >/dev/null 2>&1 || true
@@ -33,7 +33,7 @@ docker run -d --name "$NAME" -v "$DIR":/var/lib/questdb \
   -e QDB_TELEMETRY_ENABLED=false -e QDB_TELEMETRY_DISABLE_COMPLETELY=true \
   -e QDB_LOG_SQL_QUERY_PROGRESS_EXE=false -e QDB_LOG_W_STDOUT_LEVEL=ERROR \
   "$IMG" >/dev/null
-for i in $(seq 1 180); do
+for _ in $(seq 1 180); do
   curl -fsS -G "localhost:$B/exec" --data-urlencode "query=select 1" >/dev/null 2>&1 && break
   sleep 2
 done
