@@ -2,6 +2,7 @@
 Shared pytest fixtures for QuestDB writer tests
 """
 
+import os
 import sys
 import urllib.parse
 import urllib.request
@@ -19,18 +20,23 @@ from collections import OrderedDict
 
 from questdb_writer import QuestDBWriter
 
+# QUESTDB_TEST_HOST / QUESTDB_TEST_PORT point the integration suites at a disposable QuestDB
+# (REST + QWP share one port); the defaults are the local stack.
+TEST_HOST = os.environ.get("QUESTDB_TEST_HOST", "localhost")
+TEST_PORT = int(os.environ.get("QUESTDB_TEST_PORT", "9000"))
+
 
 @pytest.fixture
 def questdb_host():
     """QuestDB host for testing"""
-    return "localhost"
+    return TEST_HOST
 
 
 def _drop_table(host, table):
     """Best-effort DROP TABLE through the REST API."""
     params = urllib.parse.urlencode({"query": f"DROP TABLE IF EXISTS {table}"})
     try:
-        urllib.request.urlopen(f"http://{host}:9000/exec?{params}", timeout=10).read()
+        urllib.request.urlopen(f"http://{host}:{TEST_PORT}/exec?{params}", timeout=10).read()
     except Exception:
         pass
 
@@ -62,6 +68,8 @@ def writer(questdb_host):
     suffix = uuid.uuid4().hex[:8]
     w = QuestDBWriter(
         host=questdb_host,
+        ilp_port=TEST_PORT,
+        http_port=TEST_PORT,
         verbose=False,
         trades_table=f"test_trades_{suffix}",
         orderbooks_table=f"test_orderbooks_{suffix}",

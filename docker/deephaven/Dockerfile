@@ -24,6 +24,7 @@ ARG QDB_CLIENT_SHA256
 ADD --checksum=sha256:${QDB_CLIENT_SHA256} https://repo1.maven.org/maven2/org/questdb/questdb-client/${QDB_CLIENT_VERSION}/questdb-client-${QDB_CLIENT_VERSION}.jar /qdb/questdb-client.jar
 COPY --from=deephaven /dhlib /dhlib
 COPY plugin/src /src
+# hadolint ignore=SC2046
 RUN javac --release 25 -nowarn -cp "/dhlib/*:/qdb/questdb-client.jar" -d /classes $(find /src/main/java -name '*.java') \
  && jar --create --file /qdb/qdb-deephaven.jar -C /classes .
 

@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # shared settings for the cold-storage test bed (sourced by the scripts here)
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 export W=${TIER_TEST_DIR:-/tmp/qdb-tier-test}            # nodes, S3 data, mount, cache

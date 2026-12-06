@@ -177,6 +177,7 @@ VENUES: Dict[str, Venue] = {
             "SOL-USDT-PERP",  # linear only; ctVal from the instrument list
         ),
         okx_specs,
+        feed_factory="okx_ws:okx_feed_class",  # port 443: cryptofeed's 8443 is being retired
     ),
     "binance_futures": Venue(
         "binance_futures",
