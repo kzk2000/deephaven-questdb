@@ -1,12 +1,20 @@
 """
-Initialize QuestDB tables with proper TTL settings at startup.
-This script should be run before starting cryptofeed to ensure tables exist with correct configuration.
+Create or bring up to date every QuestDB table and view the stack uses (trades, orderbooks, bbo,
+perps_liquidity, ingest_stats and the materialized views), with TTLs. Idempotent; run by the
+supervisor (src/ingest/supervisor.py) before the feeds start:  python src/init_questdb_tables.py [host]
 """
 
+import os
+import re
 import sys
 import time
 
-import perps
+import liquidity
+
+# Retention: every table and materialized view without a policy of its own keeps 3 days (QuestDB
+# drops older hourly partitions). Own policies: orderbooks 1 HOURS (orderbooks_1s keeps the
+# downsampled history), bbo 1 DAYS, perps_trades_10s 2 DAYS, ingest_stats 30 DAYS.
+RETENTION = os.environ.get("QUESTDB_RETENTION", "3 DAYS")
 
 # Idempotent trades: a replayed trade (Coinbase re-sends its last match on every subscribe, a
 # restart or a QWP reconnect replay) overwrites itself instead of adding a row. The trade id
@@ -37,8 +45,8 @@ def _liquidity_ddl():
         "symbol SYMBOL CAPACITY 256 CACHE",
         "contract_type SYMBOL CAPACITY 16 CACHE",
     ]
-    columns += [f"{name} LONG" for name in perps.LIQUIDITY_LONG_COLUMNS]
-    columns += [f"{name} DOUBLE" for name in perps.LIQUIDITY_DOUBLE_COLUMNS]
+    columns += [f"{name} LONG" for name in liquidity.LIQUIDITY_LONG_COLUMNS]
+    columns += [f"{name} DOUBLE" for name in liquidity.LIQUIDITY_DOUBLE_COLUMNS]
     body = ",\n        ".join(columns)
     return (
         f"CREATE TABLE IF NOT EXISTS perps_liquidity (\n        {body}\n"
@@ -49,7 +57,9 @@ def _liquidity_ddl():
 def _liquidity_1m_view_ddl():
     """1-minute averages of every liquidity metric; reach is the worst (minimum) coverage."""
     avg = [
-        f"avg({c}) AS {c}" for c in perps.LIQUIDITY_DOUBLE_COLUMNS if not c.endswith("reach_bps")
+        f"avg({c}) AS {c}"
+        for c in liquidity.LIQUIDITY_DOUBLE_COLUMNS
+        if not c.endswith("reach_bps")
     ]
     reach = [f"min({c}) AS {c}" for c in ("bid_reach_bps", "ask_reach_bps")]
     spread = ["min(spread_bps) AS spread_bps_min", "max(spread_bps) AS spread_bps_max"]
@@ -57,12 +67,13 @@ def _liquidity_1m_view_ddl():
     return (
         "CREATE MATERIALIZED VIEW IF NOT EXISTS perps_liquidity_1m AS (\n"
         f"    SELECT timestamp, exchange, symbol,\n        {select}\n"
-        "    FROM perps_liquidity\n    SAMPLE BY 1m\n) PARTITION BY HOUR"
+        f"    FROM perps_liquidity\n    SAMPLE BY 1m\n) PARTITION BY HOUR TTL {RETENTION}"
     )
 
 
 PERPS_LIQUIDITY_DDL = _liquidity_ddl()
-PERPS_LIQUIDITY_TTL_SQL = "ALTER TABLE perps_liquidity SET TTL 3 DAYS"
+PERPS_LIQUIDITY_TTL_SQL = f"ALTER TABLE perps_liquidity SET TTL {RETENTION}"
+PERPS_LIQUIDITY_1M_TTL_SQL = f"ALTER MATERIALIZED VIEW perps_liquidity_1m SET TTL {RETENTION}"
 PERPS_LIQUIDITY_1M_DDL = _liquidity_1m_view_ddl()
 
 
@@ -85,24 +96,249 @@ def _perps_trades_view_ddl(name, interval):
 
 
 # 10 s buckets: the dashboard's rolling 1m/5m/15m volume windows and its price/volume series
-# are sums over these, so the browser never touches raw trades
+# are sums over these. Refreshed per closed bucket (ensure_period_refresh); the dashboard adds
+# the newest three buckets from raw trades, so the browser never holds raw trades
 PERPS_TRADES_10S_DDL = _perps_trades_view_ddl("perps_trades_10s", "10s")
 PERPS_TRADES_10S_TTL_SQL = "ALTER MATERIALIZED VIEW perps_trades_10s SET TTL 2 DAYS"
 
-# Spot reference prices / volume in the same 10 s buckets (premium of perps vs spot)
-SPOT_TRADES_10S_DDL = """
-    CREATE MATERIALIZED VIEW IF NOT EXISTS spot_trades_10s AS (
-    SELECT timestamp, exchange, symbol,
-        last(price) AS close,
-        sum(size) AS volume_base,
-        sum(notional_usd) AS notional_usd,
-        count() AS trades
-    FROM trades
-    WHERE contract_type = 'spot'
-    SAMPLE BY 10s
-    ) PARTITION BY HOUR
-"""
-SPOT_TRADES_10S_TTL_SQL = "ALTER MATERIALIZED VIEW spot_trades_10s SET TTL 2 DAYS"
+
+# ---------------------------------------------------------------------------------------------
+# Idempotent changes. Every ALTER (also a no-op SET TTL, DEDUP ENABLE, ADD COLUMN IF NOT EXISTS)
+# bumps the table's metadata version, which ends every push subscription on it (qdb.pubsub) and
+# makes live readers resnapshot. init runs at each container start and in the test suite, so it
+# reads the current state first and only alters what actually differs.
+# ---------------------------------------------------------------------------------------------
+
+_TTL_RE = re.compile(
+    r"^ALTER\s+(TABLE|MATERIALIZED\s+VIEW)\s+(\w+)\s+SET\s+TTL\s+(\d+)\s+(HOUR|DAY|WEEK|MONTH|YEAR)S?$",
+    re.IGNORECASE,
+)
+
+
+def parse_ttl_sql(sql):
+    """'ALTER TABLE t SET TTL 3 DAYS' -> ('t', 3, 'DAY'), or None."""
+    m = _TTL_RE.match(sql.strip().rstrip(";"))
+    return (m.group(2), int(m.group(3)), m.group(4).upper()) if m else None
+
+
+def ttl_differs(current, value, unit):
+    """current: (ttlValue, ttlUnit) from tables(), or None when unknown (then alter)."""
+    return current is None or (current[0], str(current[1]).upper().rstrip("S")) != (value, unit)
+
+
+def missing_columns(existing, wanted):
+    """wanted: (name, type) pairs; existing: iterable of column names."""
+    have = set(existing)
+    return [(name, typ) for name, typ in wanted if name not in have]
+
+
+def dedup_differs(table_columns_rows, keys):
+    """table_columns_rows: (column, upsertKey) pairs; True unless the key set equals `keys`."""
+    return {c for c, k in table_columns_rows if k} != set(keys)
+
+
+def _rows(host, http_port, sql):
+    res = execute_sql(host, http_port, sql)
+    return (res or {}).get("dataset") if res and "error" not in res else None
+
+
+def wait_applied(host, http_port, table, timeout=10.0):
+    """Block until the WAL has applied every transaction of `table` (writerTxn == sequencerTxn).
+
+    table_columns() and tables() show the *applied* state, so reading them right after an
+    ALTER (also one from an earlier run) would make us ALTER again for nothing, and every
+    ALTER ends the push subscriptions on the table. Returns False when it did not settle."""
+    deadline = time.monotonic() + timeout
+    while True:
+        rows = _rows(
+            host,
+            http_port,
+            f"SELECT writerTxn, sequencerTxn FROM wal_tables() WHERE name = '{table}'",
+        )
+        if not rows or rows[0][0] == rows[0][1]:  # unknown / not a WAL table: nothing to wait for
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.1)
+
+
+def ensure_ttl(host, http_port, sql):
+    """Run an ALTER ... SET TTL statement only if the table's TTL differs. Returns a result dict."""
+    parsed = parse_ttl_sql(sql)
+    if parsed is None:
+        return execute_sql(host, http_port, sql)
+    table, value, unit = parsed
+    wait_applied(host, http_port, table)
+    rows = _rows(
+        host, http_port, f"SELECT ttlValue, ttlUnit FROM tables() WHERE table_name = '{table}'"
+    )
+    current = tuple(rows[0]) if rows else None
+    if not ttl_differs(current, value, unit):
+        return {"ddl": "OK", "unchanged": True}
+    return execute_sql(host, http_port, sql)
+
+
+# View -> (period seconds, delay seconds). A period view writes a bucket when its period has closed
+# and `delay` has passed; the delay keeps it from writing a bucket that stragglers would reopen
+# (without one ~1% of the seconds of orderbooks_1s lacked their last few rows: commits land up to
+# ~100 ms after the row's timestamp). A row committed LATER than that is still merged: QuestDB 10.2.0
+# (throwaway container, checked) re-refreshes the closed bucket within seconds of the commit, also
+# for a bucket minutes old and a row that arrives out of order (sum and count both updated), and
+# an explicit REFRESH ... INCREMENTAL / RANGE changes nothing afterwards. So a store-and-forward
+# replay of trades after a long outage still lands in perps_trades_10s (the rewrite is of one
+# small bucket); orderbooks and bbo rows are server-stamped, so a replay is stamped with the
+# present and never reopens an old bucket of orderbooks_1s. orderbooks_1s: whole 5 s periods
+# (delay must be shorter than the period) and the view lags 6 s behind; perps_trades_10s: 10 s
+# buckets, 2 s delay (the dashboard reads the newest 3 buckets from raw trades).
+PERIOD_REFRESH = {"orderbooks_1s": (5, 1), "perps_trades_10s": (10, 2)}
+PERIOD_REFRESH_SQL = (
+    "ALTER MATERIALIZED VIEW {view} SET REFRESH IMMEDIATE PERIOD (LENGTH {length}s DELAY {delay}s)"
+)
+
+
+def period_differs(rows, length, delay):
+    """rows: [[refresh_type, period_length, period_delay]] from materialized_views() (seconds).
+    True when the view is not 'immediate' with exactly this period and delay (period_length 0 =
+    the default: refresh on every base commit). No row (unknown view / no answer) -> False."""
+    if not rows:
+        return False
+    refresh_type, period_length, period_delay = rows[0][0], rows[0][1], rows[0][2]
+    return not (
+        str(refresh_type).lower() == "immediate"
+        and (period_length or 0) == length
+        and (period_delay or 0) == delay
+    )
+
+
+def ensure_period_refresh(host, http_port, view):
+    """REFRESH IMMEDIATE PERIOD: the view is written once per closed period instead of rewriting
+    the open bucket on every base commit (write amplification 1,200+ -> ~1 on orderbooks_1s).
+    Readers needing the open bucket read it from the base table. ALTERs only when the view's
+    refresh differs (every ALTER ends push subscriptions on it)."""
+    length, delay = PERIOD_REFRESH[view]
+    rows = _rows(
+        host,
+        http_port,
+        "SELECT refresh_type, period_length, period_delay FROM materialized_views() "
+        f"WHERE view_name = '{view}'",
+    )
+    if not period_differs(rows, length, delay):
+        return {"ddl": "OK", "unchanged": True}
+    return execute_sql(
+        host, http_port, PERIOD_REFRESH_SQL.format(view=view, length=length, delay=delay)
+    )
+
+
+# Views that are no longer created. Dropped on databases that still have them (IF EXISTS: a no-op
+# when absent). Dropping a view is not an ALTER of its base table: push subscriptions on `trades`
+# keep running (checked on QuestDB 10.2.0 with the pub/sub plugin).
+RETIRED_VIEWS = ("spot_trades_10s",)
+
+
+def drop_retired_views(host, http_port):
+    for view in RETIRED_VIEWS:
+        execute_sql(host, http_port, f"DROP MATERIALIZED VIEW IF EXISTS {view}")
+
+
+def ensure_trades_table(host, http_port, table="trades"):
+    """Create `table` with the trades schema and bring it up to date; no ALTER when nothing differs.
+    `table` is a parameter so tests can run this against a throwaway test_* table."""
+    ddl = f"""
+        CREATE TABLE IF NOT EXISTS {table} (
+            timestamp TIMESTAMP_NS,
+            exchange SYMBOL CAPACITY 256 CACHE,
+            symbol SYMBOL CAPACITY 256 CACHE,
+            price DOUBLE,
+            size DOUBLE,
+            side SYMBOL CAPACITY 256 CACHE,
+            trade_id VARCHAR,
+            size_native DOUBLE,
+            size_unit SYMBOL CAPACITY 16 CACHE,
+            contract_size DOUBLE,
+            contract_type SYMBOL CAPACITY 16 CACHE,
+            notional_usd DOUBLE,
+            exchange_timestamp TIMESTAMP_NS
+        ) TIMESTAMP(timestamp) PARTITION BY HOUR TTL {RETENTION} WAL
+    """
+    result = execute_sql(host, http_port, ddl)
+    if not (result and "error" not in result):
+        print(f"    ⚠️  {table}: {'no response' if result is None else result.get('error', result)}")
+    wait_applied(host, http_port, table)
+    rows = (
+        _rows(host, http_port, f"SELECT \"column\", type, upsertKey FROM table_columns('{table}')")
+        or []
+    )
+    for column, typ in missing_columns((r[0] for r in rows), TRADES_EXTRA_COLUMNS):
+        sql = f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {typ}"
+        r = execute_sql(host, http_port, sql)
+        if not (r and r.get("ddl") == "OK"):
+            print(f"    ⚠️  {sql}: {r}")
+    ts = next((r for r in rows if r[0] == "timestamp"), None)
+    if ts and ts[1] != "TIMESTAMP_NS":
+        print(
+            f"    ⚠️  WARNING: {table}.timestamp has type {ts[1]}, expected TIMESTAMP_NS (drop and recreate)"
+        )
+    ensure_ttl(host, http_port, f"ALTER TABLE {table} SET TTL {RETENTION}")
+    if not rows or dedup_differs([(r[0], r[2]) for r in rows], TRADES_DEDUP_KEYS):
+        sql = f"ALTER TABLE {table} DEDUP ENABLE UPSERT KEYS({', '.join(TRADES_DEDUP_KEYS)})"
+        r = execute_sql(host, http_port, sql)
+        print(
+            f"    {'✅ DEDUP UPSERT KEYS set for ' + table if r and r.get('ddl') == 'OK' else '⚠️  DEDUP warning: ' + str(r)}"
+        )
+
+
+# orderbooks and bbo: the designated `timestamp` is assigned by QuestDB when the row arrives
+# (QWP at=ServerTimestamp), so every writer appends in time order and a commit rarely needs an
+# out-of-order merge. The cryptofeed process's own receipt time is kept in `receipt_timestamp`.
+ORDERBOOKS_EXTRA_COLUMNS = (
+    ("exchange_timestamp", "TIMESTAMP_NS"),
+    ("receipt_timestamp", "TIMESTAMP_NS"),
+)
+BBO_TTL = os.environ.get("QUESTDB_BBO_TTL", "1 DAYS")
+
+
+def _bbo_ddl(table="bbo"):
+    return f"""
+        CREATE TABLE IF NOT EXISTS {table} (
+            timestamp TIMESTAMP_NS,
+            exchange SYMBOL CAPACITY 256 CACHE,
+            symbol SYMBOL CAPACITY {SYMBOL_CAPACITY} CACHE,
+            bid DOUBLE,
+            bid_size DOUBLE,
+            ask DOUBLE,
+            ask_size DOUBLE,
+            exchange_timestamp TIMESTAMP_NS,
+            receipt_timestamp TIMESTAMP_NS
+        ) TIMESTAMP(timestamp) PARTITION BY HOUR TTL {BBO_TTL} WAL
+    """
+
+
+def ensure_columns(host, http_port, table, wanted):
+    """ADD COLUMN for every wanted (name, type) the table lacks; no ALTER when nothing differs.
+    Returns the list of columns added."""
+    wait_applied(host, http_port, table)
+    rows = _rows(host, http_port, f"SELECT \"column\" FROM table_columns('{table}')") or []
+    if not rows:  # unknown table or no answer: nothing to alter
+        return []
+    added = []
+    for column, typ in missing_columns((r[0] for r in rows), wanted):
+        sql = f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {typ}"
+        r = execute_sql(host, http_port, sql)
+        if r and r.get("ddl") == "OK":
+            added.append(column)
+        else:
+            print(f"    ⚠️  {sql}: {r}")
+    return added
+
+
+def ensure_bbo_table(host, http_port, table="bbo"):
+    """Create the 1-level top-of-book table (idempotent, never drops). `table` is a parameter so
+    tests can use a throwaway test_* table."""
+    result = execute_sql(host, http_port, _bbo_ddl(table))
+    if not (result and "error" not in result):
+        print(f"    ⚠️  {table}: {'no response' if result is None else result.get('error', result)}")
+    if table == "bbo":
+        ensure_ttl(host, http_port, f"ALTER TABLE bbo SET TTL {BBO_TTL}")
 
 
 def init_perps_liquidity(host, http_port):
@@ -110,20 +346,121 @@ def init_perps_liquidity(host, http_port):
     print("\n  Creating perps liquidity table and views")
     steps = (
         ("perps_liquidity", PERPS_LIQUIDITY_DDL),
-        ("TTL perps_liquidity (3 DAYS)", PERPS_LIQUIDITY_TTL_SQL),
+        (f"TTL perps_liquidity ({RETENTION})", PERPS_LIQUIDITY_TTL_SQL),
         ("perps_liquidity_1m view", PERPS_LIQUIDITY_1M_DDL),
+        (f"TTL perps_liquidity_1m ({RETENTION})", PERPS_LIQUIDITY_1M_TTL_SQL),
         ("perps_trades_10s view", PERPS_TRADES_10S_DDL),
         ("TTL perps_trades_10s (2 DAYS)", PERPS_TRADES_10S_TTL_SQL),
-        ("spot_trades_10s view", SPOT_TRADES_10S_DDL),
-        ("TTL spot_trades_10s (2 DAYS)", SPOT_TRADES_10S_TTL_SQL),
     )
     for label, sql in steps:
-        result = execute_sql(host, http_port, sql)
+        if label == "perps_trades_10s view":
+            execute_sql(host, http_port, sql)
+            result = ensure_period_refresh(host, http_port, "perps_trades_10s")
+        elif (
+            sql.upper().startswith(("ALTER TABLE", "ALTER MATERIALIZED VIEW"))
+            and " SET TTL " in sql
+        ):
+            result = ensure_ttl(host, http_port, sql)
+        else:
+            result = execute_sql(host, http_port, sql)
         if result and (result.get("ddl") == "OK" or result.get("dataset") is not None):
             print(f"    ✅ {label}")
         else:
             error = "no response" if result is None else result.get("error", result)
             print(f"    ⚠️  {label}: {error}")
+
+
+# ---------------------------------------------------------------------------------------------
+# Scale-out ingest (src/ingest): ingest health, symbol capacity (spot top of book goes to bbo)
+# ---------------------------------------------------------------------------------------------
+
+# SYMBOL columns holding instrument names: a capacity below the number of distinct values makes
+# QuestDB fall back to slower lookups. Default 16384; raise for very large universes.
+SYMBOL_CAPACITY = int(os.environ.get("QUESTDB_SYMBOL_CAPACITY", "16384"))
+
+
+# one row per worker and channel every ~10 s (src/ingest/stats.py)
+INGEST_STATS_SQL = """
+    CREATE TABLE IF NOT EXISTS ingest_stats (
+        timestamp TIMESTAMP,
+        worker SYMBOL CAPACITY 1024 CACHE,
+        channel SYMBOL CAPACITY 16 CACHE,
+        venues VARCHAR,
+        symbols INT,
+        msgs LONG,
+        rows LONG,
+        skipped LONG,
+        msgs_per_s DOUBLE,
+        rows_per_s DOUBLE,
+        delay_p50_ms DOUBLE,
+        delay_p99_ms DOUBLE,
+        loop_lag_p99_ms DOUBLE,
+        loop_lag_max_ms DOUBLE,
+        rejections LONG,
+        rss_mb DOUBLE,
+        discarded LONG
+    ) TIMESTAMP(timestamp) PARTITION BY DAY TTL 30 DAYS WAL
+"""
+
+# the newest stats row per worker and channel: the ingest dashboard's main table
+INGEST_HEALTH_VIEW_SQL = """
+    CREATE VIEW IF NOT EXISTS ingest_health AS (
+        SELECT * FROM ingest_stats LATEST ON timestamp PARTITION BY worker, channel
+    )
+"""
+
+
+def _raise_symbol_capacity(host, http_port, table, column="symbol"):
+    """ALTER ... SYMBOL CAPACITY on tables created with a small one (applied asynchronously)."""
+    res = execute_sql(
+        host,
+        http_port,
+        f"SELECT symbolCapacity FROM table_columns('{table}') WHERE \"column\" = '{column}'",
+    )
+    rows = (res or {}).get("dataset") or []
+    if rows and rows[0][0] is not None and rows[0][0] < SYMBOL_CAPACITY:
+        sql = f"ALTER TABLE {table} ALTER COLUMN {column} SYMBOL CAPACITY {SYMBOL_CAPACITY}"
+        r = execute_sql(host, http_port, sql)
+        ok = r and r.get("ddl") == "OK"
+        print(
+            f"    {'✅' if ok else '⚠️ '} {table}.{column} symbol capacity {rows[0][0]} -> {SYMBOL_CAPACITY}{'' if ok else f': {r}'}"
+        )
+
+
+def init_scale_tables(host, http_port):
+    """ingest_stats (+ ingest_health), symbol capacity of trades/orderbooks/bbo."""
+    print("  Creating table: ingest_stats, view ingest_health")
+    for name, sql in (
+        ("ingest_stats", INGEST_STATS_SQL),
+        ("ingest_health", INGEST_HEALTH_VIEW_SQL),
+    ):
+        result = execute_sql(host, http_port, sql)
+        if result and result.get("ddl") == "OK":
+            print(f"    ✅ {name}")
+        else:
+            print(f"    ⚠️  {name}: {result}")
+    # discarded: rows a producer discarded because the shared books writer was down too long
+    ensure_columns(host, http_port, "ingest_stats", (("discarded", "LONG"),))
+    for table in ("trades", "orderbooks", "bbo"):
+        _raise_symbol_capacity(host, http_port, table)
+    refresh_invalid_views(host, http_port)
+
+
+def refresh_invalid_views(host, http_port):
+    """A materialized view goes 'invalid' after e.g. TRUNCATE of its base table and then stops
+    refreshing; rebuild such views from their base tables."""
+    res = execute_sql(
+        host,
+        http_port,
+        "SELECT view_name, invalidation_reason FROM materialized_views() "
+        "WHERE view_status = 'invalid'",
+    )
+    for name, reason in (res or {}).get("dataset") or []:
+        r = execute_sql(host, http_port, f"REFRESH MATERIALIZED VIEW {name} FULL")
+        ok = r and r.get("ddl") == "OK"
+        print(
+            f"    {'✅' if ok else '⚠️ '} refreshed invalid view {name} ({reason}){'' if ok else f': {r}'}"
+        )
 
 
 def execute_sql(host, port, sql):
@@ -132,13 +469,18 @@ def execute_sql(host, port, sql):
     import urllib.parse
     import urllib.request
 
-    # Use HTTP REST API
     url = f"http://{host}:{port}/exec"
     params = urllib.parse.urlencode({"query": sql})
     full_url = f"{url}?{params}"
 
+    # QUESTDB_TOKEN: bearer token when QuestDB runs with access control (multi-tenant mode)
+    headers = (
+        {"Authorization": f"Bearer {os.environ['QUESTDB_TOKEN']}"}
+        if os.environ.get("QUESTDB_TOKEN")
+        else {}
+    )
     try:
-        with urllib.request.urlopen(full_url) as response:
+        with urllib.request.urlopen(urllib.request.Request(full_url, headers=headers)) as response:
             result_text = response.read().decode()
             if result_text.strip() == "":
                 # Empty response likely means successful DDL with no result
@@ -155,7 +497,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
     Initialize QuestDB tables with proper schema, TTL settings, and materialized views
 
     Args:
-        host: QuestDB hostname (default: 'questdb' for Docker)
+        host: QuestDB hostname (default: 'localhost'; the command line defaults to 'questdb')
         http_port: HTTP port for REST API (default: 9000)
         wait_for_db: Wait for database to be ready (default: True)
         max_retries: Maximum connection retry attempts (default: 30)
@@ -177,78 +519,10 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
 
     print("\n📊 Initializing QuestDB tables...")
 
-    # Create trades table with proper crypto data types
     print("  Creating table: trades")
-    trades_sql = """
-        CREATE TABLE IF NOT EXISTS trades (
-            timestamp TIMESTAMP_NS,
-            exchange SYMBOL CAPACITY 256 CACHE,
-            symbol SYMBOL CAPACITY 256 CACHE,
-            price DOUBLE,
-            size DOUBLE,
-            side SYMBOL CAPACITY 256 CACHE,
-            trade_id VARCHAR,
-            size_native DOUBLE,
-            size_unit SYMBOL CAPACITY 16 CACHE,
-            contract_size DOUBLE,
-            contract_type SYMBOL CAPACITY 16 CACHE,
-            notional_usd DOUBLE,
-            exchange_timestamp TIMESTAMP_NS
-        ) TIMESTAMP(timestamp) PARTITION BY HOUR WAL
-    """
-    result = execute_sql(host, http_port, trades_sql)
-    if result and result.get("ddl") == "OK":
-        print("    ✅ trades table created successfully")
-    elif (
-        result
-        and "error" in result
-        and "TABLE" in result["error"]
-        and "exists" in result["error"].lower()
-    ):
-        print("    ⚠️  Table already exists (expected during recreation)")
-    else:
-        print(
-            f"    ⚠️  Warning: {'Unknown error' if result is None else result.get('error', 'Unknown error')}"
-        )
+    ensure_trades_table(host, http_port)
 
-    # Verify trades table has correct timestamp type
-    print("    Verifying trades table schema...")
-    verify_sql = "SHOW COLUMNS FROM trades"
-    result = execute_sql(host, http_port, verify_sql)
-    if result and "dataset" in result:
-        timestamp_col = next((col for col in result["dataset"] if col[0] == "timestamp"), None)
-        if timestamp_col:
-            actual_type = timestamp_col[1]
-            if actual_type == "TIMESTAMP_NS":
-                print(
-                    f"    ✅ trades.timestamp has correct type: {actual_type} (nanosecond precision)"
-                )
-            else:
-                print(
-                    f"    ⚠️  WARNING: trades.timestamp has type {actual_type}, expected TIMESTAMP_NS"
-                )
-                print("       This may cause precision issues. Consider dropping and recreating.")
-
-    # Contract / notional columns (idempotent; upgrades tables created before they existed)
-    for column, column_type in TRADES_EXTRA_COLUMNS:
-        sql = f"ALTER TABLE trades ADD COLUMN IF NOT EXISTS {column} {column_type}"
-        result = execute_sql(host, http_port, sql)
-        if not (result and result.get("ddl") == "OK"):
-            print(f"    ⚠️  {sql}: {result}")
-
-    # Enable deduplication (idempotent: also applies to tables created before this was added;
-    # rows already stored are not rewritten)
-    print("    Configuring DEDUP: trades (" + ", ".join(TRADES_DEDUP_KEYS) + ")")
-    result = execute_sql(host, http_port, TRADES_DEDUP_SQL)
-    if result and result.get("ddl") == "OK":
-        print("    ✅ DEDUP UPSERT KEYS set for trades")
-    else:
-        print(
-            f"    ⚠️  DEDUP warning: {'Unknown error' if result is None else result.get('error', result)}"
-        )
-
-    # Create orderbooks table with QuestDB double arrays for efficient storage
-    # SDK v3.0.0+ supports 2D numpy arrays natively for DOUBLE[][] columns
+    # orderbooks: bids/asks as DOUBLE[][]; receipt_timestamp is added by ensure_columns below
     print("  Creating table: orderbooks")
     orderbooks_sql = """
         CREATE TABLE IF NOT EXISTS orderbooks (
@@ -293,22 +567,17 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
                 )
                 print("       This may cause precision issues. Consider dropping and recreating.")
 
-    # Apply TTL to orderbooks (1 hour retention)
+    # Apply TTL to orderbooks (1 hour retention); only when it differs (see ensure_ttl)
     print("    Configuring TTL: orderbooks (1 HOURS)")
-    ttl_sql = "ALTER TABLE orderbooks SET TTL 1 HOURS"
-    result = execute_sql(host, http_port, ttl_sql)
-    if result and result.get("ddl") == "OK":
-        print("    ✅ TTL set to 1 HOURS for orderbooks")
-    elif result and "error" in result and "already" in result["error"].lower():
-        print("    ✅ TTL already configured for orderbooks")
-    elif result and "error" in result:
-        print(f"    ⚠️  TTL warning: {result['error']}")
-    else:
-        print("    ✅ TTL applied to orderbooks")
+    ensure_ttl(host, http_port, "ALTER TABLE orderbooks SET TTL 1 HOURS")
+    ensure_columns(host, http_port, "orderbooks", ORDERBOOKS_EXTRA_COLUMNS)
+
+    print("  Creating table: bbo")
+    ensure_bbo_table(host, http_port)
 
     # Create materialized view with IF NOT EXISTS
     print("  Creating materialized view: orderbooks_1s")
-    mv_sql = """
+    mv_sql = f"""
         CREATE MATERIALIZED VIEW IF NOT EXISTS orderbooks_1s AS (
         SELECT
             timestamp,
@@ -318,7 +587,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
             last(asks) AS asks
         FROM orderbooks
         SAMPLE BY 1s
-        ) PARTITION BY HOUR
+        ) PARTITION BY HOUR TTL {RETENTION}
     """
     result = execute_sql(host, http_port, mv_sql)
     if result and result.get("ddl") == "OK":
@@ -334,6 +603,10 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
         print(f"    ❌ Error creating view: {result['error']}")
     else:
         print("    ✅ Materialized view created")
+
+    ensure_ttl(host, http_port, f"ALTER MATERIALIZED VIEW orderbooks_1s SET TTL {RETENTION}")
+    ensure_period_refresh(host, http_port, "orderbooks_1s")
+    drop_retired_views(host, http_port)
 
     # Verify schemas
     print("\n  Verifying table schemas...")
@@ -361,6 +634,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
         print("    ✅ materialized view orderbooks_1s verified")
 
     init_perps_liquidity(host, http_port)
+    init_scale_tables(host, http_port)
 
     print("\n✅ QuestDB initialization complete!\n")
 
@@ -368,21 +642,20 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
     print("📋 Table Configuration Summary:")
     print(f"  {'Table':<25} {'Type':<25} {'Partition':<10} {'TTL':<15}")
     print(f"  {'-' * 25} {'-' * 25} {'-' * 10} {'-' * 15}")
-    print(f"  {'trades':<25} {'DEDUP on trade_id':<25} {'HOUR':<10} {'None':<15}")
+    print(f"  {'trades':<25} {'DEDUP on trade_id':<25} {'HOUR':<10} {RETENTION:<15}")
     print(f"  {'orderbooks':<25} {'DOUBLE[][] Arrays':<25} {'HOUR':<10} {'1 HOURS':<15}")
-    print(f"  {'orderbooks_1s':<25} {'Materialized View':<25} {'HOUR':<10} {'None':<15}")
+    print(f"  {'orderbooks_1s':<25} {'Materialized View':<25} {'HOUR':<10} {RETENTION:<15}")
+    print(f"  {'bbo':<25} {'top of book (spot + perps)':<25} {'HOUR':<10} {BBO_TTL:<15}")
+    print(f"  {'ingest_stats':<25} {'worker health':<25} {'DAY':<10} {'30 DAYS':<15}")
     print()
     print("📊 Ready for crypto data ingestion!")
-    print("   - Trades table will store individual trade events")
-    print("   - Orderbooks table uses efficient double arrays for bid/ask data")
-    print("   - Materialized view provides 1-second sampled orderbook snapshots")
+    print("   - trades: individual trade events (DEDUP on timestamp, exchange, symbol, trade_id)")
+    print("   - orderbooks: DOUBLE[][] bid/ask levels, server-assigned timestamps")
+    print("   - orderbooks_1s: 1-second sampled orderbook snapshots")
     print()
 
 
 if __name__ == "__main__":
-    # Parse command line arguments
-    import sys
-
     host = sys.argv[1] if len(sys.argv) > 1 else "questdb"
 
     init_tables(host=host, wait_for_db=True)

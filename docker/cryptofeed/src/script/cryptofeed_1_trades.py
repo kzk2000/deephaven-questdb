@@ -1,21 +1,30 @@
-import os
+"""Legacy single-process spot trades feed (Coinbase, Bitstamp, Kraken -> trades).
 
-import src.cryptofeed_tools as cft
+Superseded by the sharded ingest (feeds.yaml, src/ingest/); runs only when listed under `legacy:`
+in feeds.yaml as `trades`. Needs a feeds.yaml without the same venues' `trades:` to avoid
+duplicates.
+"""
+
+import os
+import sys
+
+# the container runs this as a script: make src/ modules importable by their bare names, like
+# cryptofeed_2_orderbooks.py and cryptofeed_3_perps.py (one module name per module)
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+import cryptofeed_tools as cft
 from cryptofeed import FeedHandler
 from cryptofeed.defines import TRADES
 from cryptofeed.exchanges import Bitstamp, Coinbase, Kraken
-from src.questdb_writer import QuestDBWriter
+from questdb_writer import QuestDBWriter
 
-# Initialize QuestDB writer
-questdb_host = "questdb" if os.environ.get("IS_DOCKER") else "127.0.0.1"
-questdb_writer = QuestDBWriter(host=questdb_host)
+questdb_writer = QuestDBWriter()
 # drop replays (Coinbase re-sends its last match on subscribe) of trades already stored
 print(f"seeded {questdb_writer.seed_seen_trades()} recent trade ids")
 
 
 async def write_to_questdb(data, receipt_timestamp):
     """Callback to write trade data to QuestDB"""
-    # Convert trade object to dict if needed
     if hasattr(data, "to_dict"):
         trade_data = data.to_dict(numeric_type=float, none_to=None)
     else:
@@ -27,7 +36,6 @@ async def write_to_questdb(data, receipt_timestamp):
     if not trade_data.get("timestamp"):
         trade_data["timestamp"] = receipt_timestamp
 
-    # Write to QuestDB
     questdb_writer.write_trade(trade_data)
 
 

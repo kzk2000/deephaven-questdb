@@ -1,7 +1,11 @@
 #!/bin/bash
-# Test runner script for cryptofeed QuestDB integration
+# Runs the cryptofeed test suites through pytest after checking that QuestDB answers.
+# `make pytest` (repo root) is the supported way: it pins the tool versions.
 
 set -e
+
+# the suite paths below are relative to this directory
+cd "$(dirname "${BASH_SOURCE[0]}")"
 
 echo "========================================"
 echo "QuestDB Writer Test Suite"
@@ -20,7 +24,7 @@ if timeout 5 curl -sf --max-time 3 http://localhost:9000/index.html > /dev/null 
     echo -e "${GREEN}✓ QuestDB is running${NC}"
 else
     echo -e "${RED}✗ QuestDB is not running or not responding${NC}"
-    echo "Please start QuestDB first: docker-compose up -d questdb"
+    echo "Please start QuestDB first: docker compose up -d questdb"
     exit 1
 fi
 

@@ -3,6 +3,7 @@ Unit tests for QuestDB writer basic functionality
 """
 
 import sys
+import time
 from pathlib import Path
 
 # Add src directory to path
@@ -324,6 +325,57 @@ def test_seed_seen_trades_loads_recent_ids(mock_connect):
     writer.close()
 
 
+def test_seed_query_is_limited_to_the_given_exchanges_and_newest_ids_per_symbol(mock_connect):
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    sql = []
+    writer.execute_sql = lambda q: sql.append(q) or {"dataset": []}
+    writer.seed_seen_trades(exchanges=["DERIBIT", "O'KX"], per_key=123)
+    assert "exchange IN ('DERIBIT','O''KX')" in sql[0]
+    assert "PARTITION BY exchange, symbol" in sql[0] and "rn <= 123" in sql[0]
+    assert "-6, now()" in sql[0] and "LIMIT 500000" in sql[0]
+    writer.close()
+
+
+def _seed_rows(n_per_symbol, symbols, hours_back_oldest, now_ns):
+    """Rows as the seed query returns them (exchange, symbol, id, ns), newest first."""
+    step = int(hours_back_oldest * 3.6e12 / n_per_symbol)
+    return [
+        ["DERIBIT", sym, f"{sym}-{i}", now_ns - i * step]
+        for i in range(n_per_symbol)
+        for sym in symbols
+    ]
+
+
+def test_seed_logs_the_effective_window_when_the_global_cap_truncates(mock_connect, capsys):
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    rows = _seed_rows(50, ["A", "B"], 0.5, time.time_ns())  # 100 rows reach back ~0.5 h
+    writer.execute_sql = lambda q: {"dataset": rows}
+    assert writer.seed_seen_trades(limit=100) == 100
+    out = capsys.readouterr().out
+    assert "WARNING" in out and "truncated" in out and "covers the last 0.49" in out
+    assert "not 6 h" in out
+    writer.close()
+
+
+def test_seed_logs_symbols_cut_by_the_per_symbol_bound(mock_connect, capsys):
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    busy = _seed_rows(40, ["BUSY"], 1.0, time.time_ns())  # hits per_key=40 within ~1 h
+    quiet = [["DERIBIT", "QUIET", "q1", time.time_ns() - int(5 * 3.6e12)]]
+    writer.execute_sql = lambda q: {"dataset": busy + quiet}
+    assert writer.seed_seen_trades(per_key=40) == 41
+    out = capsys.readouterr().out
+    assert "1 of 2 symbols hold more than 40 trades in 6 h" in out and "WARNING" not in out
+    writer.close()
+
+
+def test_seed_is_silent_when_the_whole_window_fits(mock_connect, capsys):
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    writer.execute_sql = lambda q: {"dataset": _seed_rows(5, ["A"], 5.0, time.time_ns())}
+    assert writer.seed_seen_trades() == 5
+    assert capsys.readouterr().out == ""
+    writer.close()
+
+
 def test_seed_failure_is_not_fatal(mock_connect, capsys):
     writer = QuestDBWriter(host="questdb", verbose=False)
 
@@ -336,21 +388,70 @@ def test_seed_failure_is_not_fatal(mock_connect, capsys):
     writer.close()
 
 
-def test_orderbook_is_stamped_with_receipt_time(mock_connect):
+def _book():
     from collections import OrderedDict
     from types import SimpleNamespace
 
-    writer = QuestDBWriter(host="questdb", verbose=False)
-    book = SimpleNamespace(
+    return SimpleNamespace(
         exchange="KRAKEN",
         symbol="BTC-USD",
         timestamp=1_700_000_000.5,
         book=SimpleNamespace(bids=OrderedDict({100.0: 1.0}), asks=OrderedDict({101.0: 1.0})),
     )
-    assert writer.write_orderbook(book, 1_700_000_000.9, depth=5)
+
+
+def test_orderbook_gets_a_server_timestamp_and_keeps_receipt_and_exchange_time(mock_connect):
+    from questdb import ServerTimestamp
+
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    assert writer.write_orderbook(_book(), 1_700_000_000.9, depth=5)
+    row = _last_row(mock_connect)
+    assert row["at"] is ServerTimestamp  # QuestDB stamps the row on arrival
+    assert row["columns"]["receipt_timestamp"].value // 1000 == 1_700_000_000_900_000
+    assert row["columns"]["exchange_timestamp"].value // 1000 == 1_700_000_000_500_000
+    writer.close()
+
+
+def test_orderbook_client_timestamp_when_server_timestamps_are_off(mock_connect, monkeypatch):
+    writer = QuestDBWriter(host="questdb", verbose=False, server_timestamps=False)
+    assert writer.write_orderbook(_book(), 1_700_000_000.9, depth=5)
     row = _last_row(mock_connect)
     assert row["at"].value // 1000 == 1_700_000_000_900_000
-    assert row["columns"]["exchange_timestamp"].value // 1000 == 1_700_000_000_500_000
+    writer.close()
+    monkeypatch.setenv("QUESTDB_SERVER_TS", "0")
+    assert QuestDBWriter(host="questdb", verbose=False).server_timestamps is False
+
+
+def test_trades_keep_client_receipt_timestamps(mock_connect):
+    from questdb import ServerTimestamp
+
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    writer.write_trade(_trade(id="x1", receipt_timestamp=1_700_000_000.75))
+    assert _last_row(mock_connect)["at"] is not ServerTimestamp  # DEDUP keys on timestamp
+    writer.close()
+
+
+def test_bbo_row_goes_to_the_bbo_table_with_a_server_timestamp(mock_connect):
+    from questdb import ServerTimestamp
+
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    writer.write_bbo(
+        "HYPERLIQUID", "BTC-USDC-PERP", 100.0, 1.5, 101.0, 2.5, 1_700_000_000.5, 1_700_000_000.9
+    )
+    row = _last_row(mock_connect)
+    call = mock_connect.return_value.sender.return_value.row.call_args
+    assert call.args[0] == "bbo"
+    assert row["at"] is ServerTimestamp
+    assert row["symbols"] == {"exchange": "HYPERLIQUID", "symbol": "BTC-USDC-PERP"}
+    cols = row["columns"]
+    assert (cols["bid"], cols["bid_size"], cols["ask"], cols["ask_size"]) == (
+        100.0,
+        1.5,
+        101.0,
+        2.5,
+    )
+    assert cols["receipt_timestamp"].value // 1000 == 1_700_000_000_900_000
+    assert cols["exchange_timestamp"].value // 1000 == 1_700_000_000_500_000
     writer.close()
 
 
@@ -388,3 +489,153 @@ def test_burst_arms_a_single_flush_and_sync_callers_arm_none(mock_connect):
     asyncio.run(run())
     assert sender.flush.call_count == 1
     writer.close()
+
+
+def test_spot_quote_lands_in_bbo_with_server_and_receipt_timestamp(mock_connect):
+    from questdb import ServerTimestamp
+
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    writer.write_quote(
+        "COINBASE", "BTC-USD", 100.0, 0.5, 101.0, None, 1_700_000_000.5, 1_700_000_000.9
+    )
+    row = _last_row(mock_connect)
+    call = mock_connect.return_value.sender.return_value.row.call_args
+    assert call.args[0] == "bbo"
+    assert row["at"] is ServerTimestamp
+    assert row["symbols"] == {"exchange": "COINBASE", "symbol": "BTC-USD"}
+    cols = row["columns"]
+    assert (cols["bid"], cols["bid_size"], cols["ask"]) == (100.0, 0.5, 101.0)
+    assert "ask_size" not in cols  # a ticker without sizes leaves them NULL
+    assert "receipt_timestamp" in cols and "exchange_timestamp" in cols
+    writer.close()
+
+
+def test_spot_quote_without_server_timestamps_uses_receipt_time(mock_connect):
+    from questdb import ServerTimestamp
+
+    writer = QuestDBWriter(host="questdb", verbose=False, server_timestamps=False)
+    writer.write_quote("KRAKEN", "BTC-USD", 1.0, 1.0, 2.0, 1.0, None, 1_700_000_000.9)
+    assert _last_row(mock_connect)["at"] is not ServerTimestamp
+    writer.close()
+
+
+# ---- golden rows: the dict path and the ingest fast path store the same trade ------------------
+
+
+def test_trade_fast_path_and_dict_path_write_the_same_row(mock_connect):
+    fast = QuestDBWriter(host="questdb", verbose=False)
+    fast.write_trade_fields("KRAKEN", "ETH-USD", "sell", 2000.0, 1.5, 42, 1_700_000_000.5, 1.7e9)
+    a = _last_row(mock_connect)
+    slow = QuestDBWriter(host="questdb", verbose=False)
+    slow.write_trade(
+        {
+            "exchange": "KRAKEN",
+            "symbol": "ETH-USD",
+            "side": "sell",
+            "price": 2000.0,
+            "amount": 1.5,
+            "id": 42,
+            "timestamp": 1_700_000_000.5,
+            "receipt_timestamp": 1.7e9,
+        }
+    )
+    b = _last_row(mock_connect)
+    assert repr(sorted(a["columns"].items())) == repr(sorted(b["columns"].items()))
+    assert a["symbols"] == b["symbols"] and repr(a["at"]) == repr(b["at"])
+    assert a["columns"]["notional_usd"] == 3000.0 == a["columns"]["price"] * a["columns"]["size"]
+    assert a["columns"]["trade_id"] == "42"
+    assert a["symbols"]["size_unit"] == "BASE" and a["symbols"]["contract_type"] == "spot"
+    assert a["columns"]["contract_size"] == 1.0 and a["columns"]["size_native"] == 1.5
+    fast.close()
+    slow.close()
+
+
+def test_claim_trade_id_substitutes_unique_ids_and_drops_replays(mock_connect):
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    first = writer._claim_trade_id("X", "BTC-USD", None)
+    second = writer._claim_trade_id("X", "BTC-USD", "")
+    assert first.startswith("rx-") and second.startswith("rx-") and first != second
+    assert writer._claim_trade_id("X", "BTC-USD", 7) == "7"
+    assert writer._claim_trade_id("X", "BTC-USD", "7") is None  # replay, whatever the type
+    assert writer._claim_trade_id("Y", "BTC-USD", 7) == "7"  # per exchange
+    assert writer.replays_skipped == 1
+    writer.close()
+
+
+def test_derivative_trade_keeps_the_venues_own_size_and_notional(mock_connect):
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    writer.write_trade(
+        {
+            "exchange": "DERIBIT",
+            "symbol": "BTC-USD-PERP",
+            "side": "buy",
+            "price": 80_000.0,
+            "amount": 0.125,
+            "size_native": 10_000.0,
+            "size_unit": "USD",
+            "contract_size": 1.0,
+            "contract_type": "inverse",
+            "notional_usd": 10_000.0,
+            "id": "d1",
+            "timestamp": None,
+            "receipt_timestamp": 1.7e9,
+        }
+    )
+    row = _last_row(mock_connect)
+    assert row["columns"]["size_native"] == 10_000.0
+    assert row["columns"]["notional_usd"] == 10_000.0 == 80_000.0 * 0.125
+    assert row["symbols"]["size_unit"] == "USD" and row["symbols"]["contract_type"] == "inverse"
+    assert "exchange_timestamp" not in row["columns"]
+    writer.close()
+
+
+def test_orderbook_arrays_row_has_server_stamp_and_receipt(mock_connect):
+    import numpy as np
+    from questdb import ServerTimestamp
+
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    bids = np.array([[1.0, 0.5], [2.0, 3.0]])
+    writer.write_orderbook_arrays("KRAKEN", "BTC-USD", bids, bids, 1.7e9, 1.7e9 - 1)
+    row = _last_row(mock_connect)
+    assert row["at"] is ServerTimestamp
+    assert set(row["columns"]) == {"bids", "asks", "receipt_timestamp", "exchange_timestamp"}
+    assert row["symbols"] == {"exchange": "KRAKEN", "symbol": "BTC-USD"}
+    writer.write_orderbook_arrays("KRAKEN", "BTC-USD", bids, bids, 1.7e9)
+    assert "exchange_timestamp" not in _last_row(mock_connect)["columns"]
+    writer.close()
+
+
+def test_extract_book_handles_plain_dicts_and_depth():
+    from types import SimpleNamespace
+
+    book = SimpleNamespace(
+        book=SimpleNamespace(bids={100.0: 1.0, 99.0: 2.0, 98.0: 3.0}, asks={101.0: 1.0, 102.0: 2.0})
+    )
+    bids, asks = QuestDBWriter.extract_book(book, depth=2)
+    assert bids.tolist() == [[100.0, 99.0], [1.0, 2.0]]
+    assert asks.tolist() == [[101.0, 102.0], [1.0, 2.0]]
+    bids, _ = QuestDBWriter.extract_book(book, depth=0)  # 0 = whole side
+    assert bids.shape == (2, 3)
+    bids, _ = QuestDBWriter.extract_book(book, size_fn=lambda p, s: s * 10)
+    assert bids[1].tolist() == [10.0, 20.0, 30.0]
+
+
+def test_default_host_follows_env(monkeypatch):
+    from questdb_writer import default_host
+
+    monkeypatch.delenv("QUESTDB_HOST", raising=False)
+    monkeypatch.delenv("IS_DOCKER", raising=False)
+    assert default_host() == "127.0.0.1"
+    monkeypatch.setenv("IS_DOCKER", "1")
+    assert default_host() == "questdb"
+    monkeypatch.setenv("QUESTDB_HOST", "qdb.example")
+    assert default_host() == "qdb.example"
+
+
+def test_seed_query_filters_venues_and_quotes():
+    from trade_seed import seed_query
+
+    q = seed_query(6, 500, ["DERIBIT", "O'KX"], 20)
+    assert "exchange IN ('DERIBIT','O''KX')" in q
+    assert "rn <= 20" in q and "LIMIT 500" in q and "dateadd('h', -6, now())" in q
+    assert "exchange IN" not in seed_query(6, 500, None, 20)

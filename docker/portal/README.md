@@ -1,0 +1,321 @@
+# Multi-tenant mode: single sign-on, a Deephaven server per user
+
+The current custom images are `questdb-pubsub:10.2.0` and `deephaven-qdb:43.1`.
+See [current architecture and validation](../../docs/CURRENT_STATUS.md) for the complete
+stack and known gaps. The tenant stack is not running by default and its volumes were removed
+(2026-12-05); the commands here describe a normal installation, and parts of this README
+describe past test deployments (marked as such).
+
+```
+browser ─▶ traefik :8000 ─┬─ dh.localhost           ─▶ portal         ┐ every request: forward-auth
+                          ├─ <user>.dh.localhost    ─▶ dh-<user>      ┘ (oauth2-proxy; servers: owner check)
+                          ├─ auth.dh.localhost      ─▶ oauth2-proxy ─OIDC─▶ Keycloak / Okta / ...
+                          └─ keycloak.dh.localhost  ─▶ keycloak (bundled IdP, + Postgres)
+portal ─Docker API─▶ dh-<user> (Deephaven + qdb plugin) ─token─▶ QuestDB (ACL)  push :9010, QWP/REST :9000
+```
+
+- **Sign-in** is OIDC through oauth2-proxy and Traefik forward-auth, in front of the portal *and*
+  every user's server. A server URL opens only for its owner (and admins) while signed in;
+  anyone else gets 403.
+- **Groups decide data access.** IdP groups named `qdb-<group>` become QuestDB groups (`qdb-quant`
+  → `group:quant` in `conf/acl.conf`), are written into the user's short-lived QuestDB token, and
+  re-issued when they change. Users without any `qdb-*` group get a "no access" page.
+- **One container per user** (`dh-<user>`), created on first sign-in: memory/CPU by group
+  (`PORTAL_GROUP_LIMITS`, capped at the host's), notebooks in the volume `dhdata-<user>`, the repo
+  notebooks read-only at `notebooks/shared`, a pre-shared key for Deephaven's own login (the
+  portal's link carries it).
+- **QuestDB enforces it**, not Deephaven: REST, QWP and the push gateway check every read
+  against `conf/acl.conf` (tables, views, columns; edits apply within a second; live streams on a
+  revoked grant end within 5 s).
+- **Lifecycle**: tokens refresh while the user is active; a server whose owner has not been seen
+  for `PORTAL_SESSION_HOURS` (12) stops; `sso-user.sh disable` ends sessions and stops the server
+  at once; oauth2-proxy re-checks every browser session with the IdP every 5 minutes.
+
+## Run
+
+```bash
+docker/portal/setup.sh                      # secrets in .env, images, start, first admin user
+open http://dh.localhost:8000        # sign in -> your server at http://<you>.dh.localhost:8000
+docker/portal/sso-user.sh add alice quant   # more users: <user> <group,group> [email]
+docker/portal/sso-user.sh disable alice     # offboard
+make tenants-up                     # later start
+make tenants-down                   # stop all deployments from this checkout; retain volumes
+```
+
+- The tenant stack and the main stack cannot run together: both use the subnet 100.223.1.0/24 (and host ports 9000, 8812, 9010). `setup.sh` and `make tenants-up` run `preflight.sh` first and stop with "stop the main stack first: make down" instead of failing with "Pool overlaps". They never stop the main stack for you.
+- Grants: `conf/acl.conf` (`group:quant select *`, `group:research select trades`, ...).
+- Keycloak admin console: `http://keycloak.dh.localhost:8000/admin` (user `admin`,
+  `KEYCLOAK_ADMIN_PASSWORD` in `.env`). Users created there need email, first and last name, and
+  `qdb-*` groups.
+- QuestDB console: `http://localhost:9000` (user `admin`, `QDB_ADMIN_PASSWORD`).
+  Tenant ports 9000, 8812 and 9010 bind to localhost; TCP ILP is disabled.
+  A user named `admin` authenticated by JWT still needs the admin group.
+- Wait for the portal and Keycloak to finish starting before signing in. A brief
+  404/502 during startup is not a successful readiness check; inspect Compose
+  health and logs, then refresh. If it persists, check Traefik routing and the IdP.
+- Existing push connections recheck grants but can outlive token expiry; reconnect
+  requires valid credentials. Browser logout alone is not a data-stream revocation mechanism.
+- `*.localhost` resolves to this machine in Chrome and Firefox without DNS (Safari may need
+  `/etc/hosts` entries).
+- Sign-out ends the portal session, then Keycloak asks "Do you want to log out?"; confirming ends
+  the single sign-on session too.
+
+## Shared notebooks
+
+The File Explorer's `notebooks/shared/` directory is a read-only mount of the
+repository scripts. It contains six main entry points:
+
+- `perps_dashboard.py`: liquidity, prices, basis and flow.
+- `ingest_dashboard.py`: worker health and ingestion metrics.
+- `trades_live_java.py`: recent trades through Java push.
+- `orderbooks_live_via_questdb_wal.py`: paged live order books.
+- `trades_chart_live.py`: TradingView charts.
+- `crossarb_dashboard.py`: cross-exchange arbitrage board.
+
+`examples/portal_publish_demo.py` is the synthetic dashboard used for the publishing walkthrough below.
+
+`examples/` contains static snapshots and alternate trade-table demos. `lib/`
+contains support modules, available by their existing import names (`qdb`,
+`qdb_java`, `qdb_hybrid`, etc.). Run a dashboard from the File Explorer or with:
+
+```python
+exec(open('/data/storage/notebooks/shared/perps_dashboard.py').read())
+```
+
+Save your own scripts outside `shared/`; they live in `dhdata-<user>`. Refresh the
+File Explorer after repository updates, and reopen relocated example files.
+Restarting a server preserves files but loses the live session's variables.
+
+## Okta (or any OIDC provider) instead of Keycloak
+
+1. Okta: create an OIDC **Web** app; sign-in redirect `https://auth.dh.example.com/oauth2/callback`,
+   sign-out redirect `https://dh.example.com/`; add a **groups claim** to the ID token (filter:
+   starts with `qdb-`); create the groups `qdb-admin`, `qdb-quant`, ... and assign people.
+2. `.env`:
+   ```
+   COMPOSE_PROFILES=                        # no bundled Keycloak
+   QDB_OIDC_ISSUER_URL=https://<org>.okta.com/oauth2/default
+   QDB_OIDC_SKIP_DISCOVERY=false
+   QDB_OIDC_CLIENT_ID=<client id>
+   QDB_OIDC_CLIENT_SECRET=<client secret>
+   QDB_OIDC_LOGOUT_URL=                     # empty: portal sign-out only (or Okta's end-session URL)
+   QDB_OIDC_USER_CLAIM=preferred_username
+   ```
+3. User names must be valid server names (lower case letters, digits, `_ . -`): Okta's
+   `preferred_username` is the login (an email), so map a short-name claim in Okta and point
+   `QDB_OIDC_USER_CLAIM` at it.
+4. Offboarding: deactivate in Okta; their browser loses access within 5 minutes, and the server
+   stops after `PORTAL_SESSION_HOURS`, or at once with the admin's **Stop** in the portal.
+
+## Your own domain and TLS
+
+1. Wildcard DNS: `*.dh.example.com` and `dh.example.com` → this host.
+2. `.env`: `PORTAL_DOMAIN=dh.example.com`, `PORTAL_SCHEME=https`, `PORTAL_PROXY_PORT=`,
+   `QDB_PORTAL_URL=https://dh.example.com`, `QDB_AUTH_URL=https://auth.dh.example.com`,
+   `QDB_SSO_URL=https://keycloak.dh.example.com`, `QDB_OIDC_ISSUER_URL=https://keycloak.dh.example.com/realms/qdb`,
+   `QDB_OIDC_LOGOUT_URL=https://keycloak.dh.example.com/realms/qdb/protocol/openid-connect/logout`,
+   `QDB_COOKIE_SECURE=true`, `QDB_SSO_SSL_REQUIRED=all`, `PORTAL_TRAEFIK_ENTRYPOINT=websecure`,
+   `PORTAL_TRAEFIK_CERTRESOLVER=le`.
+3. Traefik: add a `websecure` entry point on 443 and a Let's Encrypt resolver `le`
+   (`docker-compose.tenants.yml`, `traefik.command`).
+4. Keycloak imports the realm once: on an existing install, update the client's redirect URIs
+   and the realms' "Require SSL" in the admin console.
+
+## Claude: chat in the portal, and Claude Desktop / claude.ai / Claude Code over MCP
+
+Users rarely write Deephaven code by hand; Claude does it for them, acting as that user (their server,
+their notebooks, their QuestDB grants). The Deephaven Code Studio has no assistant of its own, so it lives
+in the portal. One tool registry (`tools.py`) serves both entry points:
+
+| Tool | What it does |
+|---|---|
+| `server_status`, `server_control` | state of the user's server; start / restart / stop |
+| `notebook_list/read/write/edit/history/restore/delete` | files under `notebooks/` (Docker archive API: works with the server stopped); every write keeps the previous version (`.qdb-history`, 30 per file); `shared/` is read-only |
+| `run_code`, `run_notebook`, `run_result` | run Python in the user's live Deephaven session (pydeephaven, PSK): value of the last expression, created/changed variables, clean tracebacks; long runs return a run id |
+| `list_variables`, `peek_table` | what the session holds; first rows / schema of a table |
+| `questdb_tables`, `questdb_query` | read-only SQL with the user's own short-lived QuestDB token (grants apply) |
+
+- **Portal chat** (`/chat`, needs `PORTAL_ANTHROPIC_API_KEY`): conversations per user, streamed replies,
+  tool cards, and the tables / figures / `deephaven.ui` components Claude creates embedded live next to
+  the conversation (Deephaven's iframe embed, authenticated with the user's PSK). Models:
+  `PORTAL_CLAUDE_MODELS` (first = default); `PORTAL_CHAT_DAILY_TOKENS` per user per day (cache reads count 1/10).
+- **MCP** (`https://mcp.<domain>/mcp`, port 8081, `PORTAL_MCP=true`): Streamable HTTP, OAuth 2.1 with the
+  portal as authorization server (dynamic client registration and client metadata documents, PKCE S256,
+  refresh-token rotation with reuse detection). Users sign in at `/oauth/authorize` behind the normal
+  single sign-on and approve the client. `/connect` shows the URL, the Claude Code command
+  (`claude mcp add --transport http deephaven https://mcp.<domain>/mcp`), personal access tokens for
+  header-only clients, and every connected app with a Revoke button. claude.ai / Claude Desktop connectors
+  are called from Anthropic's cloud, so `mcp.<domain>` must be reachable from the internet over HTTPS;
+  Claude Code works on the local network.
+- MCP calls use the groups seen at the user's last portal sign-in; after `PORTAL_MCP_STALE_DAYS` (7)
+  without one they are refused until the user signs in again. `sso-user.sh disable` revokes every grant
+  at once (`POST /internal/offboard`, accepted only from inside the portal container) and stops the server.
+- Not exposed: other users' servers or files, admin actions, QuestDB writes. Code Claude runs has the same
+  power as code the user types in the Code Studio (the user's own container and grants), and every tool call
+  is logged with its outcome (`tool <chat|mcp> <user> <tool> ... -> ok|error|unknown-tool|bad-arguments|exception ...`, arguments cut to 80 characters).
+- Tests: the full portal suite is `python -m unittest discover -s docker/portal/test` (55 tests: audit fixes, rotation, preview, publishing, claude; no Docker). `test_claude.py` alone covers OAuth, MCP protocol, tools and chat. Bad input to the portal's JSON endpoints returns 400. App keys rotate only when a user loses access, asynchronously, and the sweep retries (`rotate_pending`).
+
+## Published apps (persistent queries for Community)
+
+A user (or Claude, `app_publish`) publishes a notebook as an always-on app; viewers open it as a live page.
+
+- Publish freezes the notebook (+ `include`d helper files) as version N under `PORTAL_APPS_DIR` and starts
+  `app-<name>` from the user-server image in Application Mode (`-Ddeephaven.application.dir=/qdb-app`) with
+  `-Ddeephaven.console.disable=true`: the interactive console is disabled and viewers
+  use the published objects. This setting is not a complete security audit of every RPC.
+  The notebook's top-level tables, figures and deephaven.ui components (or the listed `fields`) become
+  application fields and query-scope variables. Success or the traceback is written to
+  `/tmp/qdb-app/status.json` in the app and shown to the owner (and to Claude, which can fix and republish).
+- Viewers: owner, admins, and `group:<g>` / `user:<u>` / `all` (every signed-in user). Traefik routes
+  `app-<name>.<domain>` through the server middleware chain; `portal:/authz` checks the viewer list.
+  `/apps` is the catalog (open, restart/stop, logs, version picker = rollback, viewers, delete, publish form);
+  `/apps/<name>` the full-screen viewer (one tab per object, shareable `?view=`). User names starting
+  with `app-` are refused (host-name clash).
+- An app reads QuestDB as its owner (token with the owner's current groups, refreshed by the sweep). It is
+  stopped when the owner loses access: no `qdb-*` group, `sso-user.sh disable`, or no portal sign-in for
+  `PORTAL_APPS_STALE_DAYS` (30); it restarts at the owner's next sign-in. Choose viewers accordingly: they
+  see what the owner's grants allow the app to show.
+- Changing the viewer list stops/redeploys a running app with a new shared key.
+  A group change rotates only the apps whose viewer access that user lost (viewable under the old groups,
+  not under the new; previews and the user's own apps excluded); a first sign-in, or gaining groups,
+  rotates nothing. Offboarding rotates every app the user could view. Issued keys are not tracked per
+  recipient, hence the rotation. Group-change rotation runs in a background thread (marked `rotate_pending`
+  in `apps.json`, so the sweep finishes it after a restart or a failed stop) and never fails the sign-in;
+  offboarding rotates synchronously, always stops the user's server and reports failed rotations. A failed
+  redeployment leaves the app stopped. Unit tests cover this; full runtime revocation testing remains
+  outstanding.
+- From another user's notebook: `from qdb_apps import published; t = published("btc-desk", "positions")`
+  (Barrage subscription; the portal's `/internal/apps/connect` checks the caller's server token and the
+  viewer list). Tables only; figures and ui components are opened from the app page.
+- Limits: `PORTAL_APPS_PER_USER` (5), `PORTAL_APP_MEM` (4g) / `PORTAL_APP_CPUS` (1), capped at the owner's
+  group limits and the host; `PORTAL_APPS_GROUPS` restricts who may publish (default everyone);
+  `PORTAL_APPS=false` turns the feature off (the app tools disappear from the chat and MCP).
+- Claude tools: `app_list`, `app_publish`, `app_status`, `app_logs`, `app_control` (start/stop/restart/rollback),
+  `app_settings`, `app_delete`.
+
+## Security notes
+
+- Traefik, the portal and `sso-user.sh` use the Docker socket: treat them as root on the host.
+- The portal trusts identity headers only with Traefik's secret (`PORTAL_PROXY_SECRET`): requests
+  from inside the Docker network (a user's notebook) without it get 403, and the secret is
+  stripped before requests reach user servers. Clients' own `X-Auth-Request-*` headers are
+  dropped before forward-auth.
+- Never publish QuestDB's 9000 / 9010 / 8812 beyond the host; users reach data only through
+  their server's token.
+- oauth2-proxy keeps sessions in a cookie: a copied cookie stays valid until its next
+  5-minute refresh with the IdP. The cookie (`_qdb_sso`, domain `.<PORTAL_DOMAIN>`) has to reach
+  Traefik on every host for forward-auth, so its domain cannot be narrowed; the Traefik middleware
+  `qdb-nocookie` drops the whole `Cookie` header after the checks, so user servers and apps (which
+  run owner code) never see it (Deephaven logs in with the PSK, not cookies). User and app
+  containers also run with `CapDrop ALL` plus a few file/process capabilities (no `NET_RAW`) and
+  `no-new-privileges` (`dockerapi.CONTAINER_CAPS`); existing containers pick this up when recreated.
+- Server host names are injective (`containers.host_label`): names of `[a-z0-9-]` are used as is, any
+  name with `.` or `_` becomes `<name>--<16 hex of sha256>`, so `a.b`, `a_b` and `a-b` have separate
+  servers (hosts of such users changed from the earlier `a-b` form). Users `app-*` and reserved
+  names are refused at sign-in.
+- OAuth client-metadata documents (`oauth.fetch_metadata`) are fetched over https only, without
+  redirects, from a checked public address (the connection goes to the resolved IP, certificate
+  verified for the host name), at most 64 KiB and 10 s.
+- Tool calls (chat and MCP) are all logged with their outcome, including errors and unknown tools.
+- Postgres wire (8812) is admin-only in this mode; notebooks use QWP and the push gateway.
+- Without an IdP, `PORTAL_AUTH=local` runs the portal with its own users file (PBKDF2 passwords,
+  `portal.py hash-password`), e.g. for a single-host trial; the compose setup uses SSO.
+
+## Tested (2026-10-17, stand-in images built from the same releases; not re-run on QuestDB 10.2.0 / Deephaven 43.1)
+
+Sign-in via Keycloak (users in `qdb-quant`, `qdb-research`, `qdb-marketing`, `qdb-admin`, none):
+own server opens, others' 403, admin opens all, no-group user gets "no access"; per-group QuestDB
+reads inside the servers (quant all, research `trades` only, marketing nothing); forged identity
+headers ignored from outside and refused from inside the Docker network; group added in
+Keycloak → new token in the running server; `disable` → sign-in refused, server stopped;
+sign-out ends access. Scripts: `docker/portal/test/`.
+
+## Data Workspace preview
+
+The new React + TypeScript overview is available at `/preview/` behind the same
+sign-in as the existing portal. It includes real workspace status and start/open
+actions, an authorized app list, search, list/grid views, browser-local favorites
+and recents, and light/dark themes. The existing home remains at `/`.
+
+The portal image builds the frontend automatically. When running Python directly,
+build `docker/portal/frontend` first. See [frontend setup and scope](frontend/README.md).
+
+### Synthetic publishing walkthrough
+
+A self-contained example is in
+[`portal_publish_demo.py`](../../data/deephaven/notebooks/examples/portal_publish_demo.py).
+It produces 360 fabricated observations for ALPHA/BETA/GAMMA, a three-row summary,
+two charts, and a `deephaven.ui` dashboard that arranges them together. It does not
+connect to QuestDB or any external feed.
+
+1. Copy the example into your **personal** `notebooks/portal_publish_demo.py`.
+2. Run `exec(open('/data/storage/notebooks/portal_publish_demo.py').read())` in
+   Deephaven and open `demo_dashboard` to inspect it.
+3. In the portal, choose **Manage apps → Publish a notebook**.
+4. Enter a unique name such as `synthetic-market-demo`, notebook
+   `portal_publish_demo.py`, title `Synthetic Market Demo`, and viewers `all`
+   (all signed-in users with portal access) or a narrower group/user list.
+5. Publish, wait for the app to be ready, then open it from the app catalog or the
+   preview overview. Its default view is `demo_dashboard`; individual tables and
+   charts also have their own tabs.
+6. Save edits to the personal notebook and publish the same app name to create
+   a new version. The existing app remains frozen until that publish. Publishing
+   currently redeploys the app and can interrupt its viewers.
+
+In the October 2026 local review deployment (no longer running; its volumes were removed
+2026-12-05) this example was published by `ops` as `synthetic-market-demo`, shared with
+signed-in users, at `http://dh.localhost:8000/apps/synthetic-market-demo`. The personal
+workspace URL `http://ops.dh.localhost:8000/iframe/widget/?name=demo_dashboard` is the editable
+workspace output; it is separate from the published app URL.
+
+End-to-end verification (October 2026) executed the notebook in the personal workspace, checked
+its table row counts, submitted the actual publishing form, and verified both
+Plotly charts and both populated tables in the published Deephaven iframe.
+A startup race found during this check was repaired: a successful notebook receipt
+no longer reports the app as running while Docker health is still starting,
+because Traefik has not yet made that container routable.
+
+For an app you own, **Publish update** opens the publishing form with its app name,
+current source notebook, title, and existing viewers prefilled. Review those values
+and click **Publish** to create the next version; opening the form does not publish.
+
+## Publish from the Deephaven IDE
+
+Save a Python notebook in your personal File Explorer, then use its **Run**
+button (the whole notebook). Open the resulting `deephaven.ui` dashboard tab and
+click **Publish** in the upper-right toolbar.
+
+The dialog attaches the notebook and dashboard automatically when the full run
+recorded their association. For older tabs or objects created from the console,
+choose the source notebook once in the dialog. Unsaved editor content and a
+saved-source/run hash mismatch block the automatic publishing path; save and run
+the notebook again. Existing app names, titles, and sharing are prefilled when
+the notebook matches one of your published apps.
+
+**Run preview** freezes the saved source and explicitly included helpers, and
+executes them in a private, separate app server. The current published app stays
+unchanged. When the preview is healthy and the requested dashboard exists, its
+rendered output appears in the dialog. **Publish version** deploys that exact
+frozen source with the chosen sharing settings. It briefly restarts the published
+app; this is not a zero-downtime deployment. A failed preview cannot be promoted,
+and a concurrent update to the destination app requires a new preview.
+
+Previews are absent from the app catalog, limited to two per user, and expire
+in 30 minutes. Use **Discard preview** to remove one immediately. Preview access
+is restricted to its owner and administrators. Personal workspace execution state
+and browser-only layout edits are not captured; the source must construct its
+own dashboard layout.
+
+The implementation lives under `docker/portal/`. See the
+[version-pinned IDE patch](ide-patch/README.md) for frontend build and upgrade
+requirements. The existing app catalog publishing form remains available.
+
+## Code layout
+
+`portal.py` is the entry point (`main`, `hash-password`, `mint`); the rest is flat modules (the Dockerfile copies `*.py`):
+
+- `config.py` (environment), `auth.py` (JWT, passwords, users, group limits), `app.py` (the `App` object: sessions, offboarding, reaper).
+- `dockerapi.py` (Docker Engine API, `CONTAINER_CAPS`), `containers.py` (host labels, Traefik labels, the create-container request, token write: shared by user servers and apps), `servers.py` (one container per user).
+- `handler.py` (sign-in, home, forward-auth) with `routes_claude.py` (chat, Connect Claude, OAuth consent) and `routes_apps.py` (app pages, `/internal/apps/connect`) mixed in; `pages.py` (HTML), `apps_ui.py`, `chat_ui.py`; `mcp_http.py` (the MCP/OAuth port).
+- `apps.py` (published apps), `apprunner.py` (the in-app script), `apps_tools.py` (app_* tools), `publishing.py`, `preview.py`.
+- `tools.py` (tool registry and call wrapper) with `tools_run.py` (server, code), `tools_notebooks.py` + `notebooks.py` (notebook store) and `tools_questdb.py`; `chat.py`, `mcpserver.py`, `oauth.py`, `dhexec.py`.

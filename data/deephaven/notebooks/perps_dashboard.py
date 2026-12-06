@@ -21,10 +21,11 @@ Other top-level names are prefixed `pd_` so they do not collide with other noteb
 Data flow: QuestDB does the compute, Deephaven only holds small state tables.
     Every input is a qdb_feed.feed_query: QuestDB re-runs the SQL every poll and only rows
     whose values changed are published, so a table ticks only when something moved.
-      latest liquidity    perps_liquidity LATEST ON ...            ~10 rows, 1 s
-      rolling windows     GROUP BY over perps_trades_10s (1/5/15m)  ~30 rows, 1 s
-      spot reference      GROUP BY over spot_trades_10s             ~6 rows, 2 s
+      latest liquidity    perps_liquidity LATEST ON ...            ~18 rows, 1 s
+      rolling windows     perps_trades_10s + the newest 3 buckets of raw trades (1/5/15m)  ~18 rows, 1 s
+      spot reference      last trade per spot venue (trades LATEST ON)  ~6 rows, 2 s
       10 s series         closed buckets of perps_trades_10s, 15 min ~1k rows, 5 s
+                          (+ Coinbase spot closes, SAMPLE BY 10s on trades)
       liquidity history   closed minutes of perps_liquidity_1m, 1 h ~600 rows, 10 s
     Feeds are kept on the qdb_feed module, so re-running the notebook reuses them instead of
     starting more polling threads. Derived tables live in `pd_scope`, released on re-run.
@@ -127,6 +128,10 @@ def pd_feed(name, sql, keys, poll, capacity=None):
     return table
 
 
+# start of the raw-trades part of the rolling windows (see _pd_windows_sql)
+_PD_RAW_FROM = "dateadd('s', -20, timestamp_floor('10s', now()))"
+
+
 def _pd_windows_sql():
     """One row per instrument with a trade in the last hour, with every window's figures as
     columns. A GROUP BY per window would drop an instrument that went quiet, and the feed
@@ -148,11 +153,32 @@ def _pd_windows_sql():
             else:
                 zero = "0" if out == "trades" else "0.0"
                 cols.append(f"sum(CASE WHEN {cond} THEN {expr} ELSE {zero} END) AS {out}_{label}")
+    # perps_trades_10s refreshes only CLOSED buckets (REFRESH IMMEDIATE PERIOD(SAMPLE BY INTERVAL):
+    # one write per bucket, 2 s after it closed, instead of a rewrite of the open one per trade
+    # commit). The newest three buckets (the open one and the two just closed, which the view
+    # may not have written yet) are aggregated from raw trades with the view's own expressions;
+    # older buckets come from the view. The split point is one timestamp, so no bucket is
+    # counted twice.
     return f"""
         SELECT exchange, symbol, last(close) AS last_px, max(timestamp) AS last_bucket,
             {", ".join(cols)}
-        FROM perps_trades_10s
-        WHERE timestamp >= dateadd('h', -1, now())
+        FROM (
+            SELECT timestamp, exchange, symbol, open, close, volume_base, notional_usd,
+                buy_notional_usd, sell_notional_usd, trades
+            FROM perps_trades_10s
+            WHERE timestamp >= dateadd('h', -1, now()) AND timestamp < {_PD_RAW_FROM}
+            UNION ALL
+            SELECT timestamp, exchange, symbol,
+                first(price) AS open, last(price) AS close,
+                sum(size) AS volume_base,
+                sum(notional_usd) AS notional_usd,
+                sum(CASE WHEN side = 'buy' THEN notional_usd ELSE 0.0 END) AS buy_notional_usd,
+                sum(CASE WHEN side = 'sell' THEN notional_usd ELSE 0.0 END) AS sell_notional_usd,
+                count() AS trades
+            FROM trades
+            WHERE contract_type <> 'spot' AND timestamp >= {_PD_RAW_FROM}
+            SAMPLE BY 10s
+        )
         GROUP BY exchange, symbol"""
 
 
@@ -165,11 +191,13 @@ pd_liq = pd_feed(
 pd_win = pd_feed("pd_win", _pd_windows_sql(), ["exchange", "symbol"], 1.0)
 pd_spot = pd_feed(
     "pd_spot",
-    f"""SELECT exchange, symbol, last(close) AS close, max(timestamp) AS last_bucket
-        FROM spot_trades_10s
-        WHERE symbol IN ({_PD_SPOT_SYMBOLS}) AND exchange IN ({_PD_SPOT_VENUES})
+    # last trade price per spot venue / symbol (last_bucket: start of its 10 s bucket)
+    f"""SELECT exchange, symbol, price AS close, timestamp_floor('10s', timestamp) AS last_bucket
+        FROM trades
+        WHERE contract_type = 'spot' AND symbol IN ({_PD_SPOT_SYMBOLS})
+            AND exchange IN ({_PD_SPOT_VENUES})
             AND timestamp > dateadd('m', -10, now())
-        GROUP BY exchange, symbol""",
+        LATEST ON timestamp PARTITION BY exchange, symbol""",
     ["exchange", "symbol"],
     2.0,
 )
@@ -188,10 +216,12 @@ pd_series = pd_feed(
 )
 pd_spot_series = pd_feed(
     "pd_spot_series",
-    f"""SELECT timestamp, symbol, close FROM spot_trades_10s
-        WHERE exchange = 'COINBASE' AND symbol IN ({_PD_SPOT_SYMBOLS})
-            AND timestamp > dateadd('m', -{PD_SERIES_MINUTES}, now())
-            AND timestamp < timestamp_floor('10s', now())""",
+    f"""SELECT timestamp, symbol, last(price) AS close FROM trades
+        WHERE contract_type = 'spot' AND exchange = 'COINBASE'
+            AND symbol IN ({_PD_SPOT_SYMBOLS})
+            AND timestamp >= dateadd('m', -{PD_SERIES_MINUTES}, timestamp_floor('10s', now()))
+            AND timestamp < timestamp_floor('10s', now())
+        SAMPLE BY 10s""",
     ["timestamp", "symbol"],
     5.0,
     capacity=200,

@@ -9,7 +9,7 @@ from pathlib import Path
 import pyarrow as pa
 
 notebooks = Path(__file__).parent.parent.parent.parent.parent / "data" / "deephaven" / "notebooks"
-sys.path.insert(0, str(notebooks))
+sys.path.insert(0, str(notebooks / "lib"))
 
 from qdb_feed import FeedCore, QueryCore, _iso_micros  # noqa: E402
 

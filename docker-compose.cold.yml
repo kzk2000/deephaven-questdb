@@ -1,0 +1,57 @@
+# Cold storage (docker/questdb/COLD_STORAGE.md): partitions past a table's TO REMOTE age move to an
+# S3 bucket and are served from there. Layer it on the main file:
+#   docker compose -f docker-compose.yml -f docker-compose.cold.yml up -d      (make cold-up)
+# then, per table:
+#   ALTER TABLE trades SET STORAGE POLICY(TO PARQUET 1 DAY, TO REMOTE 7 DAYS, DROP REMOTE 1 YEAR);
+#
+# The s3 service is a local stand-in (rclone's S3 server on a volume). For production point
+# QDB_TIER_S3_* at AWS S3 / MinIO / R2 / GCS and drop it. Every QuestDB node of one cluster uses the
+# same bucket + prefix; give each node its own QDB_TIER_NODE.
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "50m"
+      max-file: "3"
+
+services:
+  s3:
+    <<: *service-defaults
+    container_name: qdb-cold-s3
+    image: rclone/rclone:1.71.1
+    command: >-
+      serve s3 /data --addr :9000
+      --auth-key ${QDB_TIER_S3_ACCESS_KEY:-qdbcoldaccesskey},${QDB_TIER_S3_SECRET_KEY:-qdbcoldsecretkey1234}
+    volumes:
+      - cold-s3:/data
+    networks:
+      - quest_ntw
+
+  questdb:
+    depends_on:
+      - s3
+    environment:
+      QDB_TIER_ENABLED: "true"
+      QDB_TIER_NODE: ${QDB_TIER_NODE:-questdb-1}
+      QDB_TIER_S3_ENDPOINT: ${QDB_TIER_S3_ENDPOINT:-http://s3:9000}
+      QDB_TIER_S3_REGION: ${QDB_TIER_S3_REGION:-us-east-1}
+      QDB_TIER_S3_BUCKET: ${QDB_TIER_S3_BUCKET:-questdb-cold}
+      QDB_TIER_S3_PREFIX: ${QDB_TIER_S3_PREFIX:-cluster-1/}
+      QDB_TIER_S3_ACCESS_KEY: ${QDB_TIER_S3_ACCESS_KEY:-qdbcoldaccesskey}
+      QDB_TIER_S3_SECRET_KEY: ${QDB_TIER_S3_SECRET_KEY:-qdbcoldsecretkey1234}
+      QDB_TIER_CREATE_BUCKET: "true"
+      # local disk cache of remote partitions (whole files, LRU)
+      QDB_TIER_CACHE_SIZE: ${QDB_TIER_CACHE_SIZE:-20G}
+      # the storage policy job checks every minute (default 5)
+      QDB_STORAGE_POLICY_CHECK_INTERVAL: "60000"
+    # rclone mounts the bucket inside the container (FUSE)
+    devices:
+      - /dev/fuse
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - apparmor:unconfined
+
+volumes:
+  cold-s3:

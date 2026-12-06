@@ -16,10 +16,9 @@ sys.path.insert(0, str(src_path))
 
 
 def test_write_trade_to_questdb(writer, mock_trade):
-    """Test writing trade to QuestDB via ILP"""
+    """Test writing trade to QuestDB via QWP"""
     trade = mock_trade
 
-    # Write trade (no return value for ILP writes)
     writer.write_trade(trade)
     writer.flush()
 

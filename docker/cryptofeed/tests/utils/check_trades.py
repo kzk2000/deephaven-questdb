@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Quick utility to check latest trades in QuestDB
+Manual check: latest trade per symbol and the total row count of `trades`.
 """
 
 import sys

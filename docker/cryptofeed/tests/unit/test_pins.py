@@ -60,5 +60,7 @@ def test_images_use_constraints_and_pinned_bases():
     assert re.search(r"^FROM python:\d+\.\d+\.\d+-", cf, re.M), "pin the Python patch release"
     assert "PIP_CONSTRAINT=/constraints.txt" in cf
     dh = (ROOT / "docker/deephaven/Dockerfile").read_text()
-    assert re.search(r"^FROM ghcr\.io/deephaven/server-ui:\d+\.\d+$", dh, re.M)
+    # the base image is pinned in an ARG (overridable at build time) and FROM uses that ARG
+    assert re.search(r"^ARG DEEPHAVEN_IMAGE=ghcr\.io/deephaven/server-ui:\d+\.\d+$", dh, re.M)
+    assert re.search(r"^FROM \$\{DEEPHAVEN_IMAGE\}", dh, re.M)
     assert "-c /tmp/constraints.txt" in dh

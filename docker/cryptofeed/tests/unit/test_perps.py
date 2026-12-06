@@ -10,6 +10,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "src"))
 
+import liquidity  # noqa: E402
 import perps  # noqa: E402
 from perps import BASE, INVERSE_USD, SizeSpec  # noqa: E402
 
@@ -87,6 +88,7 @@ OKX_SAMPLE = {
         {"instId": "BTC-USDT-SWAP", "ctType": "linear", "ctVal": "0.01", "ctValCcy": "BTC"},
         {"instId": "ETH-USD-SWAP", "ctType": "inverse", "ctVal": "10", "ctValCcy": "USD"},
         {"instId": "ETH-USDT-SWAP", "ctType": "linear", "ctVal": "0.1", "ctValCcy": "ETH"},
+        {"instId": "SOL-USDT-SWAP", "ctType": "linear", "ctVal": "1", "ctValCcy": "SOL"},
     ]
 }
 
@@ -98,7 +100,29 @@ def test_okx_specs_from_instrument_list():
     assert specs["BTC-USDT-PERP"] == SizeSpec("base", 0.01, "CONTRACTS")
     assert specs["ETH-USD-PERP"] == SizeSpec("inverse", 10.0, "CONTRACTS")
     assert specs["ETH-USDT-PERP"] == SizeSpec("base", 0.1, "CONTRACTS")
-    assert "SOL-USDT-PERP" not in specs  # not listed
+    assert specs["SOL-USDT-PERP"] == SizeSpec("base", 1.0, "CONTRACTS")  # 1 SOL per contract
+    assert perps.okx_specs(["SOL-USD-PERP"], fetch=lambda url: OKX_SAMPLE) == {}  # no SOL inverse
+
+
+def test_sol_linear_trade_size_and_notional():
+    spec = perps.okx_specs(["SOL-USDT-PERP"], fetch=lambda url: OKX_SAMPLE)["SOL-USDT-PERP"]
+    assert spec.to_base(150.0, 12) == 12.0
+    assert spec.notional_usd(150.0, 12) == 1800.0
+    assert spec.contract_type == "linear"
+    for fn in (perps.deribit_specs, perps.bybit_specs, perps.binance_futures_specs):
+        assert fn(["SOL-USDT-PERP"])["SOL-USDT-PERP"] == BASE
+    assert perps.deribit_specs(["SOL-USDC-PERP"])["SOL-USDC-PERP"] == BASE
+
+
+def test_sol_is_linear_only_and_on_the_four_comparison_venues():
+    wanted = {k: {s for s in v.symbols if s.startswith("SOL")} for k, v in perps.VENUES.items()}
+    assert wanted == {
+        "deribit": {"SOL-USDC-PERP"},
+        "okx": {"SOL-USDT-PERP"},
+        "binance_futures": {"SOL-USDT-PERP"},
+        "hyperliquid": {"SOL-USD-PERP"},  # stored as SOL-USDC-PERP
+        "bybit": {"SOL-USDT-PERP"},
+    }
 
 
 def test_deribit_bybit_and_binance_futures_specs_by_symbol_suffix():
@@ -133,13 +157,19 @@ def test_hyperliquid_perps_are_linear_base_coin_despite_the_usd_suffix():
 
 def test_binance_is_usdt_margined_only():
     assert "binance_delivery" not in perps.VENUES  # COIN-M (inverse) is not wanted
-    assert perps.VENUES["binance_futures"].symbols == ("BTC-USDT-PERP", "ETH-USDT-PERP")
+    assert perps.VENUES["binance_futures"].symbols == (
+        "BTC-USDT-PERP",
+        "ETH-USDT-PERP",
+        "SOL-USDT-PERP",
+    )
 
 
-def test_every_venue_wants_btc_and_eth_perpetuals_only():
+def test_every_venue_wants_btc_eth_sol_perpetuals_only():
     for venue in perps.VENUES.values():
         assert venue.symbols, venue.key
-        assert all(s.endswith("-PERP") and s.split("-")[0] in ("BTC", "ETH") for s in venue.symbols)
+        assert all(
+            s.endswith("-PERP") and s.split("-")[0] in ("BTC", "ETH", "SOL") for s in venue.symbols
+        )
     assert set(perps.DEFAULT_VENUES) == set(perps.VENUES)
 
 
@@ -154,16 +184,16 @@ def test_selected_venues_parsing():
 
 
 def test_bucket_step_follows_significant_figures():
-    assert perps.bucket_step(83_036.0, 4) == 10.0
-    assert perps.bucket_step(83_036.0, 3) == 100.0
-    assert perps.bucket_step(2_450.5, 4) == 1.0
-    assert perps.bucket_step(2_450.5, 3) == 10.0
+    assert liquidity.bucket_step(83_036.0, 4) == 10.0
+    assert liquidity.bucket_step(83_036.0, 3) == 100.0
+    assert liquidity.bucket_step(2_450.5, 4) == 1.0
+    assert liquidity.bucket_step(2_450.5, 3) == 10.0
 
 
 def test_extend_side_bids_adds_only_what_the_finer_book_misses():
     # raw book: 83019 .. 83017 (edge 83017). agg bucket 83010 = [83010, 83020) holds the raw
     # 83019/83018/83017 (1+1+1 = 3) plus 4 more below the edge; bucket 83000 is entirely beyond.
-    p, s = perps.extend_side(
+    p, s = liquidity.extend_side(
         [83019.0, 83018.0, 83017.0],
         [1.0, 1.0, 1.0],
         [83010.0, 83000.0],
@@ -183,7 +213,7 @@ def test_extend_side_bids_adds_only_what_the_finer_book_misses():
 
 def test_extend_side_asks_use_buckets_that_round_up():
     # ask bucket labelled 83060 is (83050, 83060]; raw edge 83056 lies inside it
-    p, s = perps.extend_side(
+    p, s = liquidity.extend_side(
         [83054.0, 83056.0],
         [2.0, 3.0],
         [83060.0, 83070.0],
@@ -197,7 +227,7 @@ def test_extend_side_asks_use_buckets_that_round_up():
 
 def test_extend_side_never_adds_negative_or_inner_buckets():
     # an aggregated snapshot a moment older/newer can be smaller than what raw already holds
-    p, s = perps.extend_side(
+    p, s = liquidity.extend_side(
         [100.0, 99.0], [5.0, 5.0], [100.0, 90.0], [1.0, 2.0], step=10.0, is_bid=True
     )
     # bucket 100 is not beyond the edge (label 100 >= edge 99): skipped. bucket 90 = [90, 100)
@@ -206,15 +236,15 @@ def test_extend_side_never_adds_negative_or_inner_buckets():
 
 
 def test_extend_side_empty_inputs_pass_through():
-    p, s = perps.extend_side([], [], [90.0], [1.0], step=10.0, is_bid=True)
+    p, s = liquidity.extend_side([], [], [90.0], [1.0], step=10.0, is_bid=True)
     assert len(p) == 0 and len(s) == 0
-    p, s = perps.extend_side([100.0], [1.0], [], [], step=10.0, is_bid=True)
+    p, s = liquidity.extend_side([100.0], [1.0], [], [], step=10.0, is_bid=True)
     assert list(p) == [100.0] and list(s) == [1.0]
 
 
 def test_deep_books_cascade_fine_to_coarse_and_expire():
     clock = [0.0]
-    deep = perps.DeepBooks(max_age_seconds=30.0, clock=lambda: clock[0])
+    deep = liquidity.DeepBooks(max_age_seconds=30.0, clock=lambda: clock[0])
     raw = (np.array([83_000.0]), np.array([1.0]), np.array([83_001.0]), np.array([1.0]))
     # 4 figures (step 10): bids 82_990 / asks 83_010; 3 figures (step 100): bids 82_900 / asks 83_100
     deep.update(

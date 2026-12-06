@@ -44,10 +44,15 @@ def feed_class():
 
 
 def test_symbols_resolve_without_any_rest_call(feed_class):
-    assert set(feed_class.symbols(refresh=True)) >= {"BTC-USDT-PERP", "ETH-USDT-PERP"}
+    assert set(feed_class.symbols(refresh=True)) >= {
+        "BTC-USDT-PERP",
+        "ETH-USDT-PERP",
+        "SOL-USDT-PERP",
+    }
     mapping = feed_class.symbol_mapping()
     assert mapping["BTC-USDT-PERP"] == "BTCUSDT"
     assert mapping["ETH-USDT-PERP"] == "ETHUSDT"
+    assert mapping["SOL-USDT-PERP"] == "SOLUSDT"
 
 
 def test_feed_subscribes_to_partial_book_and_aggtrade(feed_class):

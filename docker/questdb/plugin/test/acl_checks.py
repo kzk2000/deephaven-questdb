@@ -1,0 +1,266 @@
+"""
+Access-control checks of the qdb.acl plugin that need only QuestDB (no portal / IdP): HS256 JWTs,
+grants file (table, column-limited, insert, admin, `*`), REST /exec, ILP over HTTP, the pub/sub
+port (401 without credentials, SUBSCRIBE needs every column, HISTOGRAM any), revoke mid-stream
+(grants file hot reload, stream ends within the 5 s recheck), expired / forged tokens.
+
+Start a disposable server with access control, e.g.
+    mkdir -p /tmp/acl && : > /tmp/acl/acl.conf && chmod 666 /tmp/acl/acl.conf
+    docker run -d --rm --name qdb-acl-test -p 127.0.0.1:19600:9000 -p 127.0.0.1:19610:9010 \\
+      -v /tmp/acl:/acl -e QDB_ACL_JWT_HS256_SECRET=acl-test-secret-0123456789abcdef \\
+      -e QDB_ACL_GRANTS_FILE=/acl/acl.conf -e QDB_HTTP_USER=admin -e QDB_HTTP_PASSWORD=quest \\
+      questdb-pubsub:<tag>
+then
+    QDB_HTTP=http://127.0.0.1:19600 QDB_PUBSUB=127.0.0.1:19610 ACL_FILE=/tmp/acl/acl.conf \\
+      ACL_SECRET=acl-test-secret-0123456789abcdef python3 acl_checks.py
+
+Admin password for REST/ILP checks: QDB_ADMIN_PASSWORD (default `quest`, as QDB_HTTP_PASSWORD above).
+Never point it at a production server (it rewrites the grants file). Requires questdb and pyarrow.
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import queue
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import questdb
+
+HTTP = os.environ.get("QDB_HTTP", "http://127.0.0.1:19600")
+PUBSUB = os.environ.get("QDB_PUBSUB", "127.0.0.1:19610")
+ACL_FILE = os.environ["ACL_FILE"]
+SECRET = os.environ["ACL_SECRET"].encode()
+ADMIN = ("admin", os.environ.get("QDB_ADMIN_PASSWORD", "quest"))
+PASS = FAIL = 0
+
+
+def ok(cond, what):
+    global PASS, FAIL
+    PASS, FAIL = (PASS + 1, FAIL) if cond else (PASS, FAIL + 1)
+    print(f"{'PASS' if cond else 'FAIL'}  {what}")
+
+
+def b64(b):
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def jwt(sub, groups=(), exp_in=600, secret=SECRET):
+    h = b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
+    p = b64(
+        json.dumps({"sub": sub, "groups": list(groups), "exp": int(time.time()) + exp_in}).encode()
+    )
+    s = b64(hmac.new(secret, f"{h}.{p}".encode(), hashlib.sha256).digest())
+    return f"{h}.{p}.{s}"
+
+
+def http(path, token=None, basic=None, data=None):
+    req = urllib.request.Request(HTTP + path, data=data, method="POST" if data else "GET")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    if basic:
+        req.add_header(
+            "Authorization", "Basic " + base64.b64encode(f"{basic[0]}:{basic[1]}".encode()).decode()
+        )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            body = r.read()
+            return r.status, json.loads(body) if body else {}
+    except urllib.error.HTTPError as e:
+        body = e.read()
+        try:
+            return e.code, json.loads(body)
+        except ValueError:
+            return e.code, {"error": body.decode(errors="replace")}
+
+
+def sql(q, token=None, basic=None):
+    return http("/exec?query=" + urllib.parse.quote(q), token=token, basic=basic)
+
+
+def allowed(q, token):
+    code, d = sql(q, token)
+    return code == 200 and "error" not in d
+
+
+def grants(text):
+    with open(ACL_FILE, "w") as f:
+        f.write(text)
+    time.sleep(2.5)  # re-read on change (mtime, checked at most every ~1 s)
+
+
+class Stream:
+    def __init__(self, statement, token=None):
+        self.q = queue.Queue()
+        conf = f"ws::addr={PUBSUB};" + (f"token={token};" if token else "")
+        threading.Thread(target=self._run, args=(conf, statement), daemon=True).start()
+
+    def _run(self, conf, statement):
+        try:
+            db = questdb.connect(conf)
+            with db.query(statement) as result:
+                for rb in result.iter_arrow():
+                    self.q.put(("ROWS", rb.num_rows))
+            self.q.put(("END", "ended"))
+        except Exception as e:  # noqa: BLE001
+            self.q.put(("END", str(e)))
+
+    def wait(self, kind, timeout):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                k, v = self.q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if k == kind or k == "END":
+                return k, v
+        return None, None
+
+
+code, d = sql("drop table if exists acl_a", basic=ADMIN)
+sql("drop table if exists acl_b", basic=ADMIN)
+sql(
+    "create table acl_a (ts timestamp, sym symbol, px double, secret double) timestamp(ts) partition by day wal",
+    basic=ADMIN,
+)
+sql("create table acl_b (ts timestamp, v long) timestamp(ts) partition by day wal", basic=ADMIN)
+sql("insert into acl_a values (now(), 'A', 1.0, 42.0)", basic=ADMIN)
+sql("insert into acl_b values (now(), 1)", basic=ADMIN)
+time.sleep(1.5)
+grants(
+    "user:alice select acl_a\n"
+    "group:quant select acl_a(ts, sym, px)\n"
+    "user:feeder insert acl_b\n"
+    "user:ops admin\n"
+)
+alice, quant, feeder, ops, nobody = (
+    jwt("alice"),
+    jwt("q1", ["quant"]),
+    jwt("feeder"),
+    jwt("ops"),
+    jwt("nobody"),
+)
+
+print("--- REST")
+code, _ = sql("select 1")
+ok(code == 401, f"no credentials -> 401 ({code})")
+ok(
+    sql("select count() from acl_a", jwt("alice", secret=b"wrong-secret-wrong-secret-0000"))[0]
+    == 401,
+    "forged signature -> 401",
+)
+ok(sql("select count() from acl_a", jwt("alice", exp_in=-120))[0] == 401, "expired token -> 401")
+ok(allowed("select * from acl_a", alice), "alice: select acl_a")
+ok(not allowed("select * from acl_b", alice), "alice: acl_b denied")
+ok(allowed("select ts, sym, px from acl_a", quant), "group quant: granted columns")
+ok(not allowed("select secret from acl_a", quant), "group quant: other column denied")
+ok(
+    not allowed("select * from acl_a", quant),
+    "group quant: select * denied (includes a column not granted)",
+)
+ok(not allowed("insert into acl_a values (now(), 'B', 2.0, 0.0)", alice), "alice: insert denied")
+ok(not allowed("drop table acl_b", alice), "alice: DDL denied")
+ok(not allowed("select * from acl_a", nobody), "no grants: denied")
+ok(
+    allowed("create table acl_tmp (ts timestamp) timestamp(ts) partition by day wal", ops)
+    and allowed("drop table acl_tmp", ops),
+    "admin: DDL",
+)
+code, d = http("/write", token=feeder, data=b"acl_b v=2i\n")
+ok(code in (200, 204), f"feeder: ILP/HTTP insert into acl_b ({code} {d})")
+code, d = http("/write", token=feeder, data=b"acl_a,sym=Z px=1.0\n")
+ok(code >= 400, f"feeder: ILP/HTTP insert into acl_a denied ({code})")
+code, d = http("/write", token=alice, data=b"acl_b v=3i\n")
+ok(code >= 400, f"alice: ILP/HTTP insert denied ({code})")
+ok(allowed("select * from tables()", alice), "alice: catalogue query allowed")
+# system-admin gates must not open for a non-admin token (AbstractReadOnlySecurityContext allows them)
+# (query_activity() stays callable: for a non-admin it lists only the caller's own queries)
+for fn in ("files('/')", "glob('/*')", "reload_config()"):
+    ok(not allowed(f"select * from {fn}", alice), f"alice: {fn} denied")
+    ok(not allowed(f"select * from {fn}", quant), f"group quant: {fn} denied")
+ok(allowed("select * from files('/')", ops), "admin: files() allowed")
+ok(allowed("select * from query_activity()", ops), "admin: query_activity() allowed")
+ok(allowed("select * from tables()", quant), "group quant: catalogue query still allowed")
+
+print("--- QWP queries on the HTTP port (/read/v1)")
+QWP = HTTP.split("://", 1)[1]
+
+
+def qwp_rows(q, token):
+    try:
+        with questdb.connect(f"ws::addr={QWP};token={token};").query(q) as r:
+            return sum(rb.num_rows for rb in r.iter_arrow())
+    except Exception as e:  # noqa: BLE001
+        return str(e)
+
+
+ok(isinstance(qwp_rows("select * from acl_a", alice), int), "QWP: alice select acl_a")
+ok(not isinstance(qwp_rows("select * from acl_b", alice), int), "QWP: alice acl_b denied")
+ok(
+    not isinstance(qwp_rows("select secret from acl_a", quant), int),
+    "QWP: quant column not granted denied",
+)
+
+print("--- pub/sub port")
+k, v = Stream("SUBSCRIBE acl_a SNAPSHOT ALL").wait("ROWS", 10)
+ok(
+    k == "END" and v and ("401" in v or "auth" in v.lower() or "unauthor" in v.lower()),
+    f"no credentials refused ({v})",
+)
+k, v = Stream("SUBSCRIBE acl_a SNAPSHOT ALL", jwt("alice", exp_in=-120)).wait("ROWS", 10)
+ok(k == "END", f"expired token refused ({v})")
+k, v = Stream("SUBSCRIBE acl_b SNAPSHOT ALL", alice).wait("ROWS", 10)
+ok(k == "END" and v != "ended", f"alice: SUBSCRIBE acl_b denied ({v})")
+k, v = Stream("SUBSCRIBE acl_a SNAPSHOT ALL", quant).wait("ROWS", 10)
+ok(k == "END" and v != "ended", f"quant (some columns): SUBSCRIBE needs every column ({v})")
+k, v = Stream("HISTOGRAM acl_a FROM 0 TO 4000000000000000 BUCKET 86400000000", quant).wait(
+    "ROWS", 10
+)
+ok(k == "ROWS", f"quant: HISTOGRAM needs select on any column ({k} {v})")
+s = Stream("SUBSCRIBE acl_a SNAPSHOT ALL", alice)
+k, v = s.wait("ROWS", 10)
+ok(k == "ROWS", f"alice: SUBSCRIBE acl_a streams ({k} {v})")
+sql("insert into acl_a values (now(), 'A', 2.0, 43.0)", basic=ADMIN)
+k, v = s.wait("ROWS", 10)
+ok(k == "ROWS", f"alice: live row arrives ({k} {v})")
+t0 = time.time()
+grants("group:quant select acl_a(ts, sym, px)\nuser:feeder insert acl_b\nuser:ops admin\n")
+k, v = s.wait("END", 15)
+ok(
+    k == "END" and time.time() - t0 < 12,
+    f"revoke mid-stream ends the stream in {time.time() - t0:.1f} s ({v})",
+)
+ok(not allowed("select * from acl_a", alice), "revoked: REST denied too")
+
+print("--- stream outlives neither its token nor its group")
+grants("user:alice select acl_a\ngroup:quant select acl_a\nuser:feeder insert acl_b\nuser:ops admin\n")
+short = jwt("alice", exp_in=8)
+s = Stream("SUBSCRIBE acl_a SNAPSHOT ALL", short)
+k, v = s.wait("ROWS", 10)
+ok(k == "ROWS", f"short-lived token (8 s): stream starts ({k} {v})")
+t0 = time.time()
+k, v = s.wait("END", 20)
+ok(
+    k == "END" and 5 <= time.time() - t0 <= 15 and "expired" in str(v),
+    f"stream ends when the token's exp passes, {time.time() - t0:.1f} s after start ({v})",
+)
+k, v = Stream("SUBSCRIBE acl_a SNAPSHOT ALL", jwt("alice", exp_in=600)).wait("ROWS", 10)
+ok(k == "ROWS", f"a fresh token resubscribes ({k} {v})")
+s = Stream("SUBSCRIBE acl_a SNAPSHOT ALL", jwt("q1", ["quant"]))
+k, v = s.wait("ROWS", 10)
+ok(k == "ROWS", f"group member streams through the group grant ({k} {v})")
+t0 = time.time()
+grants("user:alice select acl_a\nuser:feeder insert acl_b\nuser:ops admin\n")  # group line removed
+k, v = s.wait("END", 15)
+ok(k == "END" and v != "ended", f"group grant removed: stream ends in {time.time() - t0:.1f} s ({v})")
+
+sql("drop table if exists acl_a", basic=ADMIN)
+sql("drop table if exists acl_b", basic=ADMIN)
+print(f"passed={PASS} failed={FAIL}")
+sys.exit(1 if FAIL else 0)

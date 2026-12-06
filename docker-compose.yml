@@ -1,15 +1,30 @@
+# every service restarts after a crash or reboot (unless stopped by hand) and keeps at most 3 x 50 MB of
+# container log (Docker's default json-file driver never rotates)
+x-service-defaults: &service-defaults
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: "50m"
+      max-file: "3"
+
 services:
   deephaven:
+    <<: *service-defaults
     container_name: deephaven
     build:
       context: docker/deephaven
+    # also the per-user server image in multi-tenant mode (docker-compose.tenants.yml)
+    image: deephaven-qdb:43.1
     environment:
-      START_OPTS: -Xmx12g -Dio.deephaven.app.GcApplication.enabled=true -DAuthHandlers=io.deephaven.auth.AnonymousAuthenticationHandler -DPeriodicUpdateGraph.targetCycleDurationMillis=250
+      # UpdateGraph.minimumCycleDurationToLogMillis: the update graph logged one INFO line per cycle of 25 ms or
+      # more (~500 lines/min); now only cycles of 1 s or more
+      START_OPTS: -Xmx12g -Dio.deephaven.app.GcApplication.enabled=true -DAuthHandlers=io.deephaven.auth.AnonymousAuthenticationHandler -DPeriodicUpdateGraph.targetCycleDurationMillis=250 -Dbarrage.minUpdateInterval=100 -Ddeephaven.application.dir=/app.d -DUpdateGraph.minimumCycleDurationToLogMillis=1000
     ports:
       - "10000:10000"
     volumes:
       - ./data/deephaven:/data/storage
-      - ./data/parquet:/data/parquet
+      - ./docker/deephaven/app.d:/app.d:ro  # Application Mode: starts the crossarb dashboard
     depends_on:
       questdb:
         condition: service_healthy
@@ -17,8 +32,11 @@ services:
       - quest_ntw
 
   questdb:
+    <<: *service-defaults
     container_name: questdb
-    image: questdb/questdb:10.0.1
+    # QuestDB 10.2.0 (source build + storage-policy patch) + the qdb.pubsub plugin (push subscriptions on 9010, see docker/questdb)
+    build: ./docker/questdb
+    image: questdb-pubsub:10.2.0
     environment:
       # Column files are preallocated in append pages of this size (default 16M). A 42-column
       # table with a few thousand rows occupied ~700 MB; 1M brings it to ~44 MB.
@@ -31,6 +49,11 @@ services:
       QDB_SHARED_QUERY_WORKER_COUNT: 4
       QDB_WAL_APPLY_WORKER_COUNT: 2
       QDB_MAT_VIEW_REFRESH_WORKER_COUNT: 1
+      QDB_TELEMETRY_ENABLED: "false"
+      # ENABLED=false still wrote sys.telemetry_wal (~1.2M rows / 70 MB in 30 min, one row per WAL
+      # event); DISABLE_COMPLETELY never creates it. tables() write-amp / tx-size / merge-rate
+      # metrics do not depend on it (measured under write load).
+      QDB_TELEMETRY_DISABLE_COMPLETELY: "true"
       # one INFO line per query and per WAL commit was ~900 log lines/s
       QDB_LOG_SQL_QUERY_PROGRESS_EXE: "false"
       QDB_LOG_W_STDOUT_LEVEL: ERROR
@@ -38,6 +61,7 @@ services:
       - 8812:8812
       - 9000:9000
       - 9009:9009
+      - 9010:9010
     volumes:
       - ./data/questdb:/var/lib/questdb
     ulimits:
@@ -54,17 +78,31 @@ services:
       - quest_ntw
 
   cryptofeed:
+    <<: *service-defaults
     container_name: cryptofeed
+    # the supervisor stops the producers (up to 10 s), then the books writer (up to 10 s: it
+    # reads their last rows and flushes); the 10 s default would kill it mid-drain
+    stop_grace_period: 30s
     build:
       context: docker/cryptofeed
     environment:
       # ms a row may wait in the client buffer; each flush is one QuestDB WAL commit
-      QUESTDB_AUTO_FLUSH_MS: 100
+      QUESTDB_AUTO_FLUSH_MS: 50
+      # shared | per_worker: overrides books_writer of feeds.yaml (empty = use the file)
+      BOOKS_WRITER: ${BOOKS_WRITER:-}
+    volumes:
+      # what to subscribe to; edit, then `docker compose restart cryptofeed`
+      - ./docker/cryptofeed/feeds.yaml:/cryptofeed/feeds.yaml:ro
+      # QuestDB client spool (rows not yet acknowledged by QuestDB)
+      - cryptofeed-spool:/var/spool/qdb
     depends_on:
       questdb:
         condition: service_healthy
     networks:
       - quest_ntw
+
+volumes:
+  cryptofeed-spool:
 
 networks:
   quest_ntw:

@@ -15,12 +15,12 @@ authors = [
 # docker/cryptofeed/requirements.txt
 cryptofeed = [
     "cryptofeed==3.0.1",
-    "questdb==5.0.0",
+    "questdb==6.1.0",
 ]
 
 # keep in sync with docker/deephaven/Dockerfile (pyarrow etc. come with the Deephaven base image)
 deephaven = [
-    "questdb==5.0.0",
+    "questdb==6.1.0",
     "pyarrow",
     "connectorx==0.4.6",
     "SQLAlchemy==2.1.4",
@@ -37,8 +37,9 @@ build-backend = "hatchling.build"
 bypass-selection = true
 
 [tool.ruff]
-# Lowest interpreter that runs this code: Deephaven server-ui 42.6 is Python 3.12 (notebooks);
-# the cryptofeed image is 3.13
+# Lowest interpreter that runs this code: py312 stays the floor so an older Deephaven image
+# (server-ui <= 42.7, Python 3.12) still works. Deephaven server-ui 43 runs the notebooks on
+# Python 3.14; the cryptofeed image is 3.13.
 line-length = 100
 target-version = "py312"
 required-version = "==0.17.0"

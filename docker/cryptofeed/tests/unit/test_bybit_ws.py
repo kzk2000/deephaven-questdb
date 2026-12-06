@@ -59,6 +59,7 @@ def test_symbols_resolve_without_any_rest_call(feed_class):
     assert mapping["BTC-USDC-PERP"] == "BTCPERP"
     assert mapping["BTC-USD-PERP"] == "BTCUSD"
     assert mapping["ETH-USD-PERP"] == "ETHUSD"
+    assert mapping["SOL-USDT-PERP"] == "SOLUSDT"
 
 
 def test_feed_subscribes_to_1000_level_books(feed_class):

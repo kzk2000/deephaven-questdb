@@ -1,0 +1,2427 @@
+From 6a924e184561e88d95c686fe6d2b311173e16390 Mon Sep 17 00:00:00 2001
+From: kzk2000 <kzk2000@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 13:33:14 -0500
+Subject: [PATCH] Storage policies and remote partitions, rebased onto QuestDB
+ 10.2.0
+
+---
+ .../io/questdb/PropServerConfiguration.java   |  21 +
+ .../src/main/java/io/questdb/PropertyKey.java |   3 +
+ core/src/main/java/io/questdb/ServerMain.java |   7 +
+ .../io/questdb/cairo/CairoConfiguration.java  |  21 +
+ .../cairo/CairoConfigurationWrapper.java      |  15 +
+ .../java/io/questdb/cairo/CairoEngine.java    |  10 +
+ .../java/io/questdb/cairo/O3PartitionJob.java |   2 +
+ .../java/io/questdb/cairo/TableReader.java    |   7 +-
+ .../java/io/questdb/cairo/TableWriter.java    | 202 +++++++++
+ .../cairo/policy/RemotePartitions.java        | 138 ++++++
+ .../questdb/cairo/policy/StoragePolicy.java   | 292 +++++++++++++
+ .../cairo/policy/StoragePolicyJob.java        | 409 ++++++++++++++++++
+ .../cairo/policy/StoragePolicySql.java        | 301 +++++++++++++
+ .../policy/StoragePolicyWriterCommand.java    | 184 ++++++++
+ .../io/questdb/griffin/SqlCompilerImpl.java   |  31 ++
+ .../java/io/questdb/griffin/SqlParser.java    |   6 +
+ .../io/questdb/griffin/SqlParserCallback.java |   4 +
+ .../StoragePoliciesFunctionFactory.java       | 278 ++++++++++++
+ .../engine/ops/CreateTableOperation.java      |   8 +
+ .../ops/CreateTableOperationBuilderImpl.java  |  21 +
+ .../engine/ops/CreateTableOperationImpl.java  |  11 +
+ .../ShowCreateTableRecordCursorFactory.java   |  11 +
+ core/src/main/java/module-info.java           |   1 +
+ core/src/main/resources/function_list.txt     |   1 +
+ 24 files changed, 1983 insertions(+), 1 deletion(-)
+ create mode 100644 core/src/main/java/io/questdb/cairo/policy/RemotePartitions.java
+ create mode 100644 core/src/main/java/io/questdb/cairo/policy/StoragePolicy.java
+ create mode 100644 core/src/main/java/io/questdb/cairo/policy/StoragePolicyJob.java
+ create mode 100644 core/src/main/java/io/questdb/cairo/policy/StoragePolicySql.java
+ create mode 100644 core/src/main/java/io/questdb/cairo/policy/StoragePolicyWriterCommand.java
+ create mode 100644 core/src/main/java/io/questdb/griffin/engine/functions/catalogue/StoragePoliciesFunctionFactory.java
+
+diff --git a/core/src/main/java/io/questdb/PropServerConfiguration.java b/core/src/main/java/io/questdb/PropServerConfiguration.java
+index f253e8b256..06a6555dab 100644
+--- a/core/src/main/java/io/questdb/PropServerConfiguration.java
++++ b/core/src/main/java/io/questdb/PropServerConfiguration.java
+@@ -708,6 +708,9 @@ public class PropServerConfiguration implements ServerConfiguration {
+     private final int textLexerStringPoolCapacity;
+     private final int timestampAdapterPoolCapacity;
+     private final boolean ttlUseWallClock;
++    private final long storagePolicyCheckInterval;
++    private final long storagePolicyRetryInterval;
++    private final int storagePolicyWorkerCount;
+     private final boolean useLegacyStringDefault;
+     private final int utf8SinkSize;
+     private final PropertyValidator validator;
+@@ -1821,6 +1824,9 @@ public class PropServerConfiguration implements ServerConfiguration {
+             this.inactiveWalWriterTTL = getMillis(properties, env, PropertyKey.CAIRO_WAL_INACTIVE_WRITER_TTL, 120_000);
+             this.inactiveViewWalWriterTTL = getMillis(properties, env, PropertyKey.CAIRO_VIEW_WAL_INACTIVE_WRITER_TTL, 60_000);
+             this.ttlUseWallClock = getBoolean(properties, env, PropertyKey.CAIRO_TTL_USE_WALL_CLOCK, true);
++            this.storagePolicyCheckInterval = getMillis(properties, env, PropertyKey.STORAGE_POLICY_CHECK_INTERVAL, 300_000);
++            this.storagePolicyRetryInterval = getMillis(properties, env, PropertyKey.STORAGE_POLICY_RETRY_INTERVAL, 10_000);
++            this.storagePolicyWorkerCount = getInt(properties, env, PropertyKey.STORAGE_POLICY_WORKER_COUNT, 1);
+             this.indexValueBlockSize = Numbers.ceilPow2(getIntSize(properties, env, PropertyKey.CAIRO_INDEX_VALUE_BLOCK_SIZE, 256));
+             int jsonUnnestMaxValueSizeRaw = getInt(properties, env, PropertyKey.CAIRO_JSON_UNNEST_MAX_VALUE_SIZE, 4096);
+             if (jsonUnnestMaxValueSizeRaw < 1) {
+@@ -6421,6 +6427,21 @@ public class PropServerConfiguration implements ServerConfiguration {
+             return ttlUseWallClock;
+         }
+ 
++        @Override
++        public long getStoragePolicyCheckInterval() {
++            return storagePolicyCheckInterval;
++        }
++
++        @Override
++        public long getStoragePolicyRetryInterval() {
++            return storagePolicyRetryInterval;
++        }
++
++        @Override
++        public int getStoragePolicyWorkerCount() {
++            return storagePolicyWorkerCount;
++        }
++
+         @Override
+         public boolean isValidateSampleByFillType() {
+             return sqlSampleByValidateFillType;
+diff --git a/core/src/main/java/io/questdb/PropertyKey.java b/core/src/main/java/io/questdb/PropertyKey.java
+index 95e3360748..931e3647c4 100644
+--- a/core/src/main/java/io/questdb/PropertyKey.java
++++ b/core/src/main/java/io/questdb/PropertyKey.java
+@@ -815,6 +815,9 @@ public enum PropertyKey implements ConfigPropertyKey {
+     CAIRO_RMDIR_MAX_DEPTH("cairo.rmdir.max.depth"),
+     CAIRO_RESOURCE_POOL_TRACING_ENABLED("cairo.resource.pool.tracing.enabled"),
+     CAIRO_TTL_USE_WALL_CLOCK("cairo.ttl.use.wall.clock"),
++    STORAGE_POLICY_CHECK_INTERVAL("storage.policy.check.interval"),
++    STORAGE_POLICY_RETRY_INTERVAL("storage.policy.retry.interval"),
++    STORAGE_POLICY_WORKER_COUNT("storage.policy.worker.count"),
+     DEBUG_CAIRO_POOL_SEGMENT_SIZE("debug.cairo.pool.segment.size", false, true),
+     DEBUG_MAT_VIEW_REFRESH_MISSING_WAL_FILES_FATAL("debug.mat.view.refresh.missing.wal.files.fatal", false, true),
+     CAIRO_QUERY_MEMORY_LIMIT_BYTES("cairo.query.memory.limit.bytes"),
+diff --git a/core/src/main/java/io/questdb/ServerMain.java b/core/src/main/java/io/questdb/ServerMain.java
+index 16c63cbec5..76cdf8d273 100644
+--- a/core/src/main/java/io/questdb/ServerMain.java
++++ b/core/src/main/java/io/questdb/ServerMain.java
+@@ -35,6 +35,7 @@ import io.questdb.cairo.TableToken;
+ import io.questdb.cairo.lv.LiveViewRefreshJob;
+ import io.questdb.cairo.mv.MatViewRefreshJob;
+ import io.questdb.cairo.mv.MatViewTimerJob;
++import io.questdb.cairo.policy.StoragePolicyJob;
+ import io.questdb.cairo.view.ViewCompilerJob;
+ import io.questdb.cairo.wal.ApplyWal2TableJob;
+ import io.questdb.cairo.wal.WalPurgeJob;
+@@ -829,6 +830,12 @@ public class ServerMain implements Closeable {
+ 
+                     if (!isReadOnly) {
+                         WorkerPoolUtils.setupWriterJobs(sharedPoolWrite, engine);
++                        if (cairoConfig.getStoragePolicyWorkerCount() > 0 && engine.getStoragePolicyJob() == null) {
++                            final StoragePolicyJob storagePolicyJob = new StoragePolicyJob(engine);
++                            freeOnExit(storagePolicyJob);
++                            storagePolicyJob.start();
++                        }
++
+ 
+                         // Own single thread, never the shared write pool: a composite partition's REWRITE copies the
+                         // whole partition inline on the worker that picked the job up, and on sharedPoolWrite that
+diff --git a/core/src/main/java/io/questdb/cairo/CairoConfiguration.java b/core/src/main/java/io/questdb/cairo/CairoConfiguration.java
+index 0f270129bc..01d4ebdbcc 100644
+--- a/core/src/main/java/io/questdb/cairo/CairoConfiguration.java
++++ b/core/src/main/java/io/questdb/cairo/CairoConfiguration.java
+@@ -1717,6 +1717,27 @@ public interface CairoConfiguration {
+         return true;
+     }
+ 
++    /**
++     * How often the storage policy job scans tables for partitions to convert to Parquet (millis).
++     */
++    default long getStoragePolicyCheckInterval() {
++        return 300_000;
++    }
++
++    /**
++     * How soon the storage policy job retries a table whose writer was busy (millis).
++     */
++    default long getStoragePolicyRetryInterval() {
++        return 10_000;
++    }
++
++    /**
++     * 0 disables the storage policy job; any positive value enables it (it runs on one thread).
++     */
++    default int getStoragePolicyWorkerCount() {
++        return 1;
++    }
++
+     /**
+      * A compatibility switch that controls validation of sample-by fill type.
+      * <p>
+diff --git a/core/src/main/java/io/questdb/cairo/CairoConfigurationWrapper.java b/core/src/main/java/io/questdb/cairo/CairoConfigurationWrapper.java
+index 78c3087c1d..7258da42d5 100644
+--- a/core/src/main/java/io/questdb/cairo/CairoConfigurationWrapper.java
++++ b/core/src/main/java/io/questdb/cairo/CairoConfigurationWrapper.java
+@@ -1232,6 +1232,21 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
+         return getDelegate().getSpinLockTimeout();
+     }
+ 
++    @Override
++    public long getStoragePolicyCheckInterval() {
++        return getDelegate().getStoragePolicyCheckInterval();
++    }
++
++    @Override
++    public long getStoragePolicyRetryInterval() {
++        return getDelegate().getStoragePolicyRetryInterval();
++    }
++
++    @Override
++    public int getStoragePolicyWorkerCount() {
++        return getDelegate().getStoragePolicyWorkerCount();
++    }
++
+     @Override
+     public int getSqlAsOfJoinLookAhead() {
+         return getDelegate().getSqlAsOfJoinLookAhead();
+diff --git a/core/src/main/java/io/questdb/cairo/CairoEngine.java b/core/src/main/java/io/questdb/cairo/CairoEngine.java
+index 30ff273082..c8dc36910d 100644
+--- a/core/src/main/java/io/questdb/cairo/CairoEngine.java
++++ b/core/src/main/java/io/questdb/cairo/CairoEngine.java
+@@ -49,6 +49,7 @@ import io.questdb.cairo.mig.EngineMigration;
+ import io.questdb.cairo.mv.DependentViewGraph;
+ import io.questdb.cairo.mv.MatViewDefinition;
+ import io.questdb.cairo.mv.MatViewRefreshTask;
++import io.questdb.cairo.policy.StoragePolicyJob;
+ import io.questdb.cairo.mv.MatViewState;
+ import io.questdb.cairo.mv.MatViewStateReader;
+ import io.questdb.cairo.mv.MatViewStateStore;
+@@ -376,6 +377,7 @@ public class CairoEngine implements Closeable, WriterSource {
+     // setDurableAckRegistry.
+     private volatile @NotNull DurableAckRegistry durableAckRegistry;
+     private FrameFactory frameFactory;
++    private volatile StoragePolicyJob storagePolicyJob;
+     private volatile boolean isCompleteInitDone;
+     private boolean isSqlExecutionCooperativePollingEnabled;
+     private @NotNull LiveViewStateStore liveViewStateStore = NoOpLiveViewStateStore.INSTANCE;
+@@ -2650,6 +2652,14 @@ public class CairoEngine implements Closeable, WriterSource {
+         return sqlCompilerPool.get();
+     }
+ 
++    public @Nullable StoragePolicyJob getStoragePolicyJob() {
++        return storagePolicyJob;
++    }
++
++    public void setStoragePolicyJob(@Nullable StoragePolicyJob storagePolicyJob) {
++        this.storagePolicyJob = storagePolicyJob;
++    }
++
+     public SqlCompilerFactory getSqlCompilerFactory() {
+         return SqlCompilerFactoryImpl.INSTANCE;
+     }
+diff --git a/core/src/main/java/io/questdb/cairo/O3PartitionJob.java b/core/src/main/java/io/questdb/cairo/O3PartitionJob.java
+index 02c4102a0d..1d030e771a 100644
+--- a/core/src/main/java/io/questdb/cairo/O3PartitionJob.java
++++ b/core/src/main/java/io/questdb/cairo/O3PartitionJob.java
+@@ -2342,6 +2342,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
+                 isRewrite = hasSchemaChange
+                         || forceFullReencode
+                         || hasStaleColumnTops
++                        // a remote file (cold storage) is read-only: write a new local version
++                        || tableWriter.getTxWriter().isPartitionRemote(partitionIndex)
+                         || rowGroupCount == 1
+                         || hasCoalescableTie
+                         || (parquetSize > 0 && (double) unusedBytes / parquetSize > cairoConfiguration.getPartitionEncoderParquetO3RewriteUnusedRatio())
+diff --git a/core/src/main/java/io/questdb/cairo/TableReader.java b/core/src/main/java/io/questdb/cairo/TableReader.java
+index 37523c6afd..47c38f8516 100644
+--- a/core/src/main/java/io/questdb/cairo/TableReader.java
++++ b/core/src/main/java/io/questdb/cairo/TableReader.java
+@@ -29,6 +29,7 @@ import io.questdb.cairo.idx.IndexBwdNullReader;
+ import io.questdb.cairo.idx.IndexFactory;
+ import io.questdb.cairo.idx.IndexFwdNullReader;
+ import io.questdb.cairo.idx.IndexReader;
++import io.questdb.cairo.policy.StoragePolicy;
+ import io.questdb.cairo.sql.PartitionFormat;
+ import io.questdb.cairo.sql.StaticSymbolTable;
+ import io.questdb.cairo.sql.SymbolTableSource;
+@@ -1688,13 +1689,17 @@ public class TableReader implements Closeable, SymbolTableSource {
+                                     parquetPartitions.setQuick(partitionIndex, parquetMem);
+                                 }
+                             } catch (CairoException e) {
+-                                if (!txFile.isPartitionRemote(partitionIndex)) {
++                                // a file-backed cold store (qdb.tier) has no fallback decoder: fail the
++                                // query instead of stubbing, which would hand the decoder a null address
++                                if (!txFile.isPartitionRemote(partitionIndex) || StoragePolicy.getRemoteStagesProvider() != null) {
+                                     throw e;
+                                 }
+                                 LOG.error().$("could not open parquet partition [path=").$(path).$(", err=").$safe(e.getFlyweightMessage()).I$();
+                                 Misc.free(parquetPartitions.getQuick(partitionIndex));
+                                 parquetPartitions.setQuick(partitionIndex, NullMemoryCMR.INSTANCE);
+                             }
++                        } else if (txFile.isPartitionRemote(partitionIndex) && StoragePolicy.getRemoteStagesProvider() != null) {
++                            throw CairoException.nonCritical().put("remote partition is not readable, check the cold storage mount [path=").put(path).put(']');
+                         } else if (txFile.isPartitionRemote(partitionIndex)) {
+                             Misc.free(parquetPartitions.getQuick(partitionIndex));
+                             parquetPartitions.setQuick(partitionIndex, NullMemoryCMR.INSTANCE);
+diff --git a/core/src/main/java/io/questdb/cairo/TableWriter.java b/core/src/main/java/io/questdb/cairo/TableWriter.java
+index 7696c1b09f..1a279771b2 100644
+--- a/core/src/main/java/io/questdb/cairo/TableWriter.java
++++ b/core/src/main/java/io/questdb/cairo/TableWriter.java
+@@ -208,6 +208,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
+     public static final int COVERING_INDEX_PUBLISHED = 1;
+     // The write left rows [oldPartitionSize, newPartitionSize) unindexed; the sweep publishes them.
+     public static final int COVERING_INDEX_DEFERRED = 2;
++    public static final int SWITCH_OK = 0;
++    public static final int SWITCH_SKIPPED = -2;
++    public static final int SWITCH_CHANGED = -3;
+     public static final long TIMESTAMP_EPOCH = 0L;
+     public static final int TIMESTAMP_MERGE_ENTRY_BYTES = Long.BYTES * 2;
+     // Staging memory per row of a sorted WAL apply block on top of the row itself: o3TimestampMem and
+@@ -5522,6 +5525,205 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
+         );
+     }
+ 
++    /**
++     * Cold storage: re-points a partition at a Parquet file that holds the same rows but lives
++     * outside the database (a read-only mount of the object store). Commits a new partition version
++     * whose {@code data.parquet} links to that file, with {@code _pm} generated from it, and marks the
++     * partition remote. Readers of the old version keep it until they move on and the purge job
++     * removes it, so queries never see the partition missing.
++     * <p>
++     * The caller vouches that the file holds the partition's rows; this method checks that the
++     * partition is still the version the caller verified: same name txn, row count and data
++     * version (see {@link #getPartitionDataVersion}), so an in-place change (UPDATE, an in-place
++     * Parquet O3 append) after the caller's check is caught.
++     *
++     * @return SWITCH_OK, SWITCH_SKIPPED (active, missing or read-only partition) or SWITCH_CHANGED
++     * (the partition changed or is split; retry later)
++     */
++    public int switchPartitionToRemoteParquet(long partitionTimestamp, LPSZ parquetFile, long expectedRowCount, long expectedNameTxn, long expectedDataVersion) {
++        assert metadata.getTimestampIndex() > -1;
++        assert PartitionBy.isPartitioned(partitionBy);
++        if (inTransaction()) {
++            assert !tableToken.isWal();
++            commit();
++        }
++        partitionTimestamp = txWriter.getLogicalPartitionTimestamp(partitionTimestamp);
++        if (partitionTimestamp == txWriter.getLogicalPartitionTimestamp(txWriter.getMaxTimestamp())) {
++            return SWITCH_SKIPPED;
++        }
++        final int partitionIndex = txWriter.getPartitionIndex(partitionTimestamp);
++        if (partitionIndex < 0 || txWriter.isPartitionReadOnly(partitionIndex)) {
++            return SWITCH_SKIPPED;
++        }
++        if (partitionIndex + 1 < txWriter.getPartitionCount()
++                && txWriter.getLogicalPartitionTimestamp(txWriter.getPartitionTimestampByIndex(partitionIndex + 1)) == partitionTimestamp) {
++            // split partition: the next squash makes a new version
++            return SWITCH_CHANGED;
++        }
++        final long partitionNameTxn = txWriter.getPartitionNameTxn(partitionIndex);
++        final long rowCount = txWriter.getPartitionSize(partitionIndex);
++        if (partitionNameTxn != expectedNameTxn || rowCount != expectedRowCount
++                || getPartitionDataVersion(txWriter, partitionIndex) != expectedDataVersion) {
++            return SWITCH_CHANGED;
++        }
++        final long parquetFileSize = ff.length(parquetFile);
++        if (parquetFileSize <= 0) {
++            throw CairoException.nonCritical().put("remote parquet file is not readable [path=").put(parquetFile).put(']');
++        }
++        int newPartitionDirLen = 0;
++        try {
++            setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
++            final int partitionDirLen = path.size();
++            setPathForNativePartition(other.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, getTxn());
++            createDirsOrFail(ff, other, configuration.getMkDirMode());
++            newPartitionDirLen = other.size();
++            other.concat(PARQUET_PARTITION_NAME);
++            if (ff.softLink(parquetFile, other.$()) != 0) {
++                throw CairoException.critical(ff.errno()).put("could not link remote parquet file [from=").put(parquetFile)
++                        .put(", to=").put(other).put(']');
++            }
++            other.trimTo(newPartitionDirLen).concat(PARQUET_METADATA_FILE_NAME);
++            generateParquetMetadata(parquetFile, parquetFileSize, other.$());
++            other.trimTo(newPartitionDirLen);
++            LOG.info().$("switching partition to remote parquet [table=").$(tableToken)
++                    .$(", partition=").$ts(timestampDriver, partitionTimestamp)
++                    .$(", file=").$(parquetFile).I$();
++            linkPartitionIndexFiles(partitionTimestamp, partitionNameTxn, partitionDirLen, newPartitionDirLen);
++
++            txWriter.updatePartitionSizeAndTxnByRawIndex(partitionIndex * LONGS_PER_TX_ATTACHED_PARTITION, rowCount);
++            txWriter.setPartitionParquet(partitionTimestamp, parquetFileSize);
++            txWriter.setPartitionParquetGenerated(partitionIndex, false);
++            txWriter.setPartitionRemote(partitionIndex, true);
++            txWriter.bumpPartitionTableVersion();
++            commitTxWriter();
++        } catch (Throwable e) {
++            if (newPartitionDirLen > 0) {
++                ff.unlink(other.trimTo(newPartitionDirLen).concat(PARQUET_PARTITION_NAME).$());
++                if (!ff.rmdir(other.trimTo(newPartitionDirLen).slash())) {
++                    LOG.error().$("could not remove partition dir [path=").$(other).I$();
++                }
++            }
++            throw e;
++        } finally {
++            path.trimTo(pathSize);
++            other.trimTo(pathSize);
++        }
++        try {
++            try (MetadataCacheWriter metadataRW = engine.getMetadataCache().writeLock()) {
++                metadataRW.setHasParquetPartitions(tableToken, true);
++            }
++            safeDeletePartitionDir(partitionTimestamp, partitionNameTxn);
++        } catch (Throwable e) {
++            handleHousekeepingException(e);
++        }
++        return SWITCH_OK;
++    }
++
++    /**
++     * What changes when a partition's data changes in place: the committed Parquet file size for a
++     * Parquet partition, the data seqTxn for a native one (WAL tables).
++     */
++    public static long getPartitionDataVersion(TxReader tx, int partitionIndex) {
++        return tx.isPartitionParquet(partitionIndex) ? tx.getPartitionParquetFileSize(partitionIndex) : tx.getNativePartitionSeqTxn(partitionIndex);
++    }
++
++    /**
++     * Cold storage: the reverse of {@link #switchPartitionToRemoteParquet}. Moves {@code localCopy}
++     * (the caller's copy of the remote file, made outside the writer, on the database's file
++     * system) into a new local partition version and clears the remote flag, without the
++     * partition ever going missing for readers.
++     *
++     * @return SWITCH_OK, SWITCH_SKIPPED when the partition is not remotely served, or SWITCH_CHANGED
++     * when the copy does not have the partition's file size
++     */
++    public int switchRemotePartitionToLocal(long partitionTimestamp, LPSZ localCopy) {
++        assert PartitionBy.isPartitioned(partitionBy);
++        if (inTransaction()) {
++            assert !tableToken.isWal();
++            commit();
++        }
++        partitionTimestamp = txWriter.getLogicalPartitionTimestamp(partitionTimestamp);
++        final int partitionIndex = txWriter.getPartitionIndex(partitionTimestamp);
++        if (partitionIndex < 0 || !txWriter.isPartitionRemotelyServed(partitionIndex)) {
++            return SWITCH_SKIPPED;
++        }
++        final long partitionNameTxn = txWriter.getPartitionNameTxn(partitionIndex);
++        final long rowCount = txWriter.getPartitionSize(partitionIndex);
++        final long parquetFileSize = txWriter.getPartitionParquetFileSize(partitionIndex);
++        int newPartitionDirLen = 0;
++        try {
++            setPathForNativePartition(path.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, partitionNameTxn);
++            final int partitionDirLen = path.size();
++            setPathForNativePartition(other.trimTo(pathSize), timestampType, partitionBy, partitionTimestamp, getTxn());
++            createDirsOrFail(ff, other, configuration.getMkDirMode());
++            newPartitionDirLen = other.size();
++            if (ff.length(localCopy) != parquetFileSize) {
++                ff.rmdir(other.slash());
++                newPartitionDirLen = 0;
++                return SWITCH_CHANGED;
++            }
++            other.concat(PARQUET_PARTITION_NAME);
++            if (ff.rename(localCopy, other.$()) != FILES_RENAME_OK) {
++                throw CairoException.critical(ff.errno()).put("could not move local parquet copy [from=").put(localCopy)
++                        .put(", to=").put(other).put(']');
++            }
++            path.trimTo(partitionDirLen).concat(PARQUET_METADATA_FILE_NAME);
++            other.trimTo(newPartitionDirLen).concat(PARQUET_METADATA_FILE_NAME);
++            if (ff.hardLink(path.$(), other.$()) != FILES_RENAME_OK) {
++                throw CairoException.critical(ff.errno()).put("could not link parquet metadata [from=").put(path)
++                        .put(", to=").put(other).put(']');
++            }
++            path.trimTo(partitionDirLen);
++            other.trimTo(newPartitionDirLen);
++            linkPartitionIndexFiles(partitionTimestamp, partitionNameTxn, partitionDirLen, newPartitionDirLen);
++
++            txWriter.updatePartitionSizeAndTxnByRawIndex(partitionIndex * LONGS_PER_TX_ATTACHED_PARTITION, rowCount);
++            txWriter.setPartitionParquet(partitionTimestamp, parquetFileSize);
++            txWriter.setPartitionParquetGenerated(partitionIndex, true);
++            txWriter.setPartitionRemote(partitionIndex, false);
++            txWriter.bumpPartitionTableVersion();
++            commitTxWriter();
++            LOG.info().$("switched remote partition to local [table=").$(tableToken)
++                    .$(", partition=").$ts(timestampDriver, partitionTimestamp).I$();
++        } catch (Throwable e) {
++            if (newPartitionDirLen > 0) {
++                ff.rmdir(other.trimTo(newPartitionDirLen).slash());
++            }
++            throw e;
++        } finally {
++            path.trimTo(pathSize);
++            other.trimTo(pathSize);
++        }
++        try {
++            safeDeletePartitionDir(partitionTimestamp, partitionNameTxn);
++        } catch (Throwable e) {
++            handleHousekeepingException(e);
++        }
++        return SWITCH_OK;
++    }
++
++    private void generateParquetMetadata(LPSZ parquetFile, long parquetFileSize, LPSZ parquetMetaFile) {
++        final long parquetFd = ff.openRO(parquetFile);
++        if (parquetFd < 0) {
++            throw CairoException.critical(ff.errno()).put("could not open parquet file [path=").put(parquetFile).put(']');
++        }
++        final long parquetMetaFd = ff.openRW(parquetMetaFile, CairoConfiguration.O_NONE);
++        if (parquetMetaFd < 0) {
++            ff.close(parquetFd);
++            throw CairoException.critical(ff.errno()).put("could not create parquet metadata file [path=").put(parquetMetaFile).put(']');
++        }
++        try {
++            final long allocator = Unsafe.getNativeAllocator(MemoryTag.NATIVE_PARQUET_PARTITION_UPDATER);
++            ParquetMetadataWriter.generate(allocator, Files.toOsFd(parquetFd), parquetFileSize, Files.toOsFd(parquetMetaFd));
++            if (configuration.getCommitMode() != CommitMode.NOSYNC) {
++                ff.fsync(parquetMetaFd);
++            }
++        } finally {
++            ff.close(parquetFd);
++            ff.close(parquetMetaFd);
++        }
++    }
++
+     /**
+      * Processes writer command queue to execute writer async commands such as replication and table alters.
+      * Does not accept structure changes, e.g., equivalent to tick(false)
+diff --git a/core/src/main/java/io/questdb/cairo/policy/RemotePartitions.java b/core/src/main/java/io/questdb/cairo/policy/RemotePartitions.java
+new file mode 100644
+index 0000000000..e6d7cd8094
+--- /dev/null
++++ b/core/src/main/java/io/questdb/cairo/policy/RemotePartitions.java
+@@ -0,0 +1,138 @@
++/*******************************************************************************
++ *     ___                  _   ____  ____
++ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
++ *   | | | | | | |/ _ \/ __| __| | | |  _ \
++ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
++ *    \__\_\\__,_|\___||___/\__|____/|____/
++ *
++ *  Copyright (c) 2014-2019 Appsicle
++ *  Copyright (c) 2019-2026 QuestDB
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *  http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ *
++ ******************************************************************************/
++
++
++package io.questdb.cairo.policy;
++
++import io.questdb.cairo.CairoEngine;
++import io.questdb.cairo.CairoException;
++import io.questdb.cairo.PartitionBy;
++import io.questdb.cairo.TableReader;
++import io.questdb.cairo.TableToken;
++import io.questdb.cairo.TableWriter;
++import io.questdb.cairo.TxReader;
++import io.questdb.std.str.Path;
++
++/**
++ * Entry points for a cold-storage extension (the qdb.tier plugin) to move a partition between
++ * local disk and a Parquet file served from object storage, with the table writer, gaplessly.
++ * <p>
++ * Each call runs one {@link TableWriter} step: directly when the writer is free, otherwise through
++ * the writer's command queue, which WAL apply drains between batches (the same mechanism the
++ * storage policy job uses), so it neither waits for nor blocks ingestion for long.
++ */
++public final class RemotePartitions {
++    /** the writer did not run the step in time; retry later */
++    public static final int BUSY = -4;
++
++    private RemotePartitions() {
++    }
++
++    /**
++     * The version of a partition as the next {@link #switchToRemote} will check it:
++     * {name txn, row count, data version}, or null when the table has no such partition.
++     * Take it before verifying the partition's rows, pass it to the switch.
++     */
++    public static long[] stamp(CairoEngine engine, TableToken tableToken, String partitionName) {
++        try (TableReader reader = engine.getReader(tableToken)) {
++            final long ts = PartitionBy.parsePartitionDirName(partitionName, reader.getMetadata().getTimestampType(), reader.getPartitionedBy());
++            final TxReader tx = reader.getTxFile();
++            final int index = tx.getPartitionIndex(tx.getLogicalPartitionTimestamp(ts));
++            if (index < 0) {
++                return null;
++            }
++            return new long[]{tx.getPartitionNameTxn(index), tx.getPartitionSize(index), TableWriter.getPartitionDataVersion(tx, index)};
++        }
++    }
++
++    /** true when the partition is served from the cold store */
++    public static boolean isRemotelyServed(CairoEngine engine, TableToken tableToken, String partitionName) {
++        try (TableReader reader = engine.getReader(tableToken)) {
++            final long ts = PartitionBy.parsePartitionDirName(partitionName, reader.getMetadata().getTimestampType(), reader.getPartitionedBy());
++            final TxReader tx = reader.getTxFile();
++            final int index = tx.getPartitionIndex(tx.getLogicalPartitionTimestamp(ts));
++            return index > -1 && tx.isPartitionRemotelyServed(index);
++        }
++    }
++
++    /**
++     * Re-points a partition at {@code parquetFile} (the same rows, served from a read-only mount of
++     * the object store) and marks it remote. See {@link TableWriter#switchPartitionToRemoteParquet}.
++     *
++     * @return TableWriter.SWITCH_OK / SWITCH_SKIPPED / SWITCH_CHANGED, or BUSY
++     */
++    public static int switchToRemote(
++            CairoEngine engine,
++            TableToken tableToken,
++            String partitionName,
++            String parquetFile,
++            long[] stamp,
++            long timeoutMillis
++    ) {
++        return onWriter(engine, tableToken, timeoutMillis, writer -> {
++            final long ts = partitionTimestamp(writer, partitionName);
++            try (Path p = new Path()) {
++                return writer.switchPartitionToRemoteParquet(ts, p.of(parquetFile).$(), stamp[1], stamp[0], stamp[2]);
++            }
++        });
++    }
++
++    /**
++     * Makes a remotely served partition local again from {@code localCopy}, the caller's copy of the
++     * remote file on the database's file system (copied outside the writer, so WAL apply is not held
++     * up by the download). See {@link TableWriter#switchRemotePartitionToLocal}.
++     */
++    public static int switchToLocal(CairoEngine engine, TableToken tableToken, String partitionName, String localCopy, long timeoutMillis) {
++        return onWriter(engine, tableToken, timeoutMillis, writer -> {
++            try (Path p = new Path()) {
++                return writer.switchRemotePartitionToLocal(partitionTimestamp(writer, partitionName), p.of(localCopy).$());
++            }
++        });
++    }
++
++    private static int onWriter(CairoEngine engine, TableToken tableToken, long timeoutMillis, StoragePolicyWriterCommand.Step step) {
++        final StoragePolicyWriterCommand command = new StoragePolicyWriterCommand(tableToken, step);
++        final TableWriter writer = engine.getWriterOrPublishCommand(tableToken, command);
++        if (writer != null) {
++            try {
++                return step.run(writer);
++            } finally {
++                writer.close();
++                if (tableToken.isWal()) {
++                    engine.notifyWalTxnRepublisher(tableToken);
++                }
++            }
++        }
++        final int result = command.await(timeoutMillis);
++        return result == -1 ? BUSY : result;
++    }
++
++    private static long partitionTimestamp(TableWriter writer, String partitionName) {
++        try {
++            return PartitionBy.parsePartitionDirName(partitionName, writer.getMetadata().getTimestampType(), writer.getPartitionBy());
++        } catch (CairoException e) {
++            throw CairoException.nonCritical().put("bad partition name [name=").put(partitionName).put(']');
++        }
++    }
++}
+diff --git a/core/src/main/java/io/questdb/cairo/policy/StoragePolicy.java b/core/src/main/java/io/questdb/cairo/policy/StoragePolicy.java
+new file mode 100644
+index 0000000000..153914c55e
+--- /dev/null
++++ b/core/src/main/java/io/questdb/cairo/policy/StoragePolicy.java
+@@ -0,0 +1,292 @@
++/*******************************************************************************
++ *     ___                  _   ____  ____
++ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
++ *   | | | | | | |/ _ \/ __| __| | | |  _ \
++ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
++ *    \__\_\\__,_|\___||___/\__|____/|____/
++ *
++ *  Copyright (c) 2014-2019 Appsicle
++ *  Copyright (c) 2019-2026 QuestDB
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *  http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ *
++ ******************************************************************************/
++
++package io.questdb.cairo.policy;
++
++import io.questdb.cairo.CairoConfiguration;
++import io.questdb.cairo.CairoException;
++import io.questdb.cairo.TableToken;
++import io.questdb.log.Log;
++import io.questdb.log.LogFactory;
++import io.questdb.std.str.CharSink;
++import io.questdb.std.str.StringSink;
++import org.jetbrains.annotations.Nullable;
++
++import java.io.IOException;
++import java.nio.ByteBuffer;
++import java.nio.channels.FileChannel;
++import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.nio.file.NoSuchFileException;
++import java.nio.file.Path;
++import java.nio.file.Paths;
++import java.nio.file.StandardCopyOption;
++import java.nio.file.StandardOpenOption;
++
++/**
++ * Storage policy of a table: after how long a partition is converted to Parquet and, with cold
++ * storage, moved to object storage ({@code TO REMOTE}) and dropped everywhere ({@code DROP REMOTE}),
++ * and whether the policy is currently enabled.
++ * <p>
++ * This module only converts to Parquet. The remote stages are carried out by a cold-storage
++ * extension (the qdb.tier plugin), which announces itself with {@link #enableRemoteStages}; without
++ * one, SQL that sets a remote stage is rejected.
++ * <p>
++ * The definition is kept in a small text file next to the table's own files
++ * ({@value #FILE_NAME}), so it follows the table directory: it survives restarts and renames
++ * and disappears with DROP TABLE, without changing the table's _meta format.
++ * <p>
++ * Every threshold uses the same encoding as table TTL: a positive value is a number of hours, a
++ * negative value is a number of months, 0 means the stage is not set. Partition age is measured from the partition's
++ * start (see {@link io.questdb.cairo.TableUtils#checkStoragePolicyTtl}).
++ */
++public final class StoragePolicy {
++    public static final String FILE_NAME = "_storage_policy";
++    private static final Log LOG = LogFactory.getLog(StoragePolicy.class);
++    private static final String TMP_SUFFIX = ".tmp";
++    private static volatile String remoteStagesProvider;
++    private final int dropRemote;
++    private final boolean enabled;
++    private final int toParquet;
++    private final int toRemote;
++
++    public StoragePolicy(int toParquet, boolean enabled) {
++        this(toParquet, 0, 0, enabled);
++    }
++
++    public StoragePolicy(int toParquet, int toRemote, int dropRemote, boolean enabled) {
++        this.toParquet = toParquet;
++        this.toRemote = toRemote;
++        this.dropRemote = dropRemote;
++        this.enabled = enabled;
++    }
++
++    /**
++     * Called by a cold-storage extension at startup: from then on TO REMOTE and DROP REMOTE are
++     * accepted in STORAGE POLICY(...).
++     */
++    public static void enableRemoteStages(String provider) {
++        remoteStagesProvider = provider;
++    }
++
++    public static @Nullable String getRemoteStagesProvider() {
++        return remoteStagesProvider;
++    }
++
++    /**
++     * Approximate length of a TTL-encoded interval in hours (a month counts as 30 days), for
++     * ordering stages only.
++     */
++    public static long approxHours(int ttl) {
++        return ttl >= 0 ? ttl : -ttl * 30L * 24;
++    }
++
++    public static boolean delete(CairoConfiguration configuration, TableToken tableToken) {
++        try {
++            return Files.deleteIfExists(file(configuration, tableToken));
++        } catch (IOException e) {
++            throw CairoException.critical(0).put("could not remove storage policy [table=").put(tableToken.getTableName())
++                    .put(", error=").put(e.getMessage()).put(']');
++        }
++    }
++
++    /**
++     * Reads the policy of the table, or returns null when the table has none. A malformed file is
++     * logged and treated as "no policy" so one bad file cannot stop the job for other tables.
++     */
++    public static @Nullable StoragePolicy read(CairoConfiguration configuration, TableToken tableToken) {
++        final Path file = file(configuration, tableToken);
++        final String text;
++        try {
++            text = Files.readString(file, StandardCharsets.UTF_8);
++        } catch (NoSuchFileException e) {
++            return null;
++        } catch (IOException e) {
++            LOG.error().$("could not read storage policy [table=").$(tableToken).$(", error=").$(e.getMessage()).I$();
++            return null;
++        }
++        int toParquet = 0;
++        int toRemote = 0;
++        int dropRemote = 0;
++        boolean enabled = true;
++        for (String line : text.split("\n")) {
++            line = line.trim();
++            if (line.isEmpty() || line.charAt(0) == '#') {
++                continue;
++            }
++            final int eq = line.indexOf('=');
++            if (eq < 1) {
++                continue;
++            }
++            final String key = line.substring(0, eq).trim();
++            final String value = line.substring(eq + 1).trim();
++            try {
++                switch (key) {
++                    case "to_parquet" -> toParquet = Integer.parseInt(value);
++                    case "to_remote" -> toRemote = Integer.parseInt(value);
++                    case "drop_remote" -> dropRemote = Integer.parseInt(value);
++                    case "enabled" -> enabled = Boolean.parseBoolean(value);
++                    default -> {
++                        // unknown keys are ignored, newer files stay readable
++                    }
++                }
++            } catch (NumberFormatException e) {
++                LOG.error().$("invalid storage policy value [table=").$(tableToken).$(", line=").$(line).I$();
++                return null;
++            }
++        }
++        if (toParquet == 0 && toRemote == 0) {
++            return null;
++        }
++        return new StoragePolicy(toParquet, toRemote, dropRemote, enabled);
++    }
++
++    /**
++     * Appends the policy as it is written in SQL, e.g.
++     * {@code STORAGE POLICY(TO PARQUET 3 DAYS, TO REMOTE 1 WEEK, DROP REMOTE 1 YEAR)}.
++     */
++    public static void toSql(StoragePolicy policy, CharSink<?> sink) {
++        sink.putAscii("STORAGE POLICY(");
++        stagesToSink(policy, sink);
++        sink.putAscii(')');
++    }
++
++    /**
++     * Appends the stages, e.g. {@code TO PARQUET 3 DAYS, TO REMOTE 1 WEEK}.
++     */
++    public static void stagesToSink(StoragePolicy policy, CharSink<?> sink) {
++        boolean first = true;
++        if (policy.toParquet != 0) {
++            sink.putAscii("TO PARQUET ");
++            ttlToSink(policy.toParquet, sink);
++            first = false;
++        }
++        if (policy.toRemote != 0) {
++            sink.putAscii(first ? "TO REMOTE " : ", TO REMOTE ");
++            ttlToSink(policy.toRemote, sink);
++            first = false;
++        }
++        if (policy.dropRemote != 0) {
++            sink.putAscii(first ? "DROP REMOTE " : ", DROP REMOTE ");
++            ttlToSink(policy.dropRemote, sink);
++        }
++    }
++
++    /**
++     * Appends a TTL in hours (positive) or months (negative) as e.g. "3 DAYS" or "1 MONTH".
++     */
++    public static void ttlToSink(int ttl, CharSink<?> sink) {
++        String unit;
++        if (ttl > 0) {
++            unit = "HOUR";
++            if (ttl % 24 == 0) {
++                unit = "DAY";
++                ttl /= 24;
++                if (ttl % 7 == 0) {
++                    unit = "WEEK";
++                    ttl /= 7;
++                }
++            }
++        } else {
++            ttl = -ttl;
++            unit = "MONTH";
++            if (ttl % 12 == 0) {
++                unit = "YEAR";
++                ttl /= 12;
++            }
++        }
++        sink.put(ttl).put(' ').putAscii(unit);
++        if (ttl != 1) {
++            sink.putAscii('S');
++        }
++    }
++
++    public static String ttlToString(int ttl) {
++        final StringSink sink = new StringSink();
++        ttlToSink(ttl, sink);
++        return sink.toString();
++    }
++
++    /**
++     * Writes the policy durably: a temp file is written and synced, then renamed over the old one.
++     */
++    public static void write(CairoConfiguration configuration, TableToken tableToken, StoragePolicy policy) {
++        final Path file = file(configuration, tableToken);
++        final Path tmp = file.resolveSibling(FILE_NAME + TMP_SUFFIX);
++        final String text = "# storage policy, managed by ALTER TABLE ... SET/DROP/ENABLE/DISABLE STORAGE POLICY\n"
++                + "to_parquet=" + policy.toParquet + '\n'
++                + (policy.toRemote != 0 ? "to_remote=" + policy.toRemote + '\n' : "")
++                + (policy.dropRemote != 0 ? "drop_remote=" + policy.dropRemote + '\n' : "")
++                + "enabled=" + policy.enabled + '\n';
++        try {
++            try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE)) {
++                final ByteBuffer buf = ByteBuffer.wrap(text.getBytes(StandardCharsets.UTF_8));
++                while (buf.hasRemaining()) {
++                    ch.write(buf);
++                }
++                ch.force(true);
++            }
++            Files.move(tmp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
++        } catch (IOException e) {
++            throw CairoException.critical(0).put("could not write storage policy [table=").put(tableToken.getTableName())
++                    .put(", error=").put(e.getMessage()).put(']');
++        }
++    }
++
++    private static Path file(CairoConfiguration configuration, TableToken tableToken) {
++        return Paths.get(configuration.getDbRoot().toString(), tableToken.getDirName(), FILE_NAME);
++    }
++
++    public int getDropRemote() {
++        return dropRemote;
++    }
++
++    public int getToParquet() {
++        return toParquet;
++    }
++
++    /**
++     * When the Parquet conversion is due: TO PARQUET, or TO REMOTE when only that is set (a remote
++     * partition is always Parquet).
++     */
++    public int getConvertAfter() {
++        return toParquet != 0 ? toParquet : toRemote;
++    }
++
++    public int getToRemote() {
++        return toRemote;
++    }
++
++    public boolean hasRemoteStages() {
++        return toRemote != 0 || dropRemote != 0;
++    }
++
++    public boolean isEnabled() {
++        return enabled;
++    }
++
++    public StoragePolicy withEnabled(boolean enabled) {
++        return new StoragePolicy(toParquet, toRemote, dropRemote, enabled);
++    }
++}
+diff --git a/core/src/main/java/io/questdb/cairo/policy/StoragePolicyJob.java b/core/src/main/java/io/questdb/cairo/policy/StoragePolicyJob.java
+new file mode 100644
+index 0000000000..c86d297d69
+--- /dev/null
++++ b/core/src/main/java/io/questdb/cairo/policy/StoragePolicyJob.java
+@@ -0,0 +1,409 @@
++/*+*****************************************************************************
++ *     ___                  _   ____  ____
++ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
++ *   | | | | | | |/ _ \/ __| __| | | |  _ \
++ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
++ *    \__\_\\__,_|\___||___/\__|____/|____/
++ *
++ *  Copyright (c) 2014-2019 Appsicle
++ *  Copyright (c) 2019-2026 QuestDB
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *  http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ *
++ ******************************************************************************/
++
++package io.questdb.cairo.policy;
++
++import io.questdb.cairo.CairoConfiguration;
++import io.questdb.cairo.CairoEngine;
++import io.questdb.cairo.CairoException;
++import io.questdb.cairo.ColumnType;
++import io.questdb.cairo.PartitionBy;
++import io.questdb.cairo.TableReader;
++import io.questdb.cairo.TableToken;
++import io.questdb.cairo.TableUtils;
++import io.questdb.cairo.TableWriter;
++import io.questdb.cairo.TimestampDriver;
++import io.questdb.cairo.TxReader;
++import io.questdb.cairo.TxWriter;
++import io.questdb.griffin.engine.table.parquet.PartitionEncoder;
++import io.questdb.log.Log;
++import io.questdb.log.LogFactory;
++import io.questdb.std.LongHashSet;
++import io.questdb.std.LongList;
++import io.questdb.std.ObjHashSet;
++import io.questdb.tasks.TableWriterTask;
++import org.jetbrains.annotations.Nullable;
++
++import java.io.Closeable;
++import java.util.concurrent.ConcurrentHashMap;
++
++/**
++ * Background offloader that applies {@link StoragePolicy} TO PARQUET to every table that has one.
++ * <p>
++ * It runs on its own thread. A WAL table's partition is handed to QuestDB's partition compaction
++ * job ({@code PartitionCompactionRequestQueue#tryRequestParquetConversion}, QuestDB 10.2+): that job
++ * encodes the logical partition (split and composite folders folded into one file) off a
++ * {@link TableReader} snapshot and has the writer swap the file in only if no source folder changed
++ * meanwhile, so WAL apply never waits for the encode. The request is fire-and-forget; a later pass
++ * finds the partition converted (and counts it) or asks again.
++ * <p>
++ * A non-WAL table has no data seqTxn to detect a concurrent change, so it is converted in one step
++ * under the writer lock with {@link TableWriter#convertPartitionNativeToParquet}, the same code
++ * path as {@code ALTER TABLE ... CONVERT PARTITION TO PARQUET}.
++ * <p>
++ * Writer steps (non-WAL conversion) run directly when the writer is free (taken with the lock reason
++ * "STORAGE POLICY", which WAL apply treats as an expected lock). When the writer is busy, e.g. held
++ * by WAL apply under continuous ingest, the step is published to the writer's command queue and
++ * WAL apply runs it between two applied batches, so the policy is not starved by ingestion.
++ * <p>
++ * The job keeps no state of its own on disk: each pass re-reads the policies and the partition
++ * flags, so it resumes cleanly after a restart or a failure at any step.
++ */
++public class StoragePolicyJob implements Closeable, Runnable {
++    public static final String LOCK_REASON = TableWriterTask.getCommandName(TableWriterTask.CMD_STORAGE_POLICY);
++    private static final Log LOG = LogFactory.getLog(StoragePolicyJob.class);
++    private static final int OUTCOME_BUSY = 2;
++    private static final int OUTCOME_CHANGED = 1;
++    private static final int OUTCOME_CONTINUE = 3;
++    private static final int OUTCOME_DONE = 0;
++    private static final long STEP_WAIT_MILLIS = 60_000;
++    private final LongList candidates = new LongList();
++    private final long checkIntervalMillis;
++    private final CairoConfiguration configuration;
++    private final CairoEngine engine;
++    private final Object monitor = new Object();
++    private final long retryIntervalMillis;
++    private final ConcurrentHashMap<String, Status> statuses = new ConcurrentHashMap<>();
++    private final ObjHashSet<TableToken> tables = new ObjHashSet<>();
++    private volatile boolean running;
++    private Thread thread;
++    private boolean wakeRequested;
++
++    public StoragePolicyJob(CairoEngine engine) {
++        this.engine = engine;
++        this.configuration = engine.getConfiguration();
++        this.checkIntervalMillis = Math.max(1_000, configuration.getStoragePolicyCheckInterval());
++        this.retryIntervalMillis = Math.max(100, Math.min(checkIntervalMillis, configuration.getStoragePolicyRetryInterval()));
++    }
++
++    @Override
++    public void close() {
++        final Thread t;
++        synchronized (monitor) {
++            running = false;
++            monitor.notifyAll();
++            t = thread;
++            thread = null;
++        }
++        if (engine.getStoragePolicyJob() == this) {
++            engine.setStoragePolicyJob(null);
++        }
++        if (t != null && t != Thread.currentThread()) {
++            try {
++                // an encode in progress is not interruptible; wait for it, it is bounded by the partition size
++                t.join();
++            } catch (InterruptedException e) {
++                Thread.currentThread().interrupt();
++            }
++        }
++    }
++
++    public @Nullable Status getStatus(TableToken tableToken) {
++        return statuses.get(tableToken.getDirName());
++    }
++
++    /**
++     * Runs one pass over all tables on the calling thread. Returns true when some partition could
++     * not be processed because its writer was busy, i.e. when a retry soon is worthwhile.
++     */
++    public boolean runOnce() {
++        boolean retry = false;
++        tables.clear();
++        engine.getTableTokens(tables, false);
++        final long nowMicros = configuration.getMicrosecondClock().getTicks();
++        for (int i = 0, n = tables.size(); i < n && running; i++) {
++            final TableToken tableToken = tables.get(i);
++            if (tableToken.isMatView() || tableToken.isView() || tableToken.isLiveView()) {
++                continue;
++            }
++            final StoragePolicy policy = StoragePolicy.read(configuration, tableToken);
++            if (policy == null) {
++                statuses.remove(tableToken.getDirName());
++                continue;
++            }
++            final Status status = statuses.computeIfAbsent(tableToken.getDirName(), k -> new Status());
++            status.lastCheckMicros = nowMicros;
++            if (!policy.isEnabled()) {
++                status.pendingPartitions = 0;
++                continue;
++            }
++            try {
++                retry |= processTable(tableToken, policy, nowMicros, status);
++                status.lastError = null;
++            } catch (Throwable th) {
++                if (engine.isTableDropped(tableToken)) {
++                    continue;
++                }
++                status.lastError = th instanceof CairoException ce ? ce.getFlyweightMessage().toString() : th.toString();
++                LOG.error().$("storage policy failed [table=").$(tableToken).$(", error=").$(th).I$();
++            }
++        }
++        tables.clear();
++        return retry;
++    }
++
++    @Override
++    public void run() {
++        try {
++            // let the server finish starting before the first pass
++            boolean retry = waitFor(Math.min(checkIntervalMillis, 10_000));
++            while (running) {
++                try {
++                    retry = runOnce();
++                } catch (Throwable th) {
++                    LOG.error().$("storage policy pass failed [error=").$(th).I$();
++                }
++                if (!running) {
++                    break;
++                }
++                waitFor(retry ? retryIntervalMillis : checkIntervalMillis);
++            }
++        } finally {
++            LOG.info().$("storage policy job stopped").$();
++        }
++    }
++
++    public void start() {
++        synchronized (monitor) {
++            if (running) {
++                return;
++            }
++            running = true;
++            thread = new Thread(this, "questdb-storage-policy");
++            thread.setDaemon(true);
++            engine.setStoragePolicyJob(this);
++            thread.start();
++        }
++        LOG.info().$("storage policy job started [checkInterval=").$(checkIntervalMillis)
++                .$("ms, retryInterval=").$(retryIntervalMillis).$("ms]").$();
++    }
++
++    /**
++     * Asks the job to run a pass soon, e.g. after a policy was set or changed.
++     */
++    public void wakeUp() {
++        synchronized (monitor) {
++            wakeRequested = true;
++            monitor.notifyAll();
++        }
++    }
++
++    private static boolean isSplit(TxReader tx, int partitionIndex, long logicalTimestamp) {
++        return partitionIndex + 1 < tx.getPartitionCount()
++                && tx.getLogicalPartitionTimestamp(tx.getPartitionTimestampByIndex(partitionIndex + 1)) == logicalTimestamp;
++    }
++
++    private int convertNonWal(TableToken tableToken, long partitionTimestamp, Status status) {
++        // a non-WAL table has no data seqTxn to detect a concurrent change, so it is converted in
++        // one step with the writer, like ALTER TABLE ... CONVERT PARTITION TO PARQUET
++        return onWriter(tableToken, STEP_WAIT_MILLIS, writer -> {
++            final TxWriter tx = writer.getTxWriter();
++            final int index = tx.getPartitionIndex(partitionTimestamp);
++            if (index < 0 || tx.isPartitionParquet(index) || tx.isPartitionReadOnly(index)) {
++                return OUTCOME_DONE;
++            }
++            writer.convertPartitionNativeToParquet(partitionTimestamp, null, PartitionEncoder.DEFAULT_BLOOM_FILTER_FPP);
++            final int after = tx.getPartitionIndex(partitionTimestamp);
++            if (after > -1 && tx.isPartitionParquet(after)) {
++                onConverted(tableToken, writer.getMetadata().getTimestampType(), partitionTimestamp, status);
++                return OUTCOME_DONE;
++            }
++            return OUTCOME_CHANGED;
++        });
++    }
++
++    private int convertWal(TableToken tableToken, long partitionTimestamp, Status status) {
++        // QuestDB's partition compaction job converts it: it builds the Parquet file off a reader
++        // snapshot (folding split and composite folders on the way) and has the writer swap it in
++        // only if no folder changed meanwhile. The writer never waits for the encode.
++        try (TableReader reader = engine.getReader(tableToken)) {
++            final TxReader tx = reader.getTxFile();
++            final int index = tx.getPartitionIndex(partitionTimestamp);
++            if (index < 0 || tx.isPartitionParquet(index) || tx.isPartitionReadOnly(index)) {
++                return OUTCOME_DONE;
++            }
++        }
++        if (!engine.getPartitionCompactionRequestQueue().tryRequestParquetConversion(tableToken, partitionTimestamp)) {
++            // the queue is full: come back on the retry pass
++            return OUTCOME_BUSY;
++        }
++        status.requested.add(partitionTimestamp);
++        // pending until a later pass finds the partition converted
++        return OUTCOME_CHANGED;
++    }
++
++    /**
++     * Counts the partitions that the compaction job converted since the last pass, and forgets
++     * requests whose partition is gone.
++     */
++    private void collectConverted(TableToken tableToken, Status status) {
++        if (status.requested.size() == 0) {
++            return;
++        }
++        try (TableReader reader = engine.getReader(tableToken)) {
++            final TxReader tx = reader.getTxFile();
++            final int timestampType = reader.getMetadata().getTimestampType();
++            final LongList done = candidates;
++            done.clear();
++            for (int i = 0, n = status.requested.size(); i < n; i++) {
++                final long partitionTimestamp = status.requested.get(i);
++                final int index = tx.getPartitionIndex(partitionTimestamp);
++                if (index < 0) {
++                    done.add(partitionTimestamp);
++                } else if (tx.isPartitionParquet(index)) {
++                    done.add(partitionTimestamp);
++                    onConverted(tableToken, timestampType, partitionTimestamp, status);
++                }
++            }
++            for (int i = 0, n = done.size(); i < n; i++) {
++                status.requested.remove(done.getQuick(i));
++            }
++            done.clear();
++        }
++    }
++
++    /**
++     * Collects the logical partitions that are old enough and still (at least partly) native,
++     * oldest first. The active partition is never a candidate.
++     */
++    private void findCandidates(TableToken tableToken, int ttl, long nowMicros) {
++        candidates.clear();
++        try (TableReader reader = engine.getReader(tableToken)) {
++            if (!PartitionBy.isPartitioned(reader.getPartitionedBy()) || reader.getMetadata().getTimestampIndex() < 0) {
++                return;
++            }
++            final TxReader tx = reader.getTxFile();
++            final int partitionCount = tx.getPartitionCount();
++            if (partitionCount < 2) {
++                return;
++            }
++            final TimestampDriver driver = ColumnType.getTimestampDriver(reader.getMetadata().getTimestampType());
++            final long maxTimestamp = TableUtils.getMaxTimestamp(tx, driver, nowMicros, configuration.isTtlWallClockEnabled());
++            final long activePartition = tx.getLogicalPartitionTimestamp(tx.getMaxTimestamp());
++            long last = Long.MIN_VALUE;
++            for (int i = 0; i < partitionCount; i++) {
++                final long logical = tx.getLogicalPartitionTimestamp(tx.getPartitionTimestampByIndex(i));
++                if (logical >= activePartition) {
++                    break;
++                }
++                if (!TableUtils.checkStoragePolicyTtl(tx, driver, logical, maxTimestamp, ttl)) {
++                    // partitions are ordered, the rest are younger
++                    break;
++                }
++                if (logical != last && !tx.isPartitionParquet(i) && !tx.isPartitionReadOnly(i)) {
++                    candidates.add(logical);
++                    last = logical;
++                }
++            }
++        }
++    }
++
++    private boolean processTable(TableToken tableToken, StoragePolicy policy, long nowMicros, Status status) {
++        if (tableToken.isWal()) {
++            collectConverted(tableToken, status);
++        }
++        findCandidates(tableToken, policy.getConvertAfter(), nowMicros);
++        final int n = candidates.size();
++        status.pendingPartitions = n;
++        boolean retry = false;
++        for (int i = 0; i < n && running; i++) {
++            final long partitionTimestamp = candidates.getQuick(i);
++            final int outcome = tableToken.isWal()
++                    ? convertWal(tableToken, partitionTimestamp, status)
++                    : convertNonWal(tableToken, partitionTimestamp, status);
++            if (outcome == OUTCOME_DONE) {
++                status.pendingPartitions = Math.max(0, status.pendingPartitions - 1);
++            } else {
++                retry = true;
++                if (outcome == OUTCOME_BUSY) {
++                    // come back to this table on the retry pass
++                    break;
++                }
++            }
++        }
++        return retry;
++    }
++
++    private void onConverted(TableToken tableToken, int timestampType, long partitionTimestamp, Status status) {
++        status.lastConversionMicros = configuration.getMicrosecondClock().getTicks();
++        status.convertedPartitions++;
++        LOG.info().$("storage policy converted partition to parquet [table=").$(tableToken)
++                .$(", partition=").$ts(ColumnType.getTimestampDriver(timestampType), partitionTimestamp)
++                .I$();
++    }
++
++    /**
++     * Runs a step with the table writer: directly when the writer is free, otherwise through the
++     * writer's command queue (drained by WAL apply between batches). Returns OUTCOME_BUSY when
++     * the writer did not run the step within waitMillis.
++     */
++    private int onWriter(TableToken tableToken, long waitMillis, StoragePolicyWriterCommand.Step step) {
++        final StoragePolicyWriterCommand command = new StoragePolicyWriterCommand(tableToken, step);
++        final TableWriter writer = engine.getWriterOrPublishCommand(tableToken, command);
++        if (writer != null) {
++            try {
++                return step.run(writer);
++            } finally {
++                writer.close();
++                if (tableToken.isWal()) {
++                    // WAL apply backs off without rescheduling when it finds the writer held for
++                    // the storage policy, so let it know the writer is free again
++                    engine.notifyWalTxnRepublisher(tableToken);
++                }
++            }
++        }
++        final int result = command.await(waitMillis);
++        return result == -1 ? OUTCOME_BUSY : result;
++    }
++
++    private boolean waitFor(long millis) {
++        final long deadline = System.currentTimeMillis() + millis;
++        synchronized (monitor) {
++            while (running && !wakeRequested) {
++                final long left = deadline - System.currentTimeMillis();
++                if (left <= 0) {
++                    break;
++                }
++                try {
++                    monitor.wait(left);
++                } catch (InterruptedException e) {
++                    Thread.currentThread().interrupt();
++                    running = false;
++                }
++            }
++            wakeRequested = false;
++        }
++        return false;
++    }
++
++    public static class Status {
++        // logical partitions handed to the compaction job, not yet seen converted (job thread only)
++        final LongHashSet requested = new LongHashSet();
++        public volatile long convertedPartitions;
++        public volatile long lastCheckMicros = Long.MIN_VALUE;
++        public volatile long lastConversionMicros = Long.MIN_VALUE;
++        public volatile String lastError;
++        public volatile int pendingPartitions;
++    }
++}
+diff --git a/core/src/main/java/io/questdb/cairo/policy/StoragePolicySql.java b/core/src/main/java/io/questdb/cairo/policy/StoragePolicySql.java
+new file mode 100644
+index 0000000000..97a4a99259
+--- /dev/null
++++ b/core/src/main/java/io/questdb/cairo/policy/StoragePolicySql.java
+@@ -0,0 +1,301 @@
++/*+*****************************************************************************
++ *     ___                  _   ____  ____
++ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
++ *   | | | | | | |/ _ \/ __| __| | | |  _ \
++ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
++ *    \__\_\\__,_|\___||___/\__|____/|____/
++ *
++ *  Copyright (c) 2014-2019 Appsicle
++ *  Copyright (c) 2019-2026 QuestDB
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *  http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ *
++ ******************************************************************************/
++
++package io.questdb.cairo.policy;
++
++import io.questdb.cairo.CairoEngine;
++import io.questdb.cairo.PartitionBy;
++import io.questdb.cairo.TableToken;
++import io.questdb.cairo.sql.TableMetadata;
++import io.questdb.griffin.SqlException;
++import io.questdb.griffin.SqlExecutionContext;
++import io.questdb.griffin.SqlKeywords;
++import io.questdb.griffin.SqlParser;
++import io.questdb.griffin.SqlUtil;
++import io.questdb.griffin.engine.ops.CreateTableOperationBuilderImpl;
++import io.questdb.std.Chars;
++import io.questdb.std.GenericLexer;
++import org.jetbrains.annotations.Nullable;
++
++/**
++ * SQL side of storage policies:
++ * <pre>
++ * CREATE TABLE ... PARTITION BY DAY [TTL ...] STORAGE POLICY(TO PARQUET 3 DAYS) [WAL]
++ * ALTER TABLE t SET STORAGE POLICY(TO PARQUET 3d)
++ * ALTER TABLE t DROP STORAGE POLICY
++ * ALTER TABLE t ENABLE STORAGE POLICY
++ * ALTER TABLE t DISABLE STORAGE POLICY
++ * </pre>
++ * The grammar follows QuestDB Enterprise: {@code TO PARQUET}, {@code TO REMOTE}, {@code DROP REMOTE}.
++ * The remote stages need a cold-storage extension ({@link StoragePolicy#enableRemoteStages}); without
++ * one they are rejected. {@code DROP LOCAL} is implied by TO REMOTE (a remote partition keeps no
++ * local data) and rejected.
++ */
++public final class StoragePolicySql {
++
++    private StoragePolicySql() {
++    }
++
++    /**
++     * Handles ALTER TABLE t DROP STORAGE POLICY. The lexer is positioned on STORAGE.
++     */
++    public static void alterDrop(
++            CairoEngine engine,
++            SqlExecutionContext executionContext,
++            GenericLexer lexer,
++            TableToken tableToken,
++            int tableNamePosition
++    ) throws SqlException {
++        expectPolicy(lexer);
++        expectEnd(lexer);
++        checkTable(tableToken, tableNamePosition);
++        executionContext.getSecurityContext().authorizeAlterTableConvertPartitionToParquet(tableToken);
++        if (!StoragePolicy.delete(engine.getConfiguration(), tableToken)) {
++            throw SqlException.$(tableNamePosition, "table has no storage policy [table=").put(tableToken.getTableName()).put(']');
++        }
++        wakeUp(engine);
++    }
++
++    /**
++     * Handles ALTER TABLE t ENABLE|DISABLE STORAGE POLICY. The lexer is positioned on STORAGE.
++     */
++    public static void alterEnable(
++            CairoEngine engine,
++            SqlExecutionContext executionContext,
++            GenericLexer lexer,
++            TableToken tableToken,
++            int tableNamePosition,
++            boolean enable
++    ) throws SqlException {
++        expectPolicy(lexer);
++        expectEnd(lexer);
++        checkTable(tableToken, tableNamePosition);
++        executionContext.getSecurityContext().authorizeAlterTableConvertPartitionToParquet(tableToken);
++        final StoragePolicy policy = StoragePolicy.read(engine.getConfiguration(), tableToken);
++        if (policy == null) {
++            throw SqlException.$(tableNamePosition, "table has no storage policy [table=").put(tableToken.getTableName()).put(']');
++        }
++        if (policy.isEnabled() != enable) {
++            StoragePolicy.write(engine.getConfiguration(), tableToken, policy.withEnabled(enable));
++        }
++        wakeUp(engine);
++    }
++
++    /**
++     * Handles ALTER TABLE t SET STORAGE POLICY(...). The lexer is positioned on STORAGE.
++     */
++    public static void alterSet(
++            CairoEngine engine,
++            SqlExecutionContext executionContext,
++            GenericLexer lexer,
++            TableToken tableToken,
++            int tableNamePosition
++    ) throws SqlException {
++        expectPolicy(lexer);
++        checkTable(tableToken, tableNamePosition);
++        final int partitionBy;
++        try (TableMetadata metadata = engine.getTableMetadata(tableToken)) {
++            partitionBy = metadata.getPartitionBy();
++            if (!PartitionBy.isPartitioned(partitionBy) || metadata.getTimestampIndex() < 0) {
++                throw SqlException.$(tableNamePosition, "storage policy requires a partitioned table with a designated timestamp");
++            }
++        }
++        final StoragePolicy policy = parsePolicyBody(lexer, partitionBy);
++        expectEnd(lexer);
++        executionContext.getSecurityContext().authorizeAlterTableConvertPartitionToParquet(tableToken);
++        StoragePolicy.write(engine.getConfiguration(), tableToken, policy);
++        wakeUp(engine);
++    }
++
++    public static boolean isPolicyKeyword(CharSequence tok) {
++        return tok != null && Chars.equalsLowerCaseAscii(tok, "policy");
++    }
++
++    public static boolean isStorageKeyword(CharSequence tok) {
++        return tok != null && Chars.equalsLowerCaseAscii(tok, "storage");
++    }
++
++    /**
++     * Parses {@code STORAGE POLICY(...)} in CREATE TABLE. The lexer is positioned right after
++     * STORAGE; returns the token that follows the clause.
++     */
++    public static CharSequence parseCreateClause(
++            GenericLexer lexer,
++            int storagePosition,
++            int partitionBy,
++            boolean isMatView,
++            CreateTableOperationBuilderImpl builder
++    ) throws SqlException {
++        if (isMatView) {
++            throw SqlException.$(storagePosition, "storage policy is not supported for materialized views");
++        }
++        if (!PartitionBy.isPartitioned(partitionBy)) {
++            throw SqlException.$(storagePosition, "storage policy requires a partitioned table with a designated timestamp");
++        }
++        if (builder.getStoragePolicy() != null) {
++            throw SqlException.$(storagePosition, "duplicate STORAGE POLICY clause");
++        }
++        expectPolicy(lexer);
++        builder.setStoragePolicy(parsePolicyBody(lexer, partitionBy));
++        return SqlUtil.fetchNext(lexer);
++    }
++
++    /**
++     * Called by CREATE TABLE once the table exists.
++     */
++    public static void onTableCreated(CairoEngine engine, TableToken tableToken, @Nullable StoragePolicy policy) {
++        if (policy != null && tableToken != null) {
++            StoragePolicy.write(engine.getConfiguration(), tableToken, policy);
++            wakeUp(engine);
++        }
++    }
++
++    /**
++     * Parses the parenthesised stage list that follows STORAGE POLICY. The lexer is positioned right
++     * after POLICY. Thresholds are TTL-encoded (hours if positive, months if negative).
++     */
++    public static StoragePolicy parsePolicyBody(GenericLexer lexer, int partitionBy) throws SqlException {
++        CharSequence tok = SqlUtil.fetchNext(lexer);
++        if (tok == null || !Chars.equals(tok, '(')) {
++            throw SqlException.$(tok == null ? lexer.getPosition() : lexer.lastTokenPosition(), "'(' expected");
++        }
++        int toParquet = 0;
++        int toRemote = 0;
++        int dropRemote = 0;
++        int toRemotePos = 0;
++        int dropRemotePos = 0;
++        while (true) {
++            tok = SqlUtil.fetchNext(lexer);
++            if (tok == null) {
++                throw SqlException.$(lexer.getPosition(), "'TO PARQUET' expected");
++            }
++            final int stagePos = lexer.lastTokenPosition();
++            if (SqlKeywords.isToKeyword(tok)) {
++                tok = SqlUtil.fetchNext(lexer);
++                if (tok != null && SqlKeywords.isParquetKeyword(tok)) {
++                    if (toParquet != 0) {
++                        throw SqlException.$(stagePos, "duplicate 'TO PARQUET' setting");
++                    }
++                    toParquet = parseInterval(lexer, partitionBy, "TO PARQUET");
++                } else if (tok != null && Chars.equalsLowerCaseAscii(tok, "remote")) {
++                    checkRemote(stagePos, "TO REMOTE");
++                    if (toRemote != 0) {
++                        throw SqlException.$(stagePos, "duplicate 'TO REMOTE' setting");
++                    }
++                    toRemotePos = stagePos;
++                    toRemote = parseInterval(lexer, partitionBy, "TO REMOTE");
++                } else {
++                    throw SqlException.$(tok == null ? lexer.getPosition() : lexer.lastTokenPosition(), "'parquet' or 'remote' expected");
++                }
++            } else if (SqlKeywords.isDropKeyword(tok)) {
++                tok = SqlUtil.fetchNext(lexer);
++                if (tok != null && Chars.equalsLowerCaseAscii(tok, "local")) {
++                    throw SqlException.$(stagePos, "DROP LOCAL is implied by TO REMOTE (a remote partition keeps no local data); use TTL for local-only retention");
++                }
++                if (tok != null && Chars.equalsLowerCaseAscii(tok, "remote")) {
++                    checkRemote(stagePos, "DROP REMOTE");
++                    if (dropRemote != 0) {
++                        throw SqlException.$(stagePos, "duplicate 'DROP REMOTE' setting");
++                    }
++                    dropRemotePos = stagePos;
++                    dropRemote = parseInterval(lexer, partitionBy, "DROP REMOTE");
++                } else {
++                    throw SqlException.$(tok == null ? lexer.getPosition() : lexer.lastTokenPosition(), "'local' or 'remote' expected");
++                }
++            } else {
++                throw SqlException.$(stagePos, "'TO PARQUET' expected");
++            }
++
++            tok = SqlUtil.fetchNext(lexer);
++            if (tok == null) {
++                throw SqlException.$(lexer.getPosition(), "')' expected");
++            }
++            if (Chars.equals(tok, ')')) {
++                break;
++            }
++            if (!Chars.equals(tok, ',')) {
++                throw SqlException.$(lexer.lastTokenPosition(), "',' or ')' expected");
++            }
++        }
++        if (dropRemote != 0 && toRemote == 0) {
++            throw SqlException.$(dropRemotePos, "DROP REMOTE needs TO REMOTE");
++        }
++        if (toRemote != 0 && toParquet != 0 && StoragePolicy.approxHours(toRemote) < StoragePolicy.approxHours(toParquet)) {
++            throw SqlException.$(toRemotePos, "TO REMOTE must not come before TO PARQUET");
++        }
++        if (dropRemote != 0 && StoragePolicy.approxHours(dropRemote) <= StoragePolicy.approxHours(toRemote)) {
++            throw SqlException.$(dropRemotePos, "DROP REMOTE must come after TO REMOTE");
++        }
++        if (toParquet == 0 && toRemote == 0) {
++            throw SqlException.$(lexer.getPosition(), "'TO PARQUET' expected");
++        }
++        return new StoragePolicy(toParquet, toRemote, dropRemote, true);
++    }
++
++    private static void checkRemote(int pos, String stage) throws SqlException {
++        if (StoragePolicy.getRemoteStagesProvider() == null) {
++            throw SqlException.$(pos, stage).put(" needs cold storage: enable it with QDB_TIER_ENABLED=true (qdb.tier); this server supports TO PARQUET only");
++        }
++    }
++
++    private static int parseInterval(GenericLexer lexer, int partitionBy, String stage) throws SqlException {
++        final int pos = lexer.getPosition();
++        final int v = SqlParser.parseTtlHoursOrMonths(lexer);
++        if (v == 0) {
++            throw SqlException.$(pos, stage).put(" interval must be positive");
++        }
++        PartitionBy.validateTtlGranularity(partitionBy, v, pos);
++        return v;
++    }
++
++    private static void checkTable(TableToken tableToken, int tableNamePosition) throws SqlException {
++        if (tableToken.isMatView()) {
++            throw SqlException.$(tableNamePosition, "storage policy is not supported for materialized views");
++        }
++        if (tableToken.isView() || tableToken.isLiveView()) {
++            throw SqlException.$(tableNamePosition, "storage policy is not supported for views");
++        }
++    }
++
++    private static void expectEnd(GenericLexer lexer) throws SqlException {
++        final CharSequence tok = SqlUtil.fetchNext(lexer);
++        if (tok != null && !Chars.equals(tok, ';')) {
++            throw SqlException.$(lexer.lastTokenPosition(), "unexpected token [").put(tok).put(']');
++        }
++    }
++
++    private static void expectPolicy(GenericLexer lexer) throws SqlException {
++        final CharSequence tok = SqlUtil.fetchNext(lexer);
++        if (!isPolicyKeyword(tok)) {
++            throw SqlException.$(tok == null ? lexer.getPosition() : lexer.lastTokenPosition(), "'policy' expected");
++        }
++    }
++
++    private static void wakeUp(CairoEngine engine) {
++        final StoragePolicyJob job = engine.getStoragePolicyJob();
++        if (job != null) {
++            job.wakeUp();
++        }
++    }
++}
+diff --git a/core/src/main/java/io/questdb/cairo/policy/StoragePolicyWriterCommand.java b/core/src/main/java/io/questdb/cairo/policy/StoragePolicyWriterCommand.java
+new file mode 100644
+index 0000000000..19d37c12d9
+--- /dev/null
++++ b/core/src/main/java/io/questdb/cairo/policy/StoragePolicyWriterCommand.java
+@@ -0,0 +1,184 @@
++/*+*****************************************************************************
++ *     ___                  _   ____  ____
++ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
++ *   | | | | | | |/ _ \/ __| __| | | |  _ \
++ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
++ *    \__\_\\__,_|\___||___/\__|____/|____/
++ *
++ *  Copyright (c) 2014-2019 Appsicle
++ *  Copyright (c) 2019-2026 QuestDB
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *  http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ *
++ ******************************************************************************/
++
++package io.questdb.cairo.policy;
++
++import io.questdb.cairo.TableToken;
++import io.questdb.cairo.TableWriter;
++import io.questdb.cairo.sql.AsyncWriterCommand;
++import io.questdb.cairo.wal.MetadataService;
++import io.questdb.tasks.TableWriterTask;
++
++import java.util.concurrent.atomic.AtomicInteger;
++
++/**
++ * A short storage policy step that must run with the table writer. When the writer is busy (for
++ * a WAL table: held by WAL apply) the command is published to the writer's command queue, which
++ * WAL apply drains after each applied batch, so the step cannot be starved by continuous ingest.
++ * <p>
++ * One instance is used once. The job thread waits for it; if it gives up waiting before the
++ * writer picked the command up, the command is cancelled and becomes a no-op.
++ */
++final class StoragePolicyWriterCommand implements AsyncWriterCommand {
++    private static final int CANCELLED = 3;
++    private static final int DONE = 2;
++    private static final int PENDING = 0;
++    private static final int RUNNING = 1;
++    private final Object monitor = new Object();
++    private final AtomicInteger state = new AtomicInteger(PENDING);
++    private final Step step;
++    private final TableToken tableToken;
++    private long correlationId = -1;
++    private Throwable error;
++    private int result;
++
++    StoragePolicyWriterCommand(TableToken tableToken, Step step) {
++        this.tableToken = tableToken;
++        this.step = step;
++    }
++
++    @Override
++    public long apply(MetadataService svc, boolean contextAllowsAnyStructureChanges) {
++        if (!state.compareAndSet(PENDING, RUNNING)) {
++            return 0;
++        }
++        try {
++            result = step.run((TableWriter) svc);
++        } catch (Throwable th) {
++            error = th;
++        } finally {
++            synchronized (monitor) {
++                state.set(DONE);
++                monitor.notifyAll();
++            }
++        }
++        return 0;
++    }
++
++    @Override
++    public void close() {
++    }
++
++    @Override
++    public AsyncWriterCommand deserialize(TableWriterTask task) {
++        return this;
++    }
++
++    @Override
++    public int getCmdType() {
++        return TableWriterTask.CMD_STORAGE_POLICY;
++    }
++
++    @Override
++    public String getCommandName() {
++        return StoragePolicyJob.LOCK_REASON;
++    }
++
++    @Override
++    public long getCorrelationId() {
++        return correlationId;
++    }
++
++    @Override
++    public int getTableId() {
++        return tableToken.getTableId();
++    }
++
++    @Override
++    public int getTableNamePosition() {
++        return 0;
++    }
++
++    @Override
++    public TableToken getTableToken() {
++        return tableToken;
++    }
++
++    @Override
++    public long getTableVersion() {
++        return 0;
++    }
++
++    @Override
++    public boolean isStructural() {
++        return false;
++    }
++
++    @Override
++    public void serialize(TableWriterTask task) {
++        task.of(TableWriterTask.CMD_STORAGE_POLICY, tableToken.getTableId(), tableToken);
++        task.setInstance(correlationId);
++        task.setAsyncWriterCommand(this);
++    }
++
++    @Override
++    public void setCommandCorrelationId(long correlationId) {
++        this.correlationId = correlationId;
++    }
++
++    @Override
++    public void startAsync() {
++    }
++
++    /**
++     * Waits for the writer to run the step. Returns the step's result, or -1 when the writer did
++     * not pick the command up in time (the command is then cancelled). Rethrows a step failure.
++     */
++    int await(long timeoutMillis) {
++        final long deadline = System.currentTimeMillis() + timeoutMillis;
++        synchronized (monitor) {
++            while (state.get() != DONE) {
++                final long left = deadline - System.currentTimeMillis();
++                if (left <= 0 && state.compareAndSet(PENDING, CANCELLED)) {
++                    return -1;
++                }
++                try {
++                    // once running, wait for completion regardless of the deadline: the step
++                    // shares buffers with the job thread
++                    monitor.wait(left > 0 ? Math.min(left, 1000) : 1000);
++                } catch (InterruptedException e) {
++                    Thread.currentThread().interrupt();
++                    if (state.compareAndSet(PENDING, CANCELLED)) {
++                        return -1;
++                    }
++                }
++            }
++        }
++        if (error instanceof RuntimeException re) {
++            throw re;
++        }
++        if (error instanceof java.lang.Error err) {
++            throw err;
++        }
++        if (error != null) {
++            throw new RuntimeException(error);
++        }
++        return result;
++    }
++
++    @FunctionalInterface
++    interface Step {
++        int run(TableWriter writer);
++    }
++}
+diff --git a/core/src/main/java/io/questdb/griffin/SqlCompilerImpl.java b/core/src/main/java/io/questdb/griffin/SqlCompilerImpl.java
+index 47b6e7ca96..2b8f49f496 100644
+--- a/core/src/main/java/io/questdb/griffin/SqlCompilerImpl.java
++++ b/core/src/main/java/io/questdb/griffin/SqlCompilerImpl.java
+@@ -62,6 +62,7 @@ import io.questdb.cairo.mv.MatViewDefinition;
+ import io.questdb.cairo.mv.MatViewRefreshJob;
+ import io.questdb.cairo.mv.MatViewState;
+ import io.questdb.cairo.mv.MatViewStateStore;
++import io.questdb.cairo.policy.StoragePolicySql;
+ import io.questdb.cairo.sql.BindVariableService;
+ import io.questdb.cairo.sql.Function;
+ import io.questdb.cairo.sql.InsertOperation;
+@@ -6218,6 +6219,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
+                         }
+                     }
+                     createTableOp.updateOperationFutureTableToken(tableToken);
++                    StoragePolicySql.onTableCreated(engine, tableToken, createTableOp.getStoragePolicy());
+                     createTableOp.updateOperationFutureAffectedRowsCount(insertCount);
+                 } else {
+                     try {
+@@ -6257,6 +6259,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
+                             );
+                         }
+                         createTableOp.updateOperationFutureTableToken(tableToken);
++                        StoragePolicySql.onTableCreated(engine, tableToken, createTableOp.getStoragePolicy());
+                     } catch (EntryUnavailableException e) {
+                         throw SqlException.$(createTableOp.getTableNamePosition(), "table already exists");
+                     } catch (CairoException e) {
+@@ -8530,6 +8533,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
+     }
+ 
+     protected void compileAlterTableDisableExt(SqlExecutionContext executionContext, CharSequence tok, TableToken tableToken, int tableNamePosition) throws SqlException {
++        final CharSequence storageTok = SqlUtil.fetchNext(lexer);
++        if (StoragePolicySql.isStorageKeyword(storageTok)) {
++            StoragePolicySql.alterEnable(engine, executionContext, lexer, tableToken, tableNamePosition, false);
++            compiledQuery.ofAlterStoragePolicy();
++            return;
++        }
++        if (storageTok != null) {
++            lexer.unparseLast();
++        }
+         LOG.debug().$(ALTER_TABLE_EXPECTED_TOKEN_DESCR).$(" expected [tableToken=").$(tableToken)
+                 .$(", tableNamePosition=").$(tableNamePosition)
+                 .$(']').$();
+@@ -8540,6 +8552,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
+     }
+ 
+     protected void compileAlterTableDropExt(SqlExecutionContext executionContext, CharSequence tok, TableToken tableToken, int tableNamePosition) throws SqlException {
++        if (StoragePolicySql.isStorageKeyword(tok)) {
++            StoragePolicySql.alterDrop(engine, executionContext, lexer, tableToken, tableNamePosition);
++            compiledQuery.ofAlterStoragePolicy();
++            return;
++        }
+         LOG.debug().$("'column' or 'partition' expected [tableToken=").$(tableToken)
+                 .$(", tableNamePosition=").$(tableNamePosition)
+                 .$(']').$();
+@@ -8550,6 +8567,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
+     }
+ 
+     protected void compileAlterTableEnableExt(SqlExecutionContext executionContext, CharSequence tok, TableToken tableToken, int tableNamePosition) throws SqlException {
++        final CharSequence storageTok = SqlUtil.fetchNext(lexer);
++        if (StoragePolicySql.isStorageKeyword(storageTok)) {
++            StoragePolicySql.alterEnable(engine, executionContext, lexer, tableToken, tableNamePosition, true);
++            compiledQuery.ofAlterStoragePolicy();
++            return;
++        }
++        if (storageTok != null) {
++            lexer.unparseLast();
++        }
+         LOG.debug().$(ALTER_TABLE_EXPECTED_TOKEN_DESCR).$(" expected [tableToken=").$(tableToken)
+                 .$(", tableNamePosition=").$(tableNamePosition)
+                 .$(']').$();
+@@ -8560,6 +8586,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
+     }
+ 
+     protected void compileAlterTableSetExt(SqlExecutionContext executionContext, CharSequence tok, TableToken tableToken, int tableNamePosition) throws SqlException {
++        if (StoragePolicySql.isStorageKeyword(tok)) {
++            StoragePolicySql.alterSet(engine, executionContext, lexer, tableToken, tableNamePosition);
++            compiledQuery.ofAlterStoragePolicy();
++            return;
++        }
+         LOG.debug().$("'param', 'ttl' or 'type' expected [tableToken=").$(tableToken)
+                 .$(", tableNamePosition=").$(tableNamePosition)
+                 .$(']').$();
+diff --git a/core/src/main/java/io/questdb/griffin/SqlParser.java b/core/src/main/java/io/questdb/griffin/SqlParser.java
+index f479d58f6f..22c099b74d 100644
+--- a/core/src/main/java/io/questdb/griffin/SqlParser.java
++++ b/core/src/main/java/io/questdb/griffin/SqlParser.java
+@@ -41,6 +41,7 @@ import io.questdb.cairo.TableToken;
+ import io.questdb.cairo.TableUtils;
+ import io.questdb.cairo.lv.LiveViewDefinition;
+ import io.questdb.cairo.mv.MatViewDefinition;
++import io.questdb.cairo.policy.StoragePolicySql;
+ import io.questdb.cairo.sql.TableMetadata;
+ import io.questdb.cairo.view.ViewDefinition;
+ import io.questdb.cutlass.text.Atomicity;
+@@ -5061,6 +5062,11 @@ public class SqlParser {
+                 tok = parseCreateTableFormat(lexer, builder);
+                 formatSeen = true;
+             }
++
++            // STORAGE POLICY can also appear after WAL: ... PARTITION BY DAY WAL STORAGE POLICY(TO PARQUET 3d)
++            if (tok != null && StoragePolicySql.isStorageKeyword(tok)) {
++                tok = StoragePolicySql.parseCreateClause(lexer, lexer.lastTokenPosition(), partitionBy, false, builder);
++            }
+         }
+ 
+         // EXPIRE ROWS is only supported on materialized views (see CREATE MATERIALIZED VIEW); base tables use
+diff --git a/core/src/main/java/io/questdb/griffin/SqlParserCallback.java b/core/src/main/java/io/questdb/griffin/SqlParserCallback.java
+index 48764033e8..be3eb4cd21 100644
+--- a/core/src/main/java/io/questdb/griffin/SqlParserCallback.java
++++ b/core/src/main/java/io/questdb/griffin/SqlParserCallback.java
+@@ -27,6 +27,7 @@ package io.questdb.griffin;
+ import io.questdb.cairo.PartitionBy;
+ import io.questdb.cairo.TableToken;
+ import io.questdb.cairo.TableUtils;
++import io.questdb.cairo.policy.StoragePolicySql;
+ import io.questdb.cairo.sql.RecordCursorFactory;
+ import io.questdb.griffin.engine.ops.CreateLiveViewOperationBuilder;
+ import io.questdb.griffin.engine.ops.CreateLiveViewOperationBuilderImpl;
+@@ -227,6 +228,9 @@ public interface SqlParserCallback {
+             builder.setTtlPosition(ttlValuePos);
+             tok = SqlUtil.fetchNext(lexer);
+         }
++        if (tok != null && StoragePolicySql.isStorageKeyword(tok)) {
++            tok = StoragePolicySql.parseCreateClause(lexer, lexer.lastTokenPosition(), partitionBy, isMatView, builder);
++        }
+         return tok;
+     }
+ 
+diff --git a/core/src/main/java/io/questdb/griffin/engine/functions/catalogue/StoragePoliciesFunctionFactory.java b/core/src/main/java/io/questdb/griffin/engine/functions/catalogue/StoragePoliciesFunctionFactory.java
+new file mode 100644
+index 0000000000..fe4511d5d4
+--- /dev/null
++++ b/core/src/main/java/io/questdb/griffin/engine/functions/catalogue/StoragePoliciesFunctionFactory.java
+@@ -0,0 +1,278 @@
++/*+*****************************************************************************
++ *     ___                  _   ____  ____
++ *    / _ \ _   _  ___  ___| |_|  _ \| __ )
++ *   | | | | | | |/ _ \/ __| __| | | |  _ \
++ *   | |_| | |_| |  __/\__ \ |_| |_| | |_) |
++ *    \__\_\\__,_|\___||___/\__|____/|____/
++ *
++ *  Copyright (c) 2014-2019 Appsicle
++ *  Copyright (c) 2019-2026 QuestDB
++ *
++ *  Licensed under the Apache License, Version 2.0 (the "License");
++ *  you may not use this file except in compliance with the License.
++ *  You may obtain a copy of the License at
++ *
++ *  http://www.apache.org/licenses/LICENSE-2.0
++ *
++ *  Unless required by applicable law or agreed to in writing, software
++ *  distributed under the License is distributed on an "AS IS" BASIS,
++ *  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ *  See the License for the specific language governing permissions and
++ *  limitations under the License.
++ *
++ ******************************************************************************/
++
++package io.questdb.griffin.engine.functions.catalogue;
++
++import io.questdb.cairo.AbstractRecordCursorFactory;
++import io.questdb.cairo.CairoConfiguration;
++import io.questdb.cairo.CairoEngine;
++import io.questdb.cairo.ColumnType;
++import io.questdb.cairo.GenericRecordMetadata;
++import io.questdb.cairo.SecurityContext;
++import io.questdb.cairo.TableColumnMetadata;
++import io.questdb.cairo.TableToken;
++import io.questdb.cairo.TableUtils;
++import io.questdb.cairo.policy.StoragePolicy;
++import io.questdb.cairo.policy.StoragePolicyJob;
++import io.questdb.cairo.sql.Function;
++import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
++import io.questdb.cairo.sql.Record;
++import io.questdb.cairo.sql.RecordCursor;
++import io.questdb.cairo.sql.RecordMetadata;
++import io.questdb.griffin.FunctionFactory;
++import io.questdb.griffin.PlanSink;
++import io.questdb.griffin.SqlExecutionContext;
++import io.questdb.griffin.engine.functions.CursorFunction;
++import io.questdb.std.IntList;
++import io.questdb.std.Numbers;
++import io.questdb.std.ObjHashSet;
++import io.questdb.std.ObjList;
++
++/**
++ * {@code storage_policies()}: one row per table with a storage policy, with the state of the
++ * background offloader for that table.
++ */
++public class StoragePoliciesFunctionFactory implements FunctionFactory {
++    private static final RecordMetadata METADATA;
++    private static final String SIGNATURE = "storage_policies()";
++    private static final int COL_CONVERTED = 6;
++    private static final int COL_DROP_REMOTE = 4;
++    private static final int COL_ENABLED = 1;
++    private static final int COL_LAST_CHECK = 7;
++    private static final int COL_LAST_CONVERSION = 8;
++    private static final int COL_LAST_ERROR = 9;
++    private static final int COL_PENDING = 5;
++    private static final int COL_TABLE_NAME = 0;
++    private static final int COL_TO_PARQUET = 2;
++    private static final int COL_TO_REMOTE = 3;
++
++    @Override
++    public String getSignature() {
++        return SIGNATURE;
++    }
++
++    @Override
++    public boolean isRuntimeConstant() {
++        return true;
++    }
++
++    @Override
++    public Function newInstance(
++            int position,
++            ObjList<Function> args,
++            IntList argPositions,
++            CairoConfiguration configuration,
++            SqlExecutionContext sqlExecutionContext
++    ) {
++        return new CursorFunction(new StoragePoliciesCursorFactory()) {
++            @Override
++            public boolean isRuntimeConstant() {
++                return true;
++            }
++        };
++    }
++
++    private static class StoragePoliciesCursorFactory extends AbstractRecordCursorFactory {
++        private final StoragePoliciesCursor cursor = new StoragePoliciesCursor();
++
++        public StoragePoliciesCursorFactory() {
++            super(METADATA);
++        }
++
++        @Override
++        public RecordCursor getCursor(SqlExecutionContext executionContext) {
++            cursor.of(executionContext.getCairoEngine(), executionContext.getSecurityContext());
++            return cursor;
++        }
++
++        @Override
++        public boolean recordCursorSupportsRandomAccess() {
++            return false;
++        }
++
++        @Override
++        public void toPlan(PlanSink sink) {
++            sink.val(SIGNATURE);
++        }
++    }
++
++    private static class StoragePoliciesCursor implements NoRandomAccessRecordCursor {
++        private final PolicyRecord record = new PolicyRecord();
++        private final ObjHashSet<TableToken> tables = new ObjHashSet<>();
++        private CairoEngine engine;
++        private int index = -1;
++        private SecurityContext securityContext;
++
++        @Override
++        public void close() {
++            tables.clear();
++        }
++
++        @Override
++        public Record getRecord() {
++            return record;
++        }
++
++        @Override
++        public boolean hasNext() {
++            for (index++; index < tables.size(); index++) {
++                final TableToken tableToken = tables.get(index);
++                if (tableToken.isMatView() || tableToken.isView() || tableToken.isLiveView()
++                        || engine.isTableDropped(tableToken)
++                        || !isReadable(tableToken)) {
++                    continue;
++                }
++                final StoragePolicy policy = StoragePolicy.read(engine.getConfiguration(), tableToken);
++                if (policy != null) {
++                    final StoragePolicyJob job = engine.getStoragePolicyJob();
++                    record.of(tableToken, policy, job != null ? job.getStatus(tableToken) : null);
++                    return true;
++                }
++            }
++            return false;
++        }
++
++        // lists only tables the caller may read
++        private boolean isReadable(TableToken tableToken) {
++            try {
++                securityContext.authorizeSelectOnAnyColumn(tableToken);
++                return true;
++            } catch (RuntimeException e) {
++                return false;
++            }
++        }
++
++        public void of(CairoEngine engine, SecurityContext securityContext) {
++            this.engine = engine;
++            this.securityContext = securityContext;
++            tables.clear();
++            engine.getTableTokens(tables, false);
++            toTop();
++        }
++
++        @Override
++        public long preComputedStateSize() {
++            return tables.size();
++        }
++
++        @Override
++        public long size() {
++            return -1;
++        }
++
++        @Override
++        public void toTop() {
++            index = -1;
++        }
++    }
++
++    private static class PolicyRecord implements Record {
++        private String dropRemote;
++        private StoragePolicy policy;
++        private StoragePolicyJob.Status status;
++        private String tableName;
++        private String toParquet;
++        private String toRemote;
++
++        @Override
++        public boolean getBool(int col) {
++            return col == COL_ENABLED && policy.isEnabled();
++        }
++
++        @Override
++        public int getInt(int col) {
++            if (col == COL_PENDING && status != null && status.lastCheckMicros != Long.MIN_VALUE) {
++                return status.pendingPartitions;
++            }
++            return Numbers.INT_NULL;
++        }
++
++        @Override
++        public long getLong(int col) {
++            if (col == COL_CONVERTED) {
++                return status != null ? status.convertedPartitions : 0;
++            }
++            return Numbers.LONG_NULL;
++        }
++
++        @Override
++        public CharSequence getStrA(int col) {
++            return switch (col) {
++                case COL_TABLE_NAME -> tableName;
++                case COL_TO_PARQUET -> toParquet;
++                case COL_TO_REMOTE -> toRemote;
++                case COL_DROP_REMOTE -> dropRemote;
++                case COL_LAST_ERROR -> status != null ? status.lastError : null;
++                default -> null;
++            };
++        }
++
++        @Override
++        public CharSequence getStrB(int col) {
++            return getStrA(col);
++        }
++
++        @Override
++        public int getStrLen(int col) {
++            return TableUtils.lengthOf(getStrA(col));
++        }
++
++        @Override
++        public long getTimestamp(int col) {
++            if (status != null) {
++                if (col == COL_LAST_CHECK) {
++                    return status.lastCheckMicros;
++                }
++                if (col == COL_LAST_CONVERSION) {
++                    return status.lastConversionMicros;
++                }
++            }
++            return Numbers.LONG_NULL;
++        }
++
++        void of(TableToken tableToken, StoragePolicy policy, StoragePolicyJob.Status status) {
++            this.tableName = tableToken.getTableName();
++            this.policy = policy;
++            this.status = status;
++            this.toParquet = policy.getConvertAfter() != 0 ? StoragePolicy.ttlToString(policy.getConvertAfter()) : null;
++            this.toRemote = policy.getToRemote() != 0 ? StoragePolicy.ttlToString(policy.getToRemote()) : null;
++            this.dropRemote = policy.getDropRemote() != 0 ? StoragePolicy.ttlToString(policy.getDropRemote()) : null;
++        }
++    }
++
++    static {
++        final GenericRecordMetadata metadata = new GenericRecordMetadata();
++        metadata.add(new TableColumnMetadata("table_name", ColumnType.STRING));
++        metadata.add(new TableColumnMetadata("enabled", ColumnType.BOOLEAN));
++        metadata.add(new TableColumnMetadata("to_parquet", ColumnType.STRING));
++        metadata.add(new TableColumnMetadata("to_remote", ColumnType.STRING));
++        metadata.add(new TableColumnMetadata("drop_remote", ColumnType.STRING));
++        metadata.add(new TableColumnMetadata("pending_partitions", ColumnType.INT));
++        metadata.add(new TableColumnMetadata("converted_partitions", ColumnType.LONG));
++        metadata.add(new TableColumnMetadata("last_check", ColumnType.TIMESTAMP));
++        metadata.add(new TableColumnMetadata("last_conversion", ColumnType.TIMESTAMP));
++        metadata.add(new TableColumnMetadata("last_error", ColumnType.STRING));
++        METADATA = metadata;
++    }
++}
+diff --git a/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperation.java b/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperation.java
+index 5fd56896fc..a718910467 100644
+--- a/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperation.java
++++ b/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperation.java
+@@ -24,6 +24,7 @@
+ 
+ package io.questdb.griffin.engine.ops;
+ 
++import io.questdb.cairo.policy.StoragePolicy;
+ import io.questdb.cairo.TableStructure;
+ import io.questdb.cairo.TableToken;
+ import io.questdb.cairo.sql.OperationFuture;
+@@ -58,6 +59,13 @@ public interface CreateTableOperation extends TableStructure, Operation {
+ 
+     int getTableKind();
+ 
++    /**
++     * The storage policy the statement sets, or null.
++     */
++    default StoragePolicy getStoragePolicy() {
++        return null;
++    }
++
+     int getTableNamePosition();
+ 
+     CharSequence getVolumeAlias();
+diff --git a/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperationBuilderImpl.java b/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperationBuilderImpl.java
+index c73eb70237..bf743dcaa3 100644
+--- a/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperationBuilderImpl.java
++++ b/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperationBuilderImpl.java
+@@ -24,6 +24,7 @@
+ 
+ package io.questdb.griffin.engine.ops;
+ 
++import io.questdb.cairo.policy.StoragePolicy;
+ import io.questdb.cairo.ColumnType;
+ import io.questdb.cairo.IndexType;
+ import io.questdb.cairo.PartitionBy;
+@@ -72,6 +73,7 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
+     private int tableFormat = TableUtils.TABLE_FORMAT_NATIVE;
+     private int tableFormatPosition;
+     private int tableKind = TableUtils.TABLE_KIND_REGULAR_TABLE;
++    private StoragePolicy storagePolicy;
+     private ExpressionNode tableNameExpr;
+     private ExpressionNode timestampExpr;
+     private int ttlHoursOrMonths;
+@@ -95,6 +97,24 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
+             SqlCompiler compiler,
+             SqlExecutionContext sqlExecutionContext,
+             CharSequence sqlText
++    ) throws SqlException {
++        final CreateTableOperationImpl op = build0(compiler, sqlExecutionContext, sqlText);
++        op.setStoragePolicy(storagePolicy);
++        return op;
++    }
++
++    public StoragePolicy getStoragePolicy() {
++        return storagePolicy;
++    }
++
++    public void setStoragePolicy(StoragePolicy storagePolicy) {
++        this.storagePolicy = storagePolicy;
++    }
++
++    private CreateTableOperationImpl build0(
++            SqlCompiler compiler,
++            SqlExecutionContext sqlExecutionContext,
++            CharSequence sqlText
+     ) throws SqlException {
+         boolean autoIncludeTs = compiler.getEngine().getConfiguration().isPostingIndexAutoIncludeTimestamp();
+         if (selectText != null) {
+@@ -206,6 +226,7 @@ public class CreateTableOperationBuilderImpl implements CreateTableOperationBuil
+         ttlPosition = 0;
+         expiryPredicate = null;
+         expiryCleanupIntervalMicros = 0;
++        storagePolicy = null;
+         walEnabled = false;
+         tableKind = TableUtils.TABLE_KIND_REGULAR_TABLE;
+     }
+diff --git a/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperationImpl.java b/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperationImpl.java
+index 9f3b95e41a..f3eea1a631 100644
+--- a/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperationImpl.java
++++ b/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperationImpl.java
+@@ -24,6 +24,7 @@
+ 
+ package io.questdb.griffin.engine.ops;
+ 
++import io.questdb.cairo.policy.StoragePolicy;
+ import io.questdb.cairo.CairoException;
+ import io.questdb.cairo.ColumnType;
+ import io.questdb.cairo.IndexType;
+@@ -100,6 +101,7 @@ public class CreateTableOperationImpl implements CreateTableOperation {
+     private int selectSqlScanDirection;
+     private int selectTextPosition;
+     private int tableFormat = TableUtils.TABLE_FORMAT_NATIVE;
++    private StoragePolicy storagePolicy;
+     private int tableKind = TableUtils.TABLE_KIND_REGULAR_TABLE;
+     private String tableName;
+     private int tableNamePosition;
+@@ -517,6 +519,15 @@ public class CreateTableOperationImpl implements CreateTableOperation {
+         return ttlHoursOrMonths;
+     }
+ 
++    @Override
++    public StoragePolicy getStoragePolicy() {
++        return storagePolicy;
++    }
++
++    public void setStoragePolicy(StoragePolicy storagePolicy) {
++        this.storagePolicy = storagePolicy;
++    }
++
+     public int getTtlPosition() {
+         return ttlPosition;
+     }
+diff --git a/core/src/main/java/io/questdb/griffin/engine/table/ShowCreateTableRecordCursorFactory.java b/core/src/main/java/io/questdb/griffin/engine/table/ShowCreateTableRecordCursorFactory.java
+index c7f35e0c2a..fe75caecdc 100644
+--- a/core/src/main/java/io/questdb/griffin/engine/table/ShowCreateTableRecordCursorFactory.java
++++ b/core/src/main/java/io/questdb/griffin/engine/table/ShowCreateTableRecordCursorFactory.java
+@@ -36,6 +36,7 @@ import io.questdb.cairo.RowExpiryUtil;
+ import io.questdb.cairo.TableColumnMetadata;
+ import io.questdb.cairo.TableToken;
+ import io.questdb.cairo.TableUtils;
++import io.questdb.cairo.policy.StoragePolicy;
+ import io.questdb.cairo.sql.NoRandomAccessRecordCursor;
+ import io.questdb.cairo.sql.Record;
+ import io.questdb.cairo.sql.RecordCursor;
+@@ -287,6 +288,8 @@ public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFact
+                 putPartitionBy();
+                 // TTL n unit
+                 ttlToSink(sink);
++                // STORAGE POLICY(TO PARQUET n unit)
++                storagePolicyToSink(config);
+                 // FORMAT PARQUET (only emitted when not the default NATIVE)
+                 tableFormatToSink(table.getTableFormat(), sink);
+                 // (BYPASS) WAL
+@@ -446,6 +449,14 @@ public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFact
+         }
+ 
+         // overridden in ent, do not remove!
++        protected void storagePolicyToSink(CairoConfiguration config) {
++            final StoragePolicy policy = StoragePolicy.read(config, tableToken);
++            if (policy != null) {
++                sink.putAscii(' ');
++                StoragePolicy.toSql(policy, sink);
++            }
++        }
++
+         protected void ttlToSink(CharSink<?> sink) {
+             ShowCreateTableRecordCursorFactory.ttlToSink(table.getTtlHoursOrMonths(), sink);
+         }
+diff --git a/core/src/main/java/module-info.java b/core/src/main/java/module-info.java
+index 4be530f67e..637ef18fbb 100644
+--- a/core/src/main/java/module-info.java
++++ b/core/src/main/java/module-info.java
+@@ -127,6 +127,7 @@ open module io.questdb {
+     exports io.questdb.griffin.engine.table.parquet;
+     exports io.questdb.cairo.lv;
+     exports io.questdb.cairo.mv;
++    exports io.questdb.cairo.policy;
+     exports io.questdb.cairo.file;
+     exports io.questdb.cairo.arr;
+     exports io.questdb.griffin.engine.functions.array;
+diff --git a/core/src/main/resources/function_list.txt b/core/src/main/resources/function_list.txt
+index ffb0b70452..8f0cde4756 100644
+--- a/core/src/main/resources/function_list.txt
++++ b/core/src/main/resources/function_list.txt
+@@ -802,6 +802,7 @@ io.questdb.griffin.engine.functions.str.PositionVarcharFunctionFactory
+ # ^
+ io.questdb.griffin.engine.functions.math.PowDoubleFunctionFactory
+ io.questdb.griffin.engine.functions.catalogue.AllTablesFunctionFactory
++io.questdb.griffin.engine.functions.catalogue.StoragePoliciesFunctionFactory
+ io.questdb.griffin.engine.functions.table.TableColumnsFunctionFactory
+ io.questdb.griffin.engine.functions.table.TablePartitionsFunctionFactory
+ io.questdb.griffin.engine.functions.table.TableStorageFunctionFactory
+-- 
+2.43.0
+

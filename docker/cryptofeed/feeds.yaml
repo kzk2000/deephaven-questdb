@@ -1,0 +1,41 @@
+# What the ingest subscribes to. Read at container start (FEEDS_CONFIG); edit and restart the
+# cryptofeed container to apply. Rows: trades -> trades, quotes -> bbo (top of book),
+# books -> orderbooks (top `depth` levels, at most one snapshot per symbol per interval_ms).
+# Health per worker: table ingest_stats / view ingest_health (notebooks/ingest_dashboard.py).
+defaults:
+  workers: auto                    # processes for the feeds below; auto = CPUs - 1
+  books_writer: shared             # shared = orderbooks + bbo rows of every process through ONE
+                                   # writer process (fewer, larger WAL commits); per_worker = own sender each
+  flush_ms: 50                     # client flush = one WAL commit per worker and table
+  stats_seconds: 10
+  max_symbols_per_connection: 100  # one websocket connection per venue/channel/chunk
+  quotes: {conflate_ms: 0}         # 0 = every change (unchanged quotes are always skipped)
+  books: {depth: 20, interval_ms: 50}
+
+venues:
+  - exchange: COINBASE             # the public Coinbase Exchange feed (src/coinbase.py)
+    symbols: [BTC-USD, ETH-USD, AVAX-USD, SOL-USD]
+    trades: true
+    quotes: true
+    books: {symbols: [BTC-USD], options: {max_depth: 2000}}
+  - exchange: KRAKEN
+    symbols: [BTC-USD, ETH-USD, AVAX-USD, SOL-USD]
+    trades: true
+    quotes: true
+    books: {symbols: [BTC-USD]}
+  - exchange: BITSTAMP             # no ticker channel in cryptofeed: trades and books only
+    symbols: [BTC-USD, ETH-USD, AVAX-USD, SOL-USD]
+    trades: true
+    books: {symbols: [BTC-USD]}
+
+  # A large universe, e.g. Binance spot: quotes for every symbol, books for a few.
+  # - exchange: BINANCE
+  #   symbols: [BTC-USDT, ETH-USDT, SOL-USDT, XRP-USDT, DOGE-USDT, ...]   # hundreds are fine
+  #   max_symbols_per_connection: 200  # Binance: <= 1024 streams per connection
+  #   trades: true
+  #   quotes: {conflate_ms: 0}
+  #   books: {symbols: [BTC-USDT, ETH-USDT], interval_ms: 250}
+
+# Feeds with their own logic, run as they are: perps (Deribit, OKX, Binance, Bybit, Hyperliquid
+# perpetuals + liquidity metrics, src/script/cryptofeed_3_perps.py).
+legacy: [perps]

@@ -25,4 +25,7 @@ def mock_connect(monkeypatch):
     connect = MagicMock(name="questdb.connect")
     monkeypatch.setattr("questdb_writer.questdb.connect", connect)
     monkeypatch.delenv("QUESTDB_PROTOCOL", raising=False)
+    monkeypatch.delenv("QUESTDB_SF_DIR", raising=False)
+    monkeypatch.delenv("QUESTDB_TOKEN", raising=False)
+    monkeypatch.delenv("QUESTDB_AUTO_FLUSH_MS", raising=False)
     return connect

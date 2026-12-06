@@ -1,0 +1,54 @@
+package qdb.acl;
+
+import io.questdb.cairo.SecurityContext;
+import io.questdb.cairo.security.AllowAllSecurityContext;
+import io.questdb.cairo.security.DenyAllSecurityContext;
+import io.questdb.cairo.security.PrincipalContext;
+import io.questdb.cairo.security.SecurityContextFactory;
+import io.questdb.std.ReadOnlyObjList;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Set;
+
+/**
+ * Maps an authenticated principal to a security context: administrators (the configured
+ * HTTP/PGWire admin user, members of the admin group, or {@code admin} in the grants file) get
+ * allow-all; everyone else gets {@link AclSecurityContext} built from their grants.
+ */
+public final class AclSecurityContextFactory implements SecurityContextFactory {
+    private final AclConfig cfg;
+    private final Grants grants;
+    private final Set<String> adminUsers;
+
+    public AclSecurityContextFactory(AclConfig cfg, Grants grants, Set<String> adminUsers) {
+        this.cfg = cfg;
+        this.grants = grants;
+        this.adminUsers = adminUsers;
+    }
+
+    @Override
+    public SecurityContext getInstance(PrincipalContext principalContext, byte interfaceId) {
+        CharSequence p = principalContext.getPrincipal();
+        if (p == null || p.isEmpty()) {
+            return interfaceId == ILP && cfg.ilpTcpTrusted ? AllowAllSecurityContext.INSTANCE : DenyAllSecurityContext.INSTANCE;
+        }
+        String principal = p.toString();
+        List<String> groups = new ArrayList<>();
+        ReadOnlyObjList<CharSequence> g = principalContext.getGroups();
+        if (g != null) {
+            for (int i = 0, n = g.size(); i < n; i++) {
+                groups.add(g.getQuick(i).toString());
+            }
+        }
+        if ((principalContext.getAuthType() == SecurityContext.AUTH_TYPE_CREDENTIALS
+                && adminUsers.contains(principal)) || groups.contains(cfg.adminGroup)) {
+            return AllowAllSecurityContext.INSTANCE.forPrincipal(principal);
+        }
+        Grants.Perms perms = grants.resolve(principal, groups);
+        if (perms.isAdmin()) {
+            return AllowAllSecurityContext.INSTANCE.forPrincipal(principal);
+        }
+        return new AclSecurityContext(principal, perms);
+    }
+}

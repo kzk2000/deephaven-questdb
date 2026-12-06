@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-Complete system status check - tables, data flow, growth
+Manual check against a running stack: row counts, latest rows, growth over 10 s.
+Run: python docker/cryptofeed/tests/utils/system_status.py
 """
 
 import sys
@@ -81,12 +82,6 @@ def main():
     )
 
     # 5. Summary
-    print("\n5. UNIFIED WRITER STATUS:")
-    print("   ✓ Single import: from questdb_writer import QuestDBWriter")
-    print("   ✓ ILP protocol:  HTTP port 9000 (trades and orderbooks)")
-    print("   ✓ REST API:      HTTP port 9000 (queries)")
-    print("   ✓ Legacy files:  DELETED")
-
     print("\n" + "=" * 100)
     if trades_growth > 0 and orderbooks_growth > 0:
         print("✅ ALL SYSTEMS OPERATIONAL")

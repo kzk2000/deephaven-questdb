@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Verify QuestDB orderbook data format and content
+Manual check: the 10 newest `orderbooks` rows (DOUBLE[][] shape and top levels).
 """
 
 import sys

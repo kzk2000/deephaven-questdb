@@ -1,7 +1,13 @@
+"""Legacy single-process spot order book feed (BTC-USD on Coinbase, Bitstamp, Kraken -> orderbooks).
+
+Superseded by the sharded ingest (feeds.yaml `books:`, src/ingest/); runs only when listed under
+`legacy:` in feeds.yaml as `orderbooks`.
+"""
+
 import os
 import sys
 
-# Add parent directory to path for imports
+# make src/ modules (cryptofeed_tools, questdb_writer) importable when run as a script
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import cryptofeed_tools as cft
@@ -10,9 +16,7 @@ from cryptofeed.defines import L2_BOOK
 from cryptofeed.exchanges import Bitstamp, Coinbase, Kraken
 from questdb_writer import QuestDBWriter
 
-# Initialize QuestDB writer (global for all callbacks)
-questdb_host = "questdb" if os.environ.get("IS_DOCKER") else "127.0.0.1"
-questdb_writer = QuestDBWriter(host=questdb_host)
+questdb_writer = QuestDBWriter()
 
 # Orderbook depth configuration
 # Limit to 20 levels to avoid huge data from exchanges like Coinbase
@@ -32,12 +36,11 @@ async def write_to_questdb_compact(book, receipt_timestamp):
 def main():
     callbacks = {L2_BOOK: [write_to_questdb_compact, *cft.debug_callbacks()]}
 
-    # Use BTC-USD only for testing compact format
+    # BTC-USD only: full books are large
     test_symbols = ["BTC-USD"]
 
     f = FeedHandler()
-    # Using snapshots_only=True and snapshot_interval to control data volume
-    # For testing, using lower interval to see data quickly
+    # snapshots_only + snapshot_interval limit the data volume
     f.add_feed(
         Coinbase(
             max_depth=2000,

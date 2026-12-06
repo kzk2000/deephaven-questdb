@@ -1,0 +1,74 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ruff:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      # Paths that are clean today. Not covered: docker/questdb/plugin/test/tier/* (pre-existing
+      # ruff errors), the plugin test scripts under docker/{questdb,deephaven}/plugin/test, and
+      # data/deephaven/notebooks/examples.
+      - run: |
+          paths="docker/cryptofeed docker/portal data/deephaven/notebooks/lib scripts"
+          uvx ruff@0.17.0 format --check $paths
+          uvx ruff@0.17.0 check $paths
+
+  cryptofeed-py313:
+    # cryptofeed 3.x needs Python 3.13. No QuestDB: tests/unit mocks the SDK (the integration
+    # and simulation suites need a server and run locally with `make pytest`). With cryptofeed
+    # installed the Binance/Bybit/Coinbase subclass tests run instead of skipping.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: |
+          pip install -r docker/cryptofeed/requirements.txt -c docker/cryptofeed/constraints.txt
+          pip install pytest==9.1.1 pyarrow==26.0.0
+      - run: python -m pytest docker/cryptofeed/tests/unit -q -rs
+
+  notebook-lib-py312:
+    # Deephaven's notebook libraries run on its Python (3.12 floor; 43.1 ships 3.14). These
+    # unit tests need no cryptofeed.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pytest==9.1.1 numpy==2.5.3 questdb==6.1.0 pyarrow==26.0.0
+      - run: >
+          python -m pytest -q
+          docker/cryptofeed/tests/unit/test_crossarb_lib.py
+          docker/cryptofeed/tests/unit/test_perps_dash_lib.py
+          docker/cryptofeed/tests/unit/test_hybrid_core.py
+          docker/cryptofeed/tests/unit/test_pagecache.py
+          docker/cryptofeed/tests/unit/test_prefix.py
+          docker/cryptofeed/tests/unit/test_qdb_feed.py
+          docker/cryptofeed/tests/unit/test_qwp_normalize.py
+          docker/cryptofeed/tests/unit/test_subscribe.py
+
+  portal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      # test_preview serves the built frontend (docker/portal/frontend/dist, gitignored).
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24.23.0"
+      - run: npm ci && npm run build
+        working-directory: docker/portal/frontend
+      - run: pip install pydeephaven==43.1.0
+      - run: python -m unittest discover -s docker/portal/test
