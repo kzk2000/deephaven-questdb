@@ -1,0 +1,402 @@
+#!/usr/bin/env python3
+"""Health check of the running stack: one line per problem, exit 1 if there is any.
+
+Standard library + HTTP to QuestDB's REST port (`QDB_HTTP`, default http://localhost:9000).
+Nothing is sent anywhere unless `--webhook URL` is given (a JSON POST, only when unhealthy).
+
+    python3 scripts/health_check.py                 # make health
+    python3 scripts/health_check.py --json
+    python3 scripts/health_check.py --pubsub        # also a short SUBSCRIBE bbo on :9010
+    python3 scripts/health_check.py --set age.bbo.KRAKEN=5 --set lag_p99_ms=1   # force problems
+
+The :9010 probe needs the QuestDB SDK (QWP over WebSocket); without it the probe is skipped:
+    uv run --no-project --with questdb==6.1.0 --with pyarrow==26.0.0 scripts/health_check.py --pubsub
+
+Checks: freshness per (table, venue) against `docker/cryptofeed/feeds.yaml` + the perps venues,
+`ingest_stats` counters (rejections / discarded / resent grew, loop lag), QuestDB WAL lag,
+suspended tables, materialized view status, write amplification of the tables the server
+timestamp / period refresh fixes keep at ~1, free disk and size of `data/questdb`.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+FEEDS_YAML = ROOT / "docker" / "cryptofeed" / "feeds.yaml"
+DATA_DIR = ROOT / "data" / "questdb"
+
+PERPS_VENUES = ["DERIBIT", "OKX", "BINANCE_FUTURES", "BYBIT", "HYPERLIQUID"]
+# Per (table, venue) = newest row at most this many seconds old. Venue level (a quiet symbol such
+# as AVAX-USD has gaps of minutes). Measured over an hour: no 15 s bucket without rows for any
+# venue/table except Hyperliquid (books ~15/min across 3 symbols, perps_liquidity), which gets 90 s.
+AGE_DEFAULT = {"trades": 120, "orderbooks": 30, "bbo": 30, "perps_liquidity": 30}
+AGE_OVERRIDE = {
+    ("trades", "DERIBIT"): 60,
+    ("trades", "OKX"): 60,
+    ("trades", "BINANCE_FUTURES"): 60,
+    ("trades", "BYBIT"): 60,
+    ("trades", "HYPERLIQUID"): 60,
+    ("orderbooks", "HYPERLIQUID"): 90,
+    ("perps_liquidity", "HYPERLIQUID"): 90,
+}
+DEFAULTS = {
+    "counter_window_min": 5,  # rejections / discarded / resent growth looked at over this window
+    "lag_p99_ms": 50,  # mean of a worker's loop-lag p99 samples in the window
+    "stats_stale_s": 60,  # ingest_stats is written every 10 s
+    "wal_lag_txn": 1000,  # sequencerTxn - writerTxn (~60 commits/s in total)
+    "write_amp_p99": 10,
+    "disk_free_pct": 10,
+    "disk_free_gb": 20,
+    "data_gb": 10,  # a held CHECKPOINT grew 2 GB to 42 GB (CLAUDE.md)
+    "pubsub_timeout_s": 8,
+}
+WRITE_AMP_TABLES = ["orderbooks", "bbo", "orderbooks_1s", "perps_trades_10s"]
+
+
+# ---- configuration -------------------------------------------------------------------------
+
+
+def parse_feeds(text):
+    """The venues of feeds.yaml as [{exchange, trades, quotes, books}] (no YAML dependency)."""
+    venues, cur = [], None
+    for line in text.splitlines():
+        line = line.split("#", 1)[0].rstrip()
+        m = re.match(r"^\s*-\s*exchange:\s*(\w+)", line)
+        if m:
+            cur = {"exchange": m.group(1), "trades": False, "quotes": False, "books": False}
+            venues.append(cur)
+            continue
+        m = re.match(r"^\s+(trades|quotes|books):\s*(.*)$", line)
+        if m and cur is not None:
+            cur[m.group(1)] = m.group(2).strip().lower() not in ("false", "no", "off", "")
+        elif re.match(r"^\S", line):
+            cur = None  # a new top-level key ends the venue list
+    return venues
+
+
+def expected_ages(feeds, perps, overrides=None):
+    """{(table, venue): max age in s} for every feed that must be flowing."""
+    ages = {}
+
+    def add(table, venue):
+        ages[(table, venue)] = AGE_OVERRIDE.get((table, venue), AGE_DEFAULT[table])
+
+    for f in feeds:
+        for key, table in (("trades", "trades"), ("quotes", "bbo"), ("books", "orderbooks")):
+            if f[key]:
+                add(table, f["exchange"].upper())
+    for v in perps:
+        for table in ("trades", "orderbooks", "perps_liquidity"):
+            add(table, v)
+    if "HYPERLIQUID" in perps:
+        add("bbo", "HYPERLIQUID")
+    for key, val in (overrides or {}).items():
+        if key.startswith("age."):
+            _, table, venue = key.split(".", 2)
+            ages[(table, venue)] = float(val)
+    return ages
+
+
+# ---- collection ----------------------------------------------------------------------------
+
+
+def parse_ts(s):
+    """ISO timestamp with up to nanosecond digits -> epoch seconds."""
+    if s is None:
+        return None
+    s = s.rstrip("Z")
+    head, _, frac = s.partition(".")
+    dt = datetime.strptime(head, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc)
+    return dt.timestamp() + (float("0." + frac) if frac else 0.0)
+
+
+class Rest:
+    def __init__(self, base, timeout=15):
+        self.base, self.timeout = base.rstrip("/"), timeout
+
+    def rows(self, sql):
+        url = self.base + "/exec?" + urllib.parse.urlencode({"query": sql})
+        with urllib.request.urlopen(url, timeout=self.timeout) as r:
+            d = json.loads(r.read())
+        if "error" in d:
+            raise RuntimeError(f"{sql}: {d['error']}")
+        names = [c["name"] for c in d.get("columns", [])]
+        return [dict(zip(names, row)) for row in d.get("dataset", [])]
+
+
+def dir_size(path):
+    if not path.exists():
+        return None
+    try:
+        out = subprocess.run(["du", "-sk", str(path)], capture_output=True, text=True, timeout=120)
+        return int(out.stdout.split()[0]) * 1024
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        return None
+
+
+def probe_pubsub(addr, timeout, table="bbo"):
+    """SUBSCRIBE <table> on the pub/sub port: a batch within `timeout` s.
+
+    {"ok": True/False, "detail": ..., "seconds": ...}; ok None = skipped (SDK missing)."""
+    try:
+        import pyarrow  # noqa: F401
+        import questdb
+    except ImportError:
+        return {"ok": None, "detail": "skipped: questdb / pyarrow not installed", "seconds": None}
+    out = {}
+
+    def run():
+        try:
+            db = questdb.connect(f"ws::addr={addr};")
+            with db.query(f"SUBSCRIBE {table}") as result:
+                for rb in result.iter_arrow():
+                    if rb.num_rows:
+                        out["rows"] = rb.num_rows
+                        break
+        except Exception as e:  # noqa: BLE001 -- the error text is the finding
+            out["error"] = str(e)[:200]
+
+    t0 = time.time()
+    th = threading.Thread(target=run, daemon=True)
+    th.start()
+    th.join(timeout)
+    took = round(time.time() - t0, 2)
+    if "rows" in out:
+        return {"ok": True, "detail": f"first batch {out['rows']} rows", "seconds": took}
+    if "error" in out:
+        return {"ok": False, "detail": out["error"], "seconds": took}
+    return {"ok": False, "detail": f"no batch within {timeout} s", "seconds": took}
+
+
+def collect(base, cfg, pubsub_addr=None, data_dir=DATA_DIR):
+    """Everything the evaluation needs, from QuestDB, the filesystem and (optionally) :9010."""
+    rest = Rest(base)
+    snap = {"time": time.time(), "errors": []}
+    snap["now"] = parse_ts(rest.rows("select now() n")[0]["n"])  # the server's clock
+    snap["latest"] = {}
+    for table in ("trades", "orderbooks", "bbo", "perps_liquidity"):
+        rows = rest.rows(
+            f"select exchange, timestamp from {table} latest on timestamp partition by exchange"
+        )
+        snap["latest"][table] = {r["exchange"]: parse_ts(r["timestamp"]) for r in rows}
+    cols = {r["column"] for r in rest.rows("select \"column\" from table_columns('ingest_stats')")}
+    extra = ", max(resent) - min(resent) resent" if "resent" in cols else ""
+    win = int(cfg["counter_window_min"])
+    snap["counters"] = rest.rows(
+        "select worker, max(rejections) - min(rejections) rejections, "
+        f"max(discarded) - min(discarded) discarded{extra}, "
+        "avg(loop_lag_p99_ms) lag_p99_ms, max(timestamp) last "
+        f"from ingest_stats where timestamp > dateadd('m', -{win}, now()) group by worker"
+    )
+    for r in snap["counters"]:
+        r["last"] = parse_ts(r["last"])
+    snap["wal"] = [
+        {
+            "name": r["name"],
+            "suspended": bool(r["suspended"]),
+            "lag": (r["sequencerTxn"] or 0) - (r["writerTxn"] or 0),
+            "error": r["errorMessage"] or r["errorTag"] or "",
+        }
+        for r in rest.rows("select * from wal_tables()")
+    ]
+    snap["views"] = [
+        {"name": r["view_name"], "status": r["view_status"], "reason": r["invalidation_reason"]}
+        for r in rest.rows(
+            "select view_name, view_status, invalidation_reason from materialized_views()"
+        )
+    ]
+    snap["tables"] = rest.rows(
+        "select table_name, table_write_amp_p99, table_write_amp_count, table_suspended from tables()"
+    )
+    free = shutil.disk_usage(data_dir if Path(data_dir).exists() else ROOT)
+    snap["disk"] = {
+        "free_bytes": free.free,
+        "total_bytes": free.total,
+        "data_bytes": dir_size(Path(data_dir)),
+    }
+    snap["pubsub"] = probe_pubsub(pubsub_addr, cfg["pubsub_timeout_s"]) if pubsub_addr else None
+    return snap
+
+
+# ---- evaluation (pure) ---------------------------------------------------------------------
+
+
+def evaluate(snap, cfg, ages):
+    """Problems (one line each) from a snapshot, the thresholds and {(table, venue): max age}."""
+    problems = []
+    now = snap["now"]
+
+    for (table, venue), limit in sorted(ages.items()):
+        ts = snap["latest"].get(table, {}).get(venue)
+        if ts is None:
+            problems.append(f"freshness: {table}/{venue} has no rows")
+        elif now - ts > limit:
+            problems.append(
+                f"freshness: {table}/{venue} newest row {now - ts:.0f}s old (> {limit:g}s)"
+            )
+
+    counters = snap.get("counters", [])
+    newest = max((c["last"] for c in counters if c.get("last")), default=None)
+    if newest is None or now - newest > cfg["stats_stale_s"]:
+        age = "no rows" if newest is None else f"{now - newest:.0f}s old"
+        problems.append(
+            f"ingest_stats: newest row {age} (> {cfg['stats_stale_s']:g}s): ingest down?"
+        )
+    for c in counters:
+        for key in ("rejections", "discarded", "resent"):
+            if (c.get(key) or 0) > 0:
+                problems.append(
+                    f"counters: {c['worker']} {key} +{c[key]:g} in the last {cfg['counter_window_min']:g} min"
+                )
+        lag = c.get("lag_p99_ms")
+        if lag is not None and lag > cfg["lag_p99_ms"]:
+            problems.append(
+                f"loop lag: {c['worker']} p99 {lag:.0f} ms (> {cfg['lag_p99_ms']:g}), saturated"
+            )
+
+    for w in snap.get("wal", []):
+        if w["suspended"]:
+            problems.append(f"wal: {w['name']} suspended {w['error']}".rstrip())
+        elif w["lag"] > cfg["wal_lag_txn"]:
+            problems.append(
+                f"wal: {w['name']} apply lag {w['lag']} txns (> {cfg['wal_lag_txn']:g})"
+            )
+    for t in snap.get("tables", []):
+        if t.get("table_suspended") and not any(
+            w["name"] == t["table_name"] and w["suspended"] for w in snap.get("wal", [])
+        ):
+            problems.append(f"tables: {t['table_name']} suspended")
+    for v in snap.get("views", []):
+        if v["status"] not in ("valid", "refreshing"):
+            problems.append(f"view: {v['name']} status {v['status']} {v['reason'] or ''}".rstrip())
+    watch = cfg.get("write_amp_tables", WRITE_AMP_TABLES)
+    for t in snap.get("tables", []):
+        amp = t.get("table_write_amp_p99")
+        if t["table_name"] in watch and amp is not None and amp > cfg["write_amp_p99"]:
+            problems.append(
+                f"write amp: {t['table_name']} p99 {amp:.1f} (> {cfg['write_amp_p99']:g}), "
+                "server-stamp / period-refresh regression?"
+            )
+
+    d = snap["disk"]
+    pct = 100.0 * d["free_bytes"] / d["total_bytes"] if d["total_bytes"] else 100.0
+    free_gb = d["free_bytes"] / 1e9
+    if pct < cfg["disk_free_pct"] or free_gb < cfg["disk_free_gb"]:
+        problems.append(
+            f"disk: {free_gb:.1f} GB free ({pct:.1f}%), limits {cfg['disk_free_gb']:g} GB / {cfg['disk_free_pct']:g}%"
+        )
+    if d.get("data_bytes") is not None and d["data_bytes"] / 1e9 > cfg["data_gb"]:
+        problems.append(
+            f"disk: data/questdb is {d['data_bytes'] / 1e9:.1f} GB (> {cfg['data_gb']:g} GB): CHECKPOINT held?"
+        )
+
+    p = snap.get("pubsub")
+    if p is not None and p["ok"] is False:
+        problems.append(f"pubsub: SUBSCRIBE bbo on :9010 failed: {p['detail']}")
+    return problems
+
+
+# ---- command line --------------------------------------------------------------------------
+
+
+def parse_sets(items):
+    out = {}
+    for item in items or []:
+        key, sep, val = item.partition("=")
+        if not sep:
+            raise SystemExit(f"--set expects key=value, got {item!r}")
+        out[key.strip()] = val.strip()
+    return out
+
+
+def build_config(overrides):
+    cfg = dict(DEFAULTS)
+    for k, v in overrides.items():
+        if k in cfg:
+            cfg[k] = float(v)
+        elif not k.startswith("age."):
+            raise SystemExit(
+                f"unknown threshold {k!r}; known: {', '.join(sorted(cfg))}, age.<table>.<VENUE>"
+            )
+    return cfg
+
+
+def run_check(base, overrides=None, pubsub_addr=None, perps=None):
+    """-> (problems, snapshot). A QuestDB that cannot be queried is itself a problem."""
+    overrides = overrides or {}
+    cfg = build_config(overrides)
+    feeds = parse_feeds(FEEDS_YAML.read_text()) if FEEDS_YAML.exists() else []
+    perps = PERPS_VENUES if perps is None else perps
+    ages = expected_ages(feeds, perps, overrides)
+    try:
+        snap = collect(base, cfg, pubsub_addr)
+    except Exception as e:  # noqa: BLE001 -- unreachable server / bad reply
+        return [f"questdb: cannot query {base}: {e}"], None
+    return evaluate(snap, cfg, ages), snap
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--url", default=os.environ.get("QDB_HTTP", "http://localhost:9000"))
+    ap.add_argument(
+        "--pubsub",
+        nargs="?",
+        const="localhost:9010",
+        metavar="HOST:PORT",
+        help="also probe the push port (default localhost:9010)",
+    )
+    ap.add_argument(
+        "--set",
+        action="append",
+        metavar="KEY=VALUE",
+        help="threshold, e.g. lag_p99_ms=80, wal_lag_txn=500, age.bbo.KRAKEN=10",
+    )
+    ap.add_argument(
+        "--perps", default=",".join(PERPS_VENUES), help="perps venues expected (comma list)"
+    )
+    ap.add_argument("--json", action="store_true", help="JSON output")
+    ap.add_argument("--webhook", metavar="URL", help="POST the JSON result here when unhealthy")
+    args = ap.parse_args(argv)
+
+    perps = [v.strip().upper() for v in args.perps.split(",") if v.strip()]
+    problems, snap = run_check(args.url, parse_sets(args.set), args.pubsub, perps)
+    result = {
+        "ok": not problems,
+        "time": datetime.now(timezone.utc).isoformat(),
+        "problems": problems,
+    }
+    if args.json:
+        result["snapshot"] = snap
+        print(json.dumps(result, indent=2, default=str))
+    elif problems:
+        for p in problems:
+            print(f"PROBLEM {p}")
+    else:
+        print("OK: all checks passed")
+    if problems and args.webhook:
+        req = urllib.request.Request(
+            args.webhook,
+            data=json.dumps({k: result[k] for k in ("ok", "time", "problems")}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(req, timeout=10).read()
+        except Exception as e:  # noqa: BLE001
+            print(f"webhook failed: {e}", file=sys.stderr)
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

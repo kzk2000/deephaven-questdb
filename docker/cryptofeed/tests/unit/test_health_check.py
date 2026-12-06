@@ -1,0 +1,140 @@
+"""scripts/health_check.py: thresholds -> problems (pure logic, no QuestDB)."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "scripts"))
+
+import health_check as hc  # noqa: E402
+
+NOW = 1_000_000.0
+GB = 1_000_000_000
+
+
+def cfg(**kw):
+    return {**hc.DEFAULTS, **kw}
+
+
+def snap(**kw):
+    s = {
+        "now": NOW,
+        "latest": {"trades": {"COINBASE": NOW - 1}, "bbo": {"KRAKEN": NOW - 1}},
+        "counters": [
+            {"worker": "w0", "rejections": 0, "discarded": 0, "lag_p99_ms": 3.0, "last": NOW - 5}
+        ],
+        "wal": [{"name": "trades", "suspended": False, "lag": 2, "error": ""}],
+        "views": [{"name": "orderbooks_1s", "status": "valid", "reason": None}],
+        "tables": [
+            {"table_name": "orderbooks", "table_write_amp_p99": 1.0, "table_suspended": False}
+        ],
+        "disk": {"free_bytes": 200 * GB, "total_bytes": 500 * GB, "data_bytes": 2 * GB},
+        "pubsub": None,
+    }
+    s.update(kw)
+    return s
+
+
+AGES = {("trades", "COINBASE"): 120, ("bbo", "KRAKEN"): 30}
+
+
+def test_healthy():
+    assert hc.evaluate(snap(), cfg(), AGES) == []
+
+
+def test_stale_and_missing_feed():
+    s = snap(latest={"trades": {"COINBASE": NOW - 500}, "bbo": {}})
+    p = hc.evaluate(s, cfg(), AGES)
+    assert any("trades/COINBASE" in x and "500s" in x for x in p)
+    assert any("bbo/KRAKEN has no rows" in x for x in p)
+
+
+def test_counters_and_lag():
+    c = {
+        "worker": "w1",
+        "rejections": 2,
+        "discarded": 0,
+        "resent": 5,
+        "lag_p99_ms": 80.0,
+        "last": NOW,
+    }
+    p = hc.evaluate(snap(counters=[c]), cfg(), AGES)
+    assert any("rejections +2" in x for x in p)
+    assert any("resent +5" in x for x in p)
+    assert any("loop lag" in x for x in p)
+    assert not any("discarded" in x for x in p)
+
+
+def test_missing_resent_and_null_counters_tolerated():
+    c = {"worker": "books", "rejections": None, "discarded": None, "lag_p99_ms": None, "last": NOW}
+    assert hc.evaluate(snap(counters=[c]), cfg(), AGES) == []
+
+
+def test_ingest_stats_stale():
+    c = {"worker": "w0", "rejections": 0, "discarded": 0, "lag_p99_ms": 1.0, "last": NOW - 600}
+    assert any("ingest_stats" in x for x in hc.evaluate(snap(counters=[c]), cfg(), AGES))
+    assert any("no rows" in x for x in hc.evaluate(snap(counters=[]), cfg(), AGES))
+
+
+def test_wal_views_write_amp():
+    s = snap(
+        wal=[
+            {"name": "a", "suspended": True, "lag": 0, "error": "disk full"},
+            {"name": "b", "suspended": False, "lag": 5000, "error": ""},
+        ],
+        views=[
+            {"name": "v", "status": "invalid", "reason": "base table truncated"},
+            {"name": "r", "status": "refreshing", "reason": None},
+        ],
+        tables=[
+            {"table_name": "orderbooks", "table_write_amp_p99": 300.0, "table_suspended": False}
+        ],
+    )
+    p = hc.evaluate(s, cfg(), AGES)
+    assert any("a suspended disk full" in x for x in p)
+    assert any("b apply lag 5000" in x for x in p)
+    assert any("view: v" in x for x in p) and not any("view: r" in x for x in p)
+    assert any("write amp: orderbooks" in x for x in p)
+
+
+def test_write_amp_only_watched_tables():
+    s = snap(
+        tables=[{"table_name": "trades", "table_write_amp_p99": 3e5, "table_suspended": False}]
+    )
+    assert hc.evaluate(s, cfg(), AGES) == []
+
+
+def test_disk_and_pubsub():
+    s = snap(
+        disk={"free_bytes": 5 * GB, "total_bytes": 500 * GB, "data_bytes": 42 * GB},
+        pubsub={"ok": False, "detail": "no batch", "seconds": 8},
+    )
+    p = hc.evaluate(s, cfg(), AGES)
+    assert any("GB free" in x for x in p)
+    assert any("42.0 GB" in x for x in p)
+    assert any("pubsub" in x for x in p)
+    skipped = snap(pubsub={"ok": None, "detail": "skipped", "seconds": None})
+    assert hc.evaluate(skipped, cfg(), AGES) == []
+
+
+def test_thresholds_configurable():
+    s = snap(
+        counters=[{"worker": "w", "rejections": 0, "discarded": 0, "lag_p99_ms": 3.0, "last": NOW}]
+    )
+    assert any("loop lag" in x for x in hc.evaluate(s, hc.build_config({"lag_p99_ms": "1"}), AGES))
+    ages = hc.expected_ages([], ["HYPERLIQUID"], {"age.bbo.HYPERLIQUID": "5"})
+    assert ages[("bbo", "HYPERLIQUID")] == 5.0
+
+
+def test_feeds_yaml_parsed():
+    text = (hc.FEEDS_YAML).read_text()
+    feeds = {f["exchange"]: f for f in hc.parse_feeds(text)}
+    assert feeds["COINBASE"]["quotes"] and feeds["COINBASE"]["books"]
+    assert feeds["BITSTAMP"]["trades"] and not feeds["BITSTAMP"]["quotes"]
+    ages = hc.expected_ages(list(feeds.values()), hc.PERPS_VENUES)
+    assert ("bbo", "KRAKEN") in ages and ("bbo", "BITSTAMP") not in ages
+    assert ("orderbooks", "OKX") in ages and ages[("orderbooks", "HYPERLIQUID")] == 90
+
+
+def test_parse_ts_nanoseconds():
+    assert abs(hc.parse_ts("1970-01-01T00:00:01.500000123Z") - 1.5) < 1e-6
+    assert hc.parse_ts(None) is None
