@@ -3,7 +3,7 @@
 # bash is required for `read -n` and `[[ ]]` in the clean target
 SHELL := /bin/bash
 
-.PHONY: help backup restore restore-drill build build_with_drop up down restart clean rebuild ps logs logs-dh logs-qdb logs-cf test pytest urls format lock-cryptofeed lock-deephaven cold-up cold-down
+.PHONY: help backup restore restore-drill build build_with_drop up down restart clean rebuild ps logs logs-dh logs-qdb logs-cf test pytest health urls format lock-cryptofeed lock-deephaven cold-up cold-down
 
 help:
 	@echo "Deephaven-QuestDB Development Commands"
@@ -216,6 +216,11 @@ test:
 # Tool and library versions are pinned so the result does not depend on what is latest today.
 pytest:
 	uvx --with numpy==2.5.3 --with questdb==6.1.0 --with pyarrow==26.0.0 pytest@9.1.1 docker/cryptofeed/tests -q
+
+# Health check of the running stack (exit 1 + one line per problem). Includes the :9010 push probe.
+# Thresholds: scripts/health_check.py --help; `make health ARGS="--json --set lag_p99_ms=80"`.
+health:
+	uv run --no-project --with questdb==6.1.0 --with pyarrow==26.0.0 scripts/health_check.py --pubsub $(ARGS)
 
 # Regenerate the pinned dependency sets. Deliberate upgrades only: review the diff, rebuild, run tests.
 lock-cryptofeed:

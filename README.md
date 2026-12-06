@@ -189,6 +189,8 @@ Storage policies and cold storage are **off by default**: no table has a policy 
 | `make ps`, `make logs`, `make test` | Base status, logs and health/data checks |
 | `make pytest` | Pinned Python suite; some tests need a running QuestDB |
 | `python -m unittest discover -s docker/portal/test` | Portal tests (37: rotation, preview, publishing, claude) |
+| `make health` | Health check (`scripts/health_check.py`): feed freshness per venue, ingest counters, WAL lag, views, write amp, disk, push probe; one line per problem, exit 1. `--json`, `--webhook URL` (POST only when unhealthy), `--set key=value` thresholds |
+| `scripts/soak_monitor.py` | Soak sampler: a JSON line every 5 min to `soak/soak-<date>.jsonl` (tables/TTL, disk, docker stats and restarts, WAL, push probe, health); `--report` summarises trends |
 | `make backup` | Consistent copy of `data/questdb` into `backups/questdb-<timestamp>.tar` (gitignored) |
 | `make restore-drill BACKUP=backups/<file>.tar` | Unpack a backup into a throwaway QuestDB (own container/ports, data in /tmp), verify, remove |
 | `make restore BACKUP=backups/<file>.tar` | Replace `data/questdb` from a backup (asks; `FORCE=1` skips) |
