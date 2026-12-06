@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
       # Paths that are clean today. Not covered: docker/questdb/plugin/test/tier/* (pre-existing
       # ruff errors) and the plugin test scripts under docker/{questdb,deephaven}/plugin/test.
@@ -34,8 +34,8 @@ jobs:
     # installed the Binance/Bybit/Coinbase subclass tests run instead of skipping.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
@@ -51,8 +51,8 @@ jobs:
     # unit tests need no cryptofeed.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - run: pip install pytest==9.1.1 numpy==2.5.3 questdb==6.1.0 pyarrow==26.0.0
@@ -71,12 +71,12 @@ jobs:
     timeout-minutes: 20
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       # test_preview serves the built frontend (docker/portal/frontend/dist, gitignored).
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "24.23.0"
           cache: npm
@@ -103,7 +103,7 @@ jobs:
       KEYCLOAK_ADMIN_PASSWORD: ci
       KEYCLOAK_DB_PASSWORD: ci
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
       - name: actionlint
         run: uvx --from actionlint-py actionlint
@@ -134,7 +134,7 @@ jobs:
     timeout-minutes: 10
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
       - run: |
           status=0
@@ -162,7 +162,7 @@ jobs:
           - {image: cryptofeed, context: docker/cryptofeed}
           - {image: portal, context: docker/portal}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Free disk space
         # The QuestDB build (Maven, web console, jlink) plus the Deephaven base image need more than
         # the ~14 GB a hosted runner has free.
@@ -193,7 +193,7 @@ jobs:
     env:
       QDB_IMAGE: ci/questdb-stock:test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -203,7 +203,7 @@ jobs:
           tags: ${{ env.QDB_IMAGE }}
           cache-from: type=gha,scope=questdb-stock
           cache-to: type=gha,scope=questdb-stock,mode=max
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
