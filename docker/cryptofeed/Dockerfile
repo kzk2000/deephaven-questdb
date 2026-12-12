@@ -1,6 +1,6 @@
 # Base images are pinned as exact tag@sha256 digest (the digest is what is pulled; the tag is
 # for humans). To bump: docker buildx imagetools inspect <tag>, update both.
-FROM python:3.13.16-bookworm@sha256:073ffebb96ae4d0ed73ccad59f08c47bd84af8a79f5258130f8458ac50ad9ff4
+FROM python:3.15.3-bookworm@sha256:685b99956d784f6237ddf974377fde9aca9c8ebbc2a294fcc204c5e5d3b8db6c
 ENV IS_DOCKER=True
 
 # add default packages; versions come from constraints.txt
