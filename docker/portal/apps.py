@@ -24,14 +24,13 @@ import shutil
 import tarfile
 import threading
 import time
+from types import SimpleNamespace
 
 import grants
 import notebooks
 from apprunner import STATUS_FILE, app_file, runner_script
 from auth import may_publish
 from config import mem_bytes
-from types import SimpleNamespace
-
 from containers import clamp_to_host, container_body, traefik_labels, write_token
 from dockerapi import LABEL
 from tools import ToolError
