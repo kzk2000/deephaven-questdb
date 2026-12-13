@@ -74,6 +74,8 @@ public final class PubSubServer implements AutoCloseable {
         while (running) {
             try {
                 boolean spin = System.nanoTime() - lastWork < spinNanos;
+                // Latency first, deliberately: busy-spin (selectNow) for pubsub.spin.micros after the last work, then
+                // park in select() for pubsub.park.millis (1 ms), so an idle server wakes ~1000 times a second.
                 int ready = spin ? selector.selectNow() : selector.select(Math.max(1, cfg.parkMillis));
                 boolean work = ready > 0;
                 if (ready > 0) {
@@ -94,9 +96,18 @@ public final class PubSubServer implements AutoCloseable {
                         }
                     }
                 }
-                for (TableHub h : hubs.values()) {
+                for (Iterator<TableHub> hi = hubs.values().iterator(); hi.hasNext(); ) {
+                    TableHub h = hi.next();
                     if (!h.isEmpty()) {
-                        work |= h.poll();
+                        try {
+                            work |= h.poll();
+                        } catch (Throwable t) {
+                            if (!tableChanged(h)) {
+                                throw t;
+                            }
+                            endHub(h); // polling a dropped table fails: end it now, not once per loop turn
+                            hi.remove();
+                        }
                     }
                 }
                 for (int i = 0; i < conns.size(); i++) {
@@ -117,6 +128,8 @@ public final class PubSubServer implements AutoCloseable {
                 if (now - lastSweep > 1000) {
                     lastSweep = now;
                     sweepIdleHubs(now);
+                    sweepChangedTables();
+                    sweepHandshakes(now);
                     if (auth.required && now - lastAuthCheck >= cfg.authRecheckMillis) {
                         lastAuthCheck = now;
                         recheckAuth();
@@ -133,7 +146,20 @@ public final class PubSubServer implements AutoCloseable {
 
     private void accept() throws IOException {
         SocketChannel sc;
+        int pending = -1;
         while ((sc = acceptor.accept()) != null) {
+            if (pending < 0) {
+                pending = pendingHandshakes();
+            }
+            if (!Guards.admitPending(pending, cfg.maxPendingHandshakes)) {
+                LOG.info().$("pubsub connection refused: too many pending handshakes [limit=").$(cfg.maxPendingHandshakes).I$();
+                try {
+                    sc.close();
+                } catch (IOException ignored) {
+                }
+                continue;
+            }
+            pending++;
             sc.configureBlocking(false);
             sc.setOption(StandardSocketOptions.TCP_NODELAY, true);
             SelectionKey k = sc.register(selector, SelectionKey.OP_READ);
@@ -141,6 +167,55 @@ public final class PubSubServer implements AutoCloseable {
             k.attach(c);
             conns.add(c);
         }
+    }
+
+    private int pendingHandshakes() {
+        int n = 0;
+        for (int i = 0, m = conns.size(); i < m; i++) {
+            QwpConn c = conns.get(i);
+            if (!c.isUpgraded() && !c.isClosed()) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    /** closes connections that did not finish the upgrade and authentication within the handshake timeout */
+    private void sweepHandshakes(long now) {
+        for (int i = 0, n = conns.size(); i < n; i++) {
+            QwpConn c = conns.get(i);
+            if (!c.isUpgraded() && !c.isClosed() && Guards.handshakeExpired(c.acceptedMillis, now, cfg.handshakeTimeoutMillis)) {
+                c.close("handshake timeout");
+            }
+        }
+    }
+
+    /**
+     * A hub follows one table directory. After DROP (+ CREATE) the name maps to a new directory or to
+     * nothing, and the old WAL never advances again: end the hub's streams so clients resubscribe.
+     */
+    private void sweepChangedTables() {
+        Iterator<Map.Entry<String, TableHub>> it = hubs.entrySet().iterator();
+        while (it.hasNext()) {
+            TableHub h = it.next().getValue();
+            if (tableChanged(h)) {
+                endHub(h);
+                it.remove();
+            }
+        }
+    }
+
+    private boolean tableChanged(TableHub h) {
+        TableToken cur = engine.getTableTokenIfExists(h.token.getTableName());
+        return Guards.tableChanged(h.token.getDirName(), h.token.getTableId(),
+                cur == null ? null : cur.getDirName(), cur == null ? -1 : cur.getTableId());
+    }
+
+    private void endHub(TableHub h) {
+        LOG.info().$("pubsub hub closed (table dropped or recreated) [table=").$(h.token.getTableName()).I$();
+        h.failAll(io.questdb.cutlass.qwp.protocol.QwpConstants.STATUS_SCHEMA_MISMATCH,
+                "table dropped or recreated: resubscribe");
+        h.close();
     }
 
     /** @return null on success, else an error message for the client */
@@ -225,23 +300,37 @@ public final class PubSubServer implements AutoCloseable {
             if (c.isClosed() || !c.isStreamingLive()) {
                 continue;
             }
-            if (GatewayAuth.expired(c.identity, System.currentTimeMillis())) {
-                LOG.info().$("pubsub subscription ended: token expired [remote=").$(c.remote()).$(", principal=")
-                        .$(c.securityContext.getPrincipal()).I$();
-                c.revoke("token expired; reconnect with a fresh token");
-                continue;
+            try {
+                recheckOne(c);
+            } catch (Throwable t) {
+                // one connection's failing check (e.g. its table was dropped) must not abort the loop for the rest
+                LOG.error().$("pubsub auth recheck failed, ending the connection's stream [remote=").$(c.remote())
+                        .$(", error=").$(t).I$();
+                try {
+                    c.revoke("authorization check failed: " + t.getMessage());
+                } catch (Throwable ignored) {
+                }
             }
-            io.questdb.cairo.SecurityContext sc = auth.reauthorize(c.identity);
-            String err = sc == null ? "principal no longer authorized"
-                    : GatewayAuth.authorizeSubscribe(engine, sc, c.hub.token, c.hub.token.getTableName());
-            if (err != null) {
-                LOG.info().$("pubsub subscription revoked [remote=").$(c.remote()).$(", principal=")
-                        .$(c.securityContext.getPrincipal()).$(", table=").$(c.hub.token.getTableName())
-                        .$(", reason=").$(err).I$();
-                c.revoke(err);
-            } else {
-                c.securityContext = sc;
-            }
+        }
+    }
+
+    private void recheckOne(QwpConn c) {
+        if (GatewayAuth.expired(c.identity, System.currentTimeMillis())) {
+            LOG.info().$("pubsub subscription ended: token expired [remote=").$(c.remote()).$(", principal=")
+                    .$(c.securityContext.getPrincipal()).I$();
+            c.revoke("token expired; reconnect with a fresh token");
+            return;
+        }
+        io.questdb.cairo.SecurityContext sc = auth.reauthorize(c.identity);
+        String err = sc == null ? "principal no longer authorized"
+                : GatewayAuth.authorizeSubscribe(engine, sc, c.hub.token, c.hub.token.getTableName());
+        if (err != null) {
+            LOG.info().$("pubsub subscription revoked [remote=").$(c.remote()).$(", principal=")
+                    .$(c.securityContext.getPrincipal()).$(", table=").$(c.hub.token.getTableName())
+                    .$(", reason=").$(err).I$();
+            c.revoke(err);
+        } else {
+            c.securityContext = sc;
         }
     }
 

@@ -550,6 +550,15 @@ final class TableHub {
         }
     }
 
+    /** ends every subscriber's stream with an error; the hub is not usable afterwards (the caller closes it) */
+    void failAll(byte status, String message) {
+        List<Subscriber> copy = new ArrayList<>(subs);
+        subs.clear();
+        for (Subscriber s : copy) {
+            s.onFailure(status, message);
+        }
+    }
+
     void close() {
         txnSymbols.close();
         closeWalSlots();

@@ -220,11 +220,20 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
 | `pubsub.max.batch.rows` | 65,536 | rows per RESULT_BATCH frame |
 | `pubsub.send.buffer.bytes` | 4 MiB | per connection; one frame must fit |
 | `pubsub.max.rows.per.poll` | 262,144 | WAL rows read for one table per loop turn (fairness between tables) |
-| `pubsub.spin.micros` / `pubsub.park.millis` | 500 / 1 | spin after activity, then park |
+| `pubsub.spin.micros` / `pubsub.park.millis` | 500 / 1 | spin after activity, then park (latency first: an idle server wakes ~1000 times a second by design) |
+| `pubsub.max.pending.handshakes` | 64 | accepted connections still in the upgrade/auth phase; more are closed at accept (they hold only ~18 KB until authenticated, the 1 MiB receive and 4 MiB send buffers come after) |
+| `pubsub.handshake.timeout.millis` | 5,000 | a connection that has not completed the upgrade by then is closed (0 = off; checked once a second) |
 | `pubsub.hub.idle.millis` | 60,000 | a table hub is dropped this long after its last subscriber left |
 | `pubsub.auth.recheck.millis` | 5,000 | with authentication on, how often live subscribers are re-authorized |
 
 ## Design notes
+
+- **Dropped or recreated tables.** A hub follows one table directory. Once a second the server compares each
+  hub's table (directory and id) with what the name resolves to now; after DROP (+ CREATE) the hub's streams
+  end with "table dropped or recreated: resubscribe" and the hub is removed (a poll that throws on a dropped
+  table is handled the same way at once). Credential expiry: a JWT's `exp` is honoured also when it came as the
+  password of a Basic header; a plain user/password has none. A failing re-authorization of one stream (e.g. its
+  table vanished) ends that stream only.
 
 - **One thread** runs the socket loop and every table hub. WAL decoding and dedup happen once
   per table, with one `WalReader` per WAL directory rebound incrementally (a single reader rebound
@@ -269,6 +278,7 @@ All take `QDB_HTTP` / `QDB_PUBSUB` and create and drop throwaway tables; never p
 | `test/hub_multiwal.py` | many concurrent WALs: exactly-once, in order, latency; ALTER ends the stream and `SINCE` resumes |
 | `test/snapshot_limit.py` | a 3M-row `SNAPSHOT ALL` over `pubsub.max.pending.rows`: fails fast with the message, scan aborted, bystander gap, the ended subscriber not registered (hub closes idle with its client still connected) |
 | `test/acl_checks.py` | `qdb.acl`: REST, QWP, ILP/HTTP and pub/sub grants, column grants, revoke mid-stream, a stream ending at its token's `exp`, a removed group grant, expired and forged tokens, system-admin functions (`files()`, `glob()`, `reload_config()`) denied to non-admins |
+| `test/unit/run.sh <QuestDB runtime dir>` | pure logic (`Guards`: dropped-table decision, handshake cap/timeout, JWT `exp` from Bearer/Basic); compiles the plugin, no server, JDK 25 on PATH |
 | `test/e2e_live.py` | exactness of the hybrid table under live ingest |
 | `test/tier/` | cold storage (`tier/README.md`) |
 | `docker/cryptofeed/tests/unit/test_hybrid_core.py` | hybrid-table logic |

@@ -75,26 +75,12 @@ final class GatewayAuth {
     }
 
     /**
-     * The {@code exp} of a bearer JWT in epoch milliseconds, Long.MAX_VALUE when the credential
-     * is not a JWT or has none. Read after the server's authenticator accepted the token, so the
+     * The {@code exp} of a JWT (Bearer, or the password of a Basic header) in epoch milliseconds,
+     * Long.MAX_VALUE when the credential is not a JWT or has none (plain user/password: no expiry). Read after the server's authenticator accepted the token, so the
      * signature was already verified: only the claim is extracted.
      */
     static long expiryMillis(String authorization) {
-        try {
-            String a = authorization.trim();
-            if (!a.regionMatches(true, 0, "Bearer ", 0, 7)) {
-                return Long.MAX_VALUE;
-            }
-            String[] parts = a.substring(7).trim().split("\\.");
-            if (parts.length != 3) {
-                return Long.MAX_VALUE;
-            }
-            String payload = new String(java.util.Base64.getUrlDecoder().decode(parts[1]), java.nio.charset.StandardCharsets.UTF_8);
-            java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"exp\"\\s*:\\s*(\\d+)").matcher(payload);
-            return m.find() ? Long.parseLong(m.group(1)) * 1000L : Long.MAX_VALUE;
-        } catch (Throwable t) {
-            return Long.MAX_VALUE;
-        }
+        return Guards.expiryMillis(authorization);
     }
 
     /** Has the token this identity connected with expired? (A stream must not outlive it.) */
@@ -123,7 +109,8 @@ final class GatewayAuth {
                     groups.add(g.getQuick(i).toString());
                 }
             }
-            return new Identity(a.getPrincipal().toString(), groups, a.getAuthType(), expiryMillis(authorization));
+            return new Identity(a.getPrincipal().toString(), groups, a.getAuthType(),
+                    a.getAuthType() == SecurityContext.AUTH_TYPE_CREDENTIALS ? Long.MAX_VALUE : expiryMillis(authorization));
         } catch (Throwable t) {
             return null;
         } finally {

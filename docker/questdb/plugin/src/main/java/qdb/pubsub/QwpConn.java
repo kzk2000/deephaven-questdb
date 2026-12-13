@@ -46,8 +46,12 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
     final SelectionKey key;
     private final PubSubServer server;
     private final PubSubConfig cfg;
-    private final NativeBuf in = new NativeBuf(IN_CAP);
-    private final NativeBuf out;
+    // Before the upgrade (unauthenticated) only small buffers are held; the full ones are allocated
+    // once the upgrade and authentication succeeded.
+    private static final int HANDSHAKE_CAP = 16 << 10;
+    private NativeBuf in = new NativeBuf(HANDSHAKE_CAP);
+    private NativeBuf out = new NativeBuf(2 << 10);
+    final long acceptedMillis = System.currentTimeMillis();
     private final WebSocketFrameParser parser = new WebSocketFrameParser();
     private final QwpEgressRequestDecoder decoder = new QwpEgressRequestDecoder();
     private final BindVariableServiceImpl binds;
@@ -90,7 +94,6 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
         this.cfg = cfg;
         this.ch = ch;
         this.key = key;
-        this.out = new NativeBuf(cfg.sendBufferBytes + (64 << 10));
         this.binds = new BindVariableServiceImpl(engine.getConfiguration());
         this.maxBatchRows = cfg.maxBatchRows;
     }
@@ -158,6 +161,11 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
             LOG.info().$("pubsub client rejected: authentication failed [remote=").$(remote()).I$();
             return;
         }
+        // authenticated: now the full buffers (the handshake left nothing in `out`, `in` keeps its tail)
+        NativeBuf bigIn = new NativeBuf(IN_CAP);
+        Unsafe.copyMemory(in.addr, bigIn.addr, inLen);
+        in = bigIn;
+        out = new NativeBuf(cfg.sendBufferBytes + (64 << 10));
         int clientMax = req.intHeader("x-qwp-max-version", 1);
         version = (byte) Math.max(1, Math.min(clientMax, QwpConstants.VERSION));
         int mbr = req.intHeader("x-qwp-max-batch-rows", 0);
@@ -613,6 +621,10 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
         } catch (IOException e) {
             return "?";
         }
+    }
+
+    boolean isUpgraded() {
+        return upgraded;
     }
 
     boolean isClosed() {
