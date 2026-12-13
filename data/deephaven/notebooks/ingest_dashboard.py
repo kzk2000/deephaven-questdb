@@ -30,9 +30,11 @@ ingest_health = (
         [
             f"status = loop_lag_p99_ms > {LAG_WARN_MS} ? `SATURATED` : "
             f"(delay_p99_ms > {DELAY_WARN_MS} ? `SLOW FEED` : (rejections > 0 ? `REJECTIONS` : `ok`))",
-            "age_s = (epochMillis(now()) - epochMillis(timestamp)) / 1000.0",
         ]
     )
+    # a view column is evaluated when read, so age_s keeps growing for a worker that stopped
+    # writing (an `update` column would be fixed when the row arrived and never age)
+    .update_view("age_s = (epochMillis(now()) - epochMillis(timestamp)) / 1000.0")
     .view(
         [
             "worker",

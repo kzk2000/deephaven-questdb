@@ -247,3 +247,51 @@ def test_tie_order_sorts_only_runs_of_equal_keys():
     perm = tie_order([keys[i] for i in other], lambda i: books[other[i]])
     assert [books[other[i]] for i in perm] == ["x", "[1]", "[2]", "[3]", "y"]
     assert tie_order([(1,), (2,)], lambda i: 0) is None
+
+
+def _ten_seconds(t, p):
+    for sec in range(1, 11):
+        t.now = sec * S
+        t.insert(sec * S - S // 2, key=f"s{sec}")
+        p.poll()
+
+
+def test_poll_counts_only_recent_segments_and_the_whole_range_every_full_check():
+    t = FakeTable(now=0)
+    calls = []
+
+    def count(lo, hi):
+        calls.append((lo, hi))
+        return t.count(lo, hi)
+
+    p = StablePrefix(
+        count, t.max_ts, t.buckets, start=0, settle_seconds=1.0, now=lambda: t.now,
+        log=lambda m: None, recent_seconds=3, full_check_seconds=20,
+    )  # fmt: skip
+    p.initialize()
+    _ten_seconds(t, p)
+    calls.clear()
+    t.insert(2 * S + 1, key="late-old")  # 8 s below the watermark, outside the 3 s window
+    t.now = 11 * S
+    t.insert(11 * S - S // 2, key="s11")
+    p.poll()
+    assert p.late_rows == 0  # not looked at yet
+    assert all(lo >= p.watermark - 5 * S for lo, _ in calls[:1])  # the recent re-count
+    t.now = 25 * S  # past full_check_seconds
+    p.poll()
+    assert p.late_rows == 1
+    p.poll()
+    assert p.late_rows == 1  # once
+
+
+def test_a_late_row_inside_the_recent_window_is_seen_on_the_next_poll():
+    t = FakeTable(now=0)
+    p = t.prefix(settle=1.0, recent_seconds=3, full_check_seconds=1000)
+    p.initialize()
+    _ten_seconds(t, p)
+    t.insert(7 * S + 1, key="late-recent")  # inside the recent window
+    p.poll()
+    assert p.late_rows == 1
+    t.rows = {r for r in t.rows if r[1] != "s8"}  # a recent row vanishes
+    p.poll()
+    assert p.missing_rows == 1 and p.late_rows == 1

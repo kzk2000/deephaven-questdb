@@ -20,6 +20,9 @@ of a page is served from one query (qdb_pagecache). Rows therefore appear `settl
 after their timestamp (plus up to one poll). A row arriving later than that is not added (the
 table cannot retract) but is counted (`backend.prefix.late_rows`) and logged; a published row
 that disappears (TTL dropping its partition) is served as a null row (`missing_rows`).
+Those are detected by re-counting: the last 30 s of segments on every poll, the whole published
+range every 30 s (qdb_prefix), so a very late row is noticed within 30 s. The poll thread
+stops when the last size subscriber unsubscribes.
 Neither can shift other rows: each ~1 s segment keeps its frozen row count.
 
 API: create_live_table, set_verbose, stop_monitoring, get_backend.
@@ -426,6 +429,11 @@ class QuestDBBackend(TableDataServiceBackend):
         def unsubscribe():
             with self._lock:
                 self._subscribers.pop(token, None)
+                if not self._subscribers and self._thread is not None:
+                    # nobody listens (the table was released): stop counting every 50 ms; a new
+                    # subscriber starts a fresh thread (the old one exits on its own event)
+                    self._stop.set()
+                    self._thread = None
 
         return unsubscribe
 
@@ -536,7 +544,8 @@ def create_live_table(
             double[][]) or "pg" (Postgres wire; arrays as strings, microsecond timestamps)
         settle_seconds: how far behind min(max(timestamp), now) the watermark trails
         history_seconds: rows older than this at creation are not included (None: the whole
-            table). A table with a TTL loses old rows; see the module docstring.
+            table, which a live table then holds for the life of the server: set a bound for
+            charts and dashboards). A table with a TTL loses old rows; see the module docstring.
 
     The backend is shared per table (re-running a notebook reuses it); `get_backend(name)`
     exposes its counters: prefix.size, prefix.watermark, prefix.late_rows, prefix.missing_rows.
