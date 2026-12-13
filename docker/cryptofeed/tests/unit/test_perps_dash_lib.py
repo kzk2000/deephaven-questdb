@@ -191,3 +191,79 @@ def test_every_venue_explains_its_book_coverage():
     assert "20 levels" in lib.coverage_note("BINANCE_FUTURES")
     assert "1000" in lib.coverage_note("BYBIT")
     assert lib.coverage_note("NOPE") == ""
+
+
+# --- helpers moved out of perps_dashboard.py -------------------------------------------------
+
+# sha256 of the old notebook function's output (_pd_windows_sql), computed before the move
+OLD_WINDOWS_SQL = {
+    ((("1m", 1), ("5m", 5), ("15m", 15))): (
+        "a94f4d39acfe781742675067121a2b3ff26674bce798ccd8b70fdec44bdacb73"
+    ),
+    ((("2m", 2), ("30m", 30))): "d25d6d3a6a5c57d564009b806823eb79c007471a5cab980ad14270d6a6289ca9",
+}
+
+
+class _Ts:
+    """Stands in for a pandas Timestamp (only `.value`, nanoseconds, is used)."""
+
+    def __init__(self, value):
+        self.value = value
+
+
+@pytest.mark.parametrize("windows", list(OLD_WINDOWS_SQL))
+def test_windows_sql_identical_to_the_old_notebook_function(windows):
+    import hashlib
+
+    sql = lib.windows_sql(dict(windows))
+    assert hashlib.sha256(sql.encode()).hexdigest() == OLD_WINDOWS_SQL[windows]
+
+
+def test_windows_sql_shape():
+    sql = lib.windows_sql({"1m": 1})
+    assert "AS open_1m" in sql and "AS usd_1m" in sql and "AS trades_1m" in sql
+    assert sql.count(lib.RAW_FROM) == 2  # view below the split, raw trades from it
+
+
+def test_num_and_age():
+    assert lib.num("1.5") == 1.5
+    assert lib.num(None) is None and lib.num(float("nan")) is None and lib.num("x") is None
+    assert lib.num(float("inf")) is None
+    ts = _Ts(1_000_000_000_000)
+    assert lib.age_s(ts, ts.value + 5_000_000_000) == 5.0
+    assert (
+        lib.age_s(float("nan"), 1) is None
+    )  # NaT compares unequal to itself, like NaN and lib.age_s(None, 1) is None and lib.age_s("x", 1) is None
+
+
+def test_rows():
+    assert lib.rows(None) == [] and lib.rows({}) == []
+    assert lib.rows({"a": [1, 2], "b": [3, 4]}) == [{"a": 1, "b": 3}, {"a": 2, "b": 4}]
+
+
+def test_row_status_uses_the_rows_own_stale_after():
+    ts = _Ts(1_000_000_000_000)
+    now = ts.value + 20_000_000_000  # 20 s old
+    assert lib.row_status({"t": ts}, "t", now, 15.0) == "STALE"
+    assert lib.row_status({"t": ts, "StaleAfter": 30.0}, "t", now, 15.0) == "LIVE"
+    assert lib.row_status({"t": float("nan")}, "t", now, 15.0) == "NO DATA"
+
+
+def test_reach_and_depth_rows():
+    row = {"bid_reach_bps": 6.0, "ask_reach_bps": 4.0, "bid_usd_3bp": 10.0, "ask_usd_3bp": 20.0}
+    assert lib.reach(row, "bid") == 6.0 and lib.reach(row, "ask") == 4.0
+    assert lib.reach(row, "both") == 4.0
+    assert lib.reach({"bid_reach_bps": 1.0}, "both") is None
+    assert lib.row_depth(row, "both", 3) == (30.0, False)
+    assert lib.row_depth(row, "both", 5) == (None, True)
+    assert lib.row_depth(row, "bid", 10) == (None, True)  # 10 bp is beyond the 6 bp reach
+    assert lib.row_depth({"bid_usd_3bp": 10.0}, "both", 3)[0] is None
+
+
+def test_fmt_reach_and_signed_color():
+    assert lib.fmt_reach(None) == "-"
+    assert lib.fmt_reach(2.44) == "2.4 bp" and lib.fmt_reach(1234.0) == "1,234 bp"
+    assert lib.signed_color(None, 0.0, "up", "down", "muted") == "muted"
+    assert lib.signed_color(1.0, 0.0, "up", "down", "muted") == "up"
+    assert lib.signed_color(-1.0, 0.0, "up", "down", "muted") == "down"
+    assert lib.signed_color(0.05, 0.1, "up", "down", "muted") is None

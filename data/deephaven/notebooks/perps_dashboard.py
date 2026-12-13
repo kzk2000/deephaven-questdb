@@ -40,7 +40,6 @@ import time
 import deephaven.plot.express as dx
 import deephaven.plot.tradingview_lightweight as tvl
 import deephaven.ui as ui
-import numpy as np
 import perps_dash_lib
 import qdb_feed
 from deephaven import agg, new_table, time_table
@@ -128,58 +127,9 @@ def pd_feed(name, sql, keys, poll, capacity=None):
     return table
 
 
-# start of the raw-trades part of the rolling windows (see _pd_windows_sql)
-_PD_RAW_FROM = "dateadd('s', -20, timestamp_floor('10s', now()))"
-
-
 def _pd_windows_sql():
-    """One row per instrument with a trade in the last hour, with every window's figures as
-    columns. A GROUP BY per window would drop an instrument that went quiet, and the feed
-    would then keep showing its last (stale) row; conditional sums return 0 instead.
-    Buckets are 10 s, so a window is [floor(now, 10 s) - N min, now] (N min + open bucket)."""
-    cols = []
-    for label, minutes in PD_WINDOWS.items():
-        cond = f"timestamp >= dateadd('m', -{minutes}, timestamp_floor('10s', now()))"
-        for out, expr in (
-            ("open", "open"),
-            ("usd", "notional_usd"),
-            ("base", "volume_base"),
-            ("buy", "buy_notional_usd"),
-            ("sell", "sell_notional_usd"),
-            ("trades", "trades"),
-        ):
-            if out == "open":  # price at the start of the window: first bucket inside it
-                cols.append(f"first_not_null(CASE WHEN {cond} THEN open END) AS open_{label}")
-            else:
-                zero = "0" if out == "trades" else "0.0"
-                cols.append(f"sum(CASE WHEN {cond} THEN {expr} ELSE {zero} END) AS {out}_{label}")
-    # perps_trades_10s refreshes only CLOSED buckets (REFRESH IMMEDIATE PERIOD(SAMPLE BY INTERVAL):
-    # one write per bucket, 2 s after it closed, instead of a rewrite of the open one per trade
-    # commit). The newest three buckets (the open one and the two just closed, which the view
-    # may not have written yet) are aggregated from raw trades with the view's own expressions;
-    # older buckets come from the view. The split point is one timestamp, so no bucket is
-    # counted twice.
-    return f"""
-        SELECT exchange, symbol, last(close) AS last_px, max(timestamp) AS last_bucket,
-            {", ".join(cols)}
-        FROM (
-            SELECT timestamp, exchange, symbol, open, close, volume_base, notional_usd,
-                buy_notional_usd, sell_notional_usd, trades
-            FROM perps_trades_10s
-            WHERE timestamp >= dateadd('h', -1, now()) AND timestamp < {_PD_RAW_FROM}
-            UNION ALL
-            SELECT timestamp, exchange, symbol,
-                first(price) AS open, last(price) AS close,
-                sum(size) AS volume_base,
-                sum(notional_usd) AS notional_usd,
-                sum(CASE WHEN side = 'buy' THEN notional_usd ELSE 0.0 END) AS buy_notional_usd,
-                sum(CASE WHEN side = 'sell' THEN notional_usd ELSE 0.0 END) AS sell_notional_usd,
-                count() AS trades
-            FROM trades
-            WHERE contract_type <> 'spot' AND timestamp >= {_PD_RAW_FROM}
-            SAMPLE BY 10s
-        )
-        GROUP BY exchange, symbol"""
+    """See perps_dash_lib.windows_sql."""
+    return perps_dash_lib.windows_sql(PD_WINDOWS)
 
 
 pd_liq = pd_feed(
@@ -565,70 +515,36 @@ def pd_market_view(asset, ctype, window):
 
 
 def _pd_num(x):
-    """Row value -> float or None (pandas gives NaN / NaT / None for Deephaven NULL)."""
-    try:
-        f = float(x)
-    except (TypeError, ValueError):
-        return None
-    return f if np.isfinite(f) else None
+    return perps_dash_lib.num(x)
 
 
 def _pd_age_s(ts, now_ns):
-    try:
-        if ts is None or ts != ts:  # None or NaT
-            return None
-        return (now_ns - ts.value) / 1e9
-    except (AttributeError, TypeError, ValueError):
-        return None
+    return perps_dash_lib.age_s(ts, now_ns)
 
 
 def _pd_rows(data):
-    """use_table_data dict-of-lists -> list of row dicts (empty when no data yet)."""
-    if not data:
-        return []
-    cols = list(data.keys())
-    return [dict(zip(cols, vals)) for vals in zip(*(data[c] for c in cols))]
+    return perps_dash_lib.rows(data)
 
 
 def _pd_status(row, ts_col, now_ns):
-    stale_after = _pd_num(row.get("StaleAfter")) or PD_STALE_SECONDS
-    return pd_lib.venue_status(_pd_age_s(row.get(ts_col), now_ns), None, stale_after)
+    return perps_dash_lib.row_status(row, ts_col, now_ns, PD_STALE_SECONDS)
 
 
 def _pd_reach(row, side):
-    if side == "bid":
-        return _pd_num(row.get("bid_reach_bps"))
-    if side == "ask":
-        return _pd_num(row.get("ask_reach_bps"))
-    b, a = _pd_num(row.get("bid_reach_bps")), _pd_num(row.get("ask_reach_bps"))
-    return None if b is None or a is None else min(b, a)
+    return perps_dash_lib.reach(row, side)
 
 
 def _pd_depth(row, side, bucket):
     """(USD within `bucket` bp on `side`, is_lower_bound) for one liquidity row."""
-    if side == "both":
-        b = _pd_num(row.get(pd_lib.depth_col("bid", bucket)))
-        a = _pd_num(row.get(pd_lib.depth_col("ask", bucket)))
-        val = None if b is None or a is None else b + a
-    else:
-        val = _pd_num(row.get(pd_lib.depth_col(side, bucket)))
-    return val, pd_lib.is_lower_bound(_pd_reach(row, side), bucket)
+    return perps_dash_lib.row_depth(row, side, bucket)
 
 
 def _pd_fmt_reach(reach):
-    if reach is None:
-        return "-"
-    return f"{reach:,.0f} bp" if reach >= 100 else f"{reach:,.1f} bp"
+    return perps_dash_lib.fmt_reach(reach)
 
 
 def _pd_signed_color(x, eps=0.0):
-    if x is None:
-        return PD_MUTED
-    if x > eps:
-        return PD_UP
-    if x < -eps:
-        return PD_DOWN
-    return None
+    return perps_dash_lib.signed_color(x, eps, PD_UP, PD_DOWN, PD_MUTED)
 
 
 # =============================================================================
