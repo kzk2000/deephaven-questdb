@@ -4,8 +4,10 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Position index of one live QuestDB table for a Deephaven TableDataService (Java port of
@@ -17,12 +19,20 @@ import java.util.Map;
  * <li>RANGE: rows with lo &lt;= ts &lt; hi that existed when the segment was published, exactly {@code count} of
  *     them, in {@link TotalOrder}. Hot (in RAM, up to {@code hotBudgetRows}) or re-read from QuestDB by one
  *     range query and fitted: trimmed to {@code count} / padded with null rows, minus the late rows excluded by
- *     key.</li>
+ *     key (or by a still unresolved upsert key, see {@link KeyProbe}). A cold RANGE evicted from RAM keeps a
+ *     sparse position index (timestamp anchors), so a page fetches only the sub-range of the segment it needs.</li>
  * <li>LATE: rows that arrived after their RANGE was published (ts below the watermark W), appended at the end in
  *     total order per batch, kept in RAM. A late INSERT/SNAPSHOT row is excluded by key from its RANGE, so a
  *     re-read never displaces a counted row. Updates (op 1) and upserts (op 2) are appended as change-log rows;
- *     {@code last_by(keys)} gives current values.</li>
+ *     {@code last_by(keys)} gives current values. LATE rows are RAM only and never evicted: they are bounded by
+ *     {@code maxLateRows} (default 1,000,000); beyond it the table FAILS with {@link TableFailedException}. With
+ *     one shared writer stamping rows in commit order they should stay near zero, so watch {@link #lateRows()}.</li>
  * </ul>
+ *
+ * <p>Segment metadata is struct-of-arrays (no object per segment, about 70 bytes per segment) and
+ * {@code coldMergeTicks > 0} merges adjacent cold, exclusion-free RANGEs into one wider RANGE: positions never
+ * change, but a re-read then fits one wider segment, so a missing or extra row can shift positions over that
+ * wider span instead of one {@code segmentTicks} segment (off by default).
  *
  * <p>Fold (settle 0 default): {@link #push} sorts the batch into the total order, rows with ts below the
  * watermark become LATE, the rest wait in pending, then {@code fold(now)} moves W to {@code now - settle}
@@ -42,17 +52,39 @@ import java.util.Map;
  * pushed): wait until {@link #maxSeq()} reaches QuestDB's applied transaction and read again, as
  * {@code LiveFeed.read} does in Python.
  *
+ * <p>Settle: a table whose designated timestamp is stamped by the client (e.g. {@code trades}, receipt time)
+ * needs {@code settle >= its lateness} (rows can commit up to a flush after their stamp; 0.3 s measured
+ * enough), otherwise rows arrive below the watermark as LATE rows. A table stamped by the writer in commit
+ * order (server timestamps, e.g. {@code orderbooks}, {@code bbo}) runs at settle 0.
+ *
+ * <p>Subscription order: start the SUBSCRIBE before taking the HISTOGRAM that counts history (a row committed
+ * between the two would otherwise be in neither); rows the stream re-sends below {@code w0} / {@code f0} are
+ * dropped as already counted.
+ *
  * <p>Ticks: all timestamps are in the table's ticks (ns for TIMESTAMP_NS); the config says how large a
  * microsecond-aligned boundary, a segment and the settle are in those ticks.
  */
 public final class LiveIndex {
+
+    /** Thrown by {@link #push} (and every later push) once more than {@code maxLateRows} rows arrived late. */
+    public static final class TableFailedException extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+
+        public TableFailedException(String msg) {
+            super(msg);
+        }
+    }
 
     /** Configuration; fields have the defaults documented, set what you need. */
     public static final class Config {
         public final RowOrder order;
         public final long w0, f0;
         public final HistoryIndex.Bounds history;
-        /** wait before rows below now are published; 0 = fold at once. Default 0. */
+        /**
+         * wait before rows below now are published; 0 = fold at once. Default 0. A client-stamped table needs
+         * at least its lateness (e.g. 0.3 s in ticks); a writer-stamped one runs at 0. SUBSCRIBE must start before
+         * the HISTOGRAM that supplies {@code history} / {@code f0}.
+         */
         public long settleTicks = 0;
         /** watermark alignment in ticks (default 1000 = 1 us in ns) */
         public long alignTicks = 1000;
@@ -60,6 +92,12 @@ public final class LiveIndex {
         public long segmentTicks = 1_000_000_000L;
         /** hot rows kept in RAM before the oldest RANGEs are evicted (default 1,000,000) */
         public long hotBudgetRows = 1_000_000;
+        /** LATE rows are never evicted: more than this fails the table with a clear error (default 1,000,000) */
+        public long maxLateRows = 1_000_000;
+        /** merge adjacent evicted RANGEs without exclusions up to this span (ticks); 0 = off (default) */
+        public long coldMergeTicks = 0;
+        /** an evicted RANGE keeps one timestamp anchor per this many rows for sub-range fetches (default 4096) */
+        public int anchorRows = 4096;
         /** adaptive settle from the observed arrival lag; off by default */
         public boolean adaptive = false;
         public long minSettle = -1; // default settleTicks
@@ -72,8 +110,8 @@ public final class LiveIndex {
 
         /**
          * @param w0 first live watermark: the subscription's SINCE (history below it is in {@code history})
-         * @param f0 applied transaction history was counted at: pushed rows with ts &lt; w0 and seq &lt;= f0
-         *     are already in history and are dropped
+         * @param f0 applied transaction history was counted at (exactly: {@link HistoryIndex#fromPinnedBuckets}):
+         *     pushed rows with ts &lt; w0 and seq &lt;= f0 are already in history and are dropped
          */
         public Config(RowOrder order, long w0, long f0, HistoryIndex.Bounds history) {
             this.order = order;
@@ -86,7 +124,8 @@ public final class LiveIndex {
     /** Counters ({@link #stats()}). */
     public record Stats(
             long size, int segments, long watermark, long settle, long pendingRows, long hotRows, long lateRows,
-            long extraRows, long missingRows, long updatedInPlace, long upsertUnknown) {}
+            long extraRows, long missingRows, long updatedInPlace, long upsertUnknown, long unattributedExtra,
+            long unresolvedKeys, long metadataBytes) {}
 
     /** What a page needs, captured under the caller's lock (references to immutable rows, copied exclusions). */
     public record Plan(List<Item> items) {}
@@ -96,48 +135,49 @@ public final class LiveIndex {
     /** rows served from RAM */
     public record RowsItem(List<Piece> pieces) implements Item {}
 
-    /** positions [a, b) of the RANGE [lo, hi) holding {@code count} rows, minus {@code excl} (key -> n) */
-    public record CutItem(long lo, long hi, long count, Map<Object, Integer> excl, long a, long b)
-            implements Item {}
+    /**
+     * Positions [a, b) of the sub-range [lo, hi) of the RANGE [segLo, segHi), which held {@code count} rows when
+     * published (a, b relative to that sub-range), minus {@code excl} (key -> n); {@code unresolved}: keys of late
+     * upserts not yet known to be new rows.
+     */
+    public record CutItem(long segLo, long segHi, long lo, long hi, long count, Map<Object, Integer> excl,
+            Set<Object> unresolved, long a, long b) implements Item {}
 
-    private static final int RANGE = 0, LATE = 1;
+    /** A late upsert in an evicted RANGE waiting for {@link KeyProbe}. */
+    public record PendingKey(long ts, long lo, long hi, Object key, long seq) {}
 
-    private static final class Segment {
-        final int kind;
-        long pos, count, lo, hi;
-        Map<Object, Integer> excl; // late inserts inside [lo, hi), removed on re-read
-        Chunks rows; // LATE: the rows; RANGE: hot rows while cached (null when evicted)
-
-        Segment(int kind, long count, long lo, long hi, Chunks rows) {
-            this.kind = kind;
-            this.count = count;
-            this.lo = lo;
-            this.hi = hi;
-            this.rows = rows;
-        }
-    }
+    private static final byte RANGE = 0, LATE = 1;
 
     private final RowOrder order;
     private final long w0, f0;
-    private final long alignTicks, segmentTicks;
+    private final long alignTicks, segmentTicks, maxLateRows, coldMergeTicks;
+    private final int anchorRows;
     private long hotBudget;
     private final boolean adaptive;
     private final long minSettle, maxSettle, settleWindow;
     private final double settleQuantile;
     private final int samplesPerBatch, maxSamples;
 
-    private final ArrayList<Segment> segments = new ArrayList<>();
-    private long[] segPos = new long[16];
-    private final ArrayList<Segment> ranges = new ArrayList<>();
-    private long[] rangeLo = new long[16];
-    private int evictCursor;
+    // segment metadata, struct of arrays (index = segment number, positions never change)
+    private int nSeg;
+    private byte[] kind = new byte[16];
+    private long[] segPos = new long[16], cnt = new long[16], lo = new long[16], hi = new long[16];
+    private Chunks[] rows = new Chunks[16]; // LATE: the rows; RANGE: hot rows while cached (null when evicted)
+    private Object[] excl = new Object[16]; // Map<Object,Integer>: late inserts inside [lo, hi), removed on re-read
+    private Object[] unres = new Object[16]; // List<PendingKey>: late upserts of an evicted RANGE, unresolved
+    private long[][] anTs = new long[16][], anPos = new long[16][]; // sparse anchors of evicted RANGEs
+    private int[] rangeIdx = new int[16]; // segment numbers of the RANGEs, ascending lo
+    private int nRange;
+    private int evictSeg; // segments below this index are evicted or LATE
 
     private long size, w, settle;
     private final ArrayList<RowBatch> pending = new ArrayList<>();
     private boolean pendingUpdates;
     private long pendingRows, hotRows, lateRows, extraRows, missingRows, updatedInPlace, upsertUnknown;
+    private long unattributedExtra, unresolvedKeys;
     private long maxSeq;
     private long lastReadExtra;
+    private TableFailedException failed;
 
     // adaptive settle samples (arrival tick, lag ticks) in a window [head, tail)
     private long[] sampleAt = new long[64], sampleLag = new long[64];
@@ -154,6 +194,9 @@ public final class LiveIndex {
         settle = c.settleTicks;
         alignTicks = Math.max(1, c.alignTicks);
         segmentTicks = c.segmentTicks;
+        maxLateRows = c.maxLateRows;
+        coldMergeTicks = c.coldMergeTicks;
+        anchorRows = Math.max(1, c.anchorRows);
         hotBudget = c.hotBudgetRows;
         adaptive = c.adaptive;
         minSettle = c.minSettle < 0 ? c.settleTicks : c.minSettle;
@@ -166,66 +209,176 @@ public final class LiveIndex {
         long[] b = c.history.bounds(), cum = c.history.cum();
         for (int k = 0; k + 1 < cum.length; k++) {
             long n = cum[k + 1] - cum[k];
-            if (n > 0) append(new Segment(RANGE, n, b[k], b[k + 1], null));
+            if (n > 0) append(RANGE, n, b[k], b[k + 1], null);
         }
     }
 
     // ---- building ------------------------------------------------------------------------
 
-    private void append(Segment s) {
-        s.pos = size;
-        if (segments.size() == segPos.length) segPos = Arrays.copyOf(segPos, segPos.length * 2);
-        segPos[segments.size()] = s.pos;
-        segments.add(s);
-        if (s.kind == RANGE) {
-            if (ranges.size() == rangeLo.length) rangeLo = Arrays.copyOf(rangeLo, rangeLo.length * 2);
-            rangeLo[ranges.size()] = s.lo;
-            ranges.add(s);
+    private int append(byte k, long count, long l, long h, Chunks r) {
+        if (nSeg == kind.length) grow(nSeg * 2);
+        int i = nSeg++;
+        kind[i] = k;
+        segPos[i] = size;
+        cnt[i] = count;
+        lo[i] = l;
+        hi[i] = h;
+        rows[i] = r;
+        if (k == RANGE) {
+            if (nRange == rangeIdx.length) rangeIdx = Arrays.copyOf(rangeIdx, nRange * 2);
+            rangeIdx[nRange++] = i;
         }
-        size += s.count;
+        size += count;
+        return i;
     }
 
-    private Segment rangeOf(long ts) {
-        int n = ranges.size();
-        int i = upperBound(rangeLo, n, ts) - 1;
-        if (i >= 0) {
-            Segment s = ranges.get(i);
-            if (s.lo <= ts && ts < s.hi) return s;
+    private void grow(int cap) {
+        kind = Arrays.copyOf(kind, cap);
+        segPos = Arrays.copyOf(segPos, cap);
+        cnt = Arrays.copyOf(cnt, cap);
+        lo = Arrays.copyOf(lo, cap);
+        hi = Arrays.copyOf(hi, cap);
+        rows = Arrays.copyOf(rows, cap);
+        excl = Arrays.copyOf(excl, cap);
+        unres = Arrays.copyOf(unres, cap);
+        anTs = Arrays.copyOf(anTs, cap);
+        anPos = Arrays.copyOf(anPos, cap);
+    }
+
+    /** segment number of the RANGE holding ts, or -1 */
+    private int rangeOf(long ts) {
+        int a = 0, b = nRange; // first RANGE with lo > ts
+        while (a < b) {
+            int m = (a + b) >>> 1;
+            if (lo[rangeIdx[m]] <= ts) a = m + 1;
+            else b = m;
         }
-        return null;
+        if (a > 0) {
+            int s = rangeIdx[a - 1];
+            if (lo[s] <= ts && ts < hi[s]) return s;
+        }
+        return -1;
     }
 
     /** first index in a[0..n) with a[i] > v */
     private static int upperBound(long[] a, int n, long v) {
-        int lo = 0, hi = n;
-        while (lo < hi) {
-            int m = (lo + hi) >>> 1;
-            if (a[m] <= v) lo = m + 1;
-            else hi = m;
+        int l = 0, h = n;
+        while (l < h) {
+            int m = (l + h) >>> 1;
+            if (a[m] <= v) l = m + 1;
+            else h = m;
         }
-        return lo;
+        return l;
+    }
+
+    /** first index in a[0..n) with a[i] >= v */
+    private static int lowerBound(long[] a, int n, long v) {
+        int l = 0, h = n;
+        while (l < h) {
+            int m = (l + h) >>> 1;
+            if (a[m] < v) l = m + 1;
+            else h = m;
+        }
+        return l;
     }
 
     /** first row of a (ts ordered) batch with ts >= t */
     private static int lowerBoundTs(RowBatch b, long t) {
-        int lo = 0, hi = b.size();
-        while (lo < hi) {
-            int m = (lo + hi) >>> 1;
-            if (b.ts(m) < t) lo = m + 1;
-            else hi = m;
+        int l = 0, h = b.size();
+        while (l < h) {
+            int m = (l + h) >>> 1;
+            if (b.ts(m) < t) l = m + 1;
+            else h = m;
         }
-        return lo;
+        return l;
+    }
+
+    @SuppressWarnings("unchecked")
+    private void addExclusion(int s, Object key) {
+        if (excl[s] == null) excl[s] = new HashMap<Object, Integer>();
+        ((Map<Object, Integer>) excl[s]).merge(key, 1, Integer::sum);
+    }
+
+    @SuppressWarnings("unchecked")
+    private boolean excluded(int s, Object key) {
+        return excl[s] != null && ((Map<Object, Integer>) excl[s]).getOrDefault(key, 0) > 0;
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<PendingKey> pendingOf(int s) {
+        return (List<PendingKey>) unres[s];
+    }
+
+    /**
+     * A late upsert below W inside RANGE {@code s}: is the key a new row (the frozen count lacks it, so a re-read
+     * must exclude it) or a replacement? A hot RANGE is exactly what was counted: decided at once. An evicted
+     * one cannot be asked here: the key waits for {@link KeyProbe} ({@link #resolveUnknownKeys}).
+     */
+    private void classifyUpsert(int s, long ts, Object key, long seq) {
+        if (excluded(s, key)) return; // replaces a late row, already excluded
+        List<PendingKey> p = pendingOf(s);
+        if (p != null) {
+            for (PendingKey k : p) if (k.key().equals(key)) return;
+        }
+        if (rows[s] != null) {
+            if (!rows[s].contains(ts, key)) addExclusion(s, key);
+            return;
+        }
+        if (p == null) unres[s] = p = new ArrayList<PendingKey>();
+        p.add(new PendingKey(ts, lo[s], hi[s], key, seq));
+        unresolvedKeys++;
+    }
+
+    /** upserts of evicted RANGEs still waiting for {@link #resolve} (copy, under the caller's lock) */
+    public List<PendingKey> unresolved() {
+        List<PendingKey> out = new ArrayList<>();
+        for (int i = 0; i < nSeg; i++) {
+            if (unres[i] != null) out.addAll(pendingOf(i));
+        }
+        return out;
+    }
+
+    /** Applies a probe answer (under the lock): a new key is excluded like a late insert. False when gone. */
+    public boolean resolve(PendingKey k, boolean isNew) {
+        int s = rangeOf(k.ts());
+        if (s < 0 || unres[s] == null || !pendingOf(s).remove(k)) return false;
+        if (pendingOf(s).isEmpty()) unres[s] = null;
+        unresolvedKeys--;
+        if (isNew) addExclusion(s, k.key());
+        return true;
+    }
+
+    /**
+     * Resolves every pending upsert key: copies them under {@code lock}, asks {@code probe} outside it, applies
+     * the answers under it. A probe failure leaves the rest pending (they are retried by the next call).
+     */
+    public static int resolveUnknownKeys(Object lock, LiveIndex index, KeyProbe probe) throws IOException {
+        List<PendingKey> todo;
+        synchronized (lock) {
+            todo = index.unresolved();
+        }
+        int done = 0;
+        for (PendingKey k : todo) {
+            boolean isNew = probe.isNew(k.lo(), k.hi(), k.key(), k.seq());
+            synchronized (lock) {
+                if (index.resolve(k, isNew)) done++;
+            }
+        }
+        return done;
     }
 
     /**
      * One pushed batch (qdb.pubsub rows incl. snapshot rows), received at {@code receivedTicks} (default: now).
      * Returns true when the size grew (call the size listener outside the lock).
+     *
+     * @throws TableFailedException when more than {@code maxLateRows} rows arrived late (and on every later call)
      */
     public boolean push(RowBatch batch, long nowTicks) {
         return push(batch, nowTicks, nowTicks);
     }
 
     public boolean push(RowBatch batch, long nowTicks, long receivedTicks) {
+        if (failed != null) throw failed;
         boolean grew = false;
         int n = batch.size();
         if (n > 0) {
@@ -260,36 +413,39 @@ public final class LiveIndex {
                 below = dropCounted(below);
                 int nl = below == null ? 0 : below.size();
                 if (nl > 0) {
+                    if (lateRows + nl > maxLateRows) {
+                        failed = new TableFailedException("more than " + maxLateRows + " late rows (rows that arrived "
+                                + "after their segment was published; they are kept in RAM and never evicted): "
+                                + (lateRows + nl) + " so far. The writer's timestamps are not in commit order, or "
+                                + "the settle is too small (a client-stamped table needs settle >= its lateness, e.g. "
+                                + "0.3 s; only a writer-stamped table runs at settle 0); raise the settle or "
+                                + "maxLateRows, or fix the stamping.");
+                        throw failed;
+                    }
                     grew = true;
                     for (int i = 0; i < nl; i++) {
                         int op = below.op(i);
                         if (op == Op.INSERT || op == Op.SNAPSHOT) {
-                            Segment seg = rangeOf(below.ts(i));
-                            if (seg != null) {
-                                if (seg.excl == null) seg.excl = new HashMap<>();
-                                seg.excl.merge(below.key(i), 1, Integer::sum);
-                            }
+                            int s = rangeOf(below.ts(i));
+                            if (s >= 0) addExclusion(s, below.key(i));
                         } else if (op == Op.UPDATE) {
                             updatedInPlace++;
                         } else if (op == Op.UPSERT) {
-                            // TODO(upsert): op 2 does not say whether the key is new. A key older than the
-                            // dedup window may be a brand new row inside a published RANGE: it is appended
-                            // here without exclusion, so a re-read of that RANGE sees one row more than its
-                            // count (extra_rows, trimmed from the end). Resolve by asking QuestDB for the
-                            // key (SELECT 1 ... WHERE keys) off the lock, then exclude like an insert.
                             upsertUnknown++;
+                            int s = rangeOf(below.ts(i));
+                            if (s >= 0) classifyUpsert(s, below.ts(i), below.key(i), below.seq(i));
                         }
                     }
                     lateRows += nl;
-                    Segment last = segments.isEmpty() ? null : segments.getLast();
-                    if (last != null && last.kind == LATE) {
-                        last.rows.add(below);
-                        last.count += nl;
+                    int last = nSeg - 1;
+                    if (last >= 0 && kind[last] == LATE) {
+                        rows[last].add(below);
+                        cnt[last] += nl;
                         size += nl;
                     } else {
                         Chunks c = new Chunks();
                         c.add(below);
-                        append(new Segment(LATE, nl, 0, 0, c));
+                        append(LATE, nl, 0, 0, c);
                     }
                 }
             }
@@ -380,6 +536,7 @@ public final class LiveIndex {
         }
     }
 
+
     /**
      * Moves the watermark to {@code now - settle} (aligned) and publishes the pending rows below it. Returns true
      * when the size grew. Cheap when nothing is pending; call it from the caller's timer only when settle > 0.
@@ -422,24 +579,24 @@ public final class LiveIndex {
             runs.clear();
             rest.clear();
         }
-        long lo = w;
+        long from = w;
         w = wNew;
-        Segment last = segments.isEmpty() ? null : segments.getLast();
-        boolean mergeable = last != null && last.kind == RANGE && last.hi == lo && wNew - last.lo < segmentTicks;
+        int last = nSeg - 1;
+        boolean mergeable = last >= 0 && kind[last] == RANGE && hi[last] == from && wNew - lo[last] < segmentTicks;
         if (folded == null || folded.size() == 0) {
-            if (mergeable) last.hi = wNew; // extend over the empty interval: no positions change
+            if (mergeable) hi[last] = wNew; // extend over the empty interval: no positions change
             return false;
         }
         int n = folded.size();
-        if (mergeable && last.rows != null) {
-            last.hi = wNew;
-            last.rows.add(folded); // later timestamps than every hot row: total order kept
-            last.count += n;
+        if (mergeable && rows[last] != null) {
+            hi[last] = wNew;
+            rows[last].add(folded); // later timestamps than every hot row: total order kept
+            cnt[last] += n;
             size += n;
         } else {
             Chunks c = new Chunks();
             c.add(folded);
-            append(new Segment(RANGE, n, lo, wNew, c));
+            append(RANGE, n, from, wNew, c);
         }
         hotRows += n;
         evict();
@@ -448,17 +605,93 @@ public final class LiveIndex {
 
     private void evict() {
         if (hotRows <= hotBudget) return;
-        Segment tail = segments.isEmpty() ? null : segments.getLast();
-        while (evictCursor < ranges.size()) { // oldest first; never the segment still growing
-            Segment s = ranges.get(evictCursor);
-            if (s == tail) return;
-            evictCursor++;
-            if (s.rows != null) {
-                hotRows -= s.count;
-                s.rows = null;
-                if (hotRows <= hotBudget) return;
+        boolean any = false;
+        while (evictSeg < nSeg - 1) { // oldest first; never the segment still growing
+            int s = evictSeg++;
+            if (kind[s] == RANGE && rows[s] != null) {
+                Chunks.LongBuf t = new Chunks.LongBuf(), p = new Chunks.LongBuf();
+                rows[s].anchors(anchorRows, t, p);
+                if (t.n > 0) {
+                    anTs[s] = t.toArray();
+                    anPos[s] = p.toArray();
+                }
+                hotRows -= cnt[s];
+                rows[s] = null;
+                any = true;
+                if (hotRows <= hotBudget) break;
             }
         }
+        if (any && coldMergeTicks > 0) mergeCold();
+    }
+
+    private boolean canMerge(int a, int b) {
+        return kind[a] == RANGE && kind[b] == RANGE && rows[a] == null && rows[b] == null && excl[a] == null
+                && excl[b] == null && unres[a] == null && unres[b] == null && hi[a] == lo[b]
+                && hi[b] - lo[a] <= coldMergeTicks;
+    }
+
+    /** Merges adjacent evicted RANGEs (positions unchanged) in one pass over the evicted prefix. */
+    private void mergeCold() {
+        int w = 0, end = evictSeg;
+        for (int i = 0; i < end; i++) {
+            if (w > 0 && canMerge(w - 1, i)) {
+                int a = w - 1;
+                if (anTs[a] != null && anTs[i] != null) {
+                    long[] t = anTs[a], p = anPos[a];
+                    long lastPos = p[p.length - 1];
+                    // always anchor the boundary: the merged segment keeps sub-range fetches across it
+                    boolean boundary = true;
+                    int extra = 1;
+                    long[] nt = Arrays.copyOf(t, t.length + extra + anTs[i].length);
+                    long[] np = Arrays.copyOf(p, nt.length);
+                    if (boundary) {
+                        nt[t.length] = lo[i];
+                        np[t.length] = cnt[a];
+                    }
+                    for (int k = 0; k < anTs[i].length; k++) {
+                        nt[t.length + extra + k] = anTs[i][k];
+                        np[t.length + extra + k] = cnt[a] + anPos[i][k];
+                    }
+                    anTs[a] = nt;
+                    anPos[a] = np;
+                } else if (anTs[a] != null || anTs[i] != null) {
+                    anTs[a] = null; // one side has no anchors: whole-segment fetch
+                    anPos[a] = null;
+                }
+                cnt[a] += cnt[i];
+                hi[a] = hi[i];
+            } else {
+                if (w != i) moveSeg(i, w);
+                w++;
+            }
+        }
+        int removed = end - w;
+        if (removed == 0) return;
+        for (int i = end; i < nSeg; i++) moveSeg(i, i - removed);
+        for (int i = nSeg - removed; i < nSeg; i++) {
+            rows[i] = null;
+            excl[i] = null;
+            unres[i] = null;
+            anTs[i] = null;
+            anPos[i] = null;
+        }
+        nSeg -= removed;
+        evictSeg -= removed;
+        nRange = 0;
+        for (int i = 0; i < nSeg; i++) if (kind[i] == RANGE) rangeIdx[nRange++] = i;
+    }
+
+    private void moveSeg(int from, int to) {
+        kind[to] = kind[from];
+        segPos[to] = segPos[from];
+        cnt[to] = cnt[from];
+        lo[to] = lo[from];
+        hi[to] = hi[from];
+        rows[to] = rows[from];
+        excl[to] = excl[from];
+        unres[to] = unres[from];
+        anTs[to] = anTs[from];
+        anPos[to] = anPos[from];
     }
 
     /** Changes the hot budget and evicts down to it (tests, memory pressure). */
@@ -478,25 +711,47 @@ public final class LiveIndex {
 
     /**
      * Snapshot of what positions [offset, offset + n) need. All cold RANGEs of the page share ONE query over
-     * [first lo, last hi) in {@link #execute}; LATE and hot rows come from RAM.
+     * [first fetch lo, last fetch hi) in {@link #execute}; LATE and hot rows come from RAM. Of an evicted RANGE
+     * with anchors only the sub-range holding the requested positions is fetched.
      */
+    @SuppressWarnings("unchecked")
     public Plan plan(long offset, int n) {
         long end = Math.min(offset + n, size);
         if (offset >= end) return new Plan(List.of());
-        int i = Arrays.binarySearch(segPos, 0, segments.size(), offset);
+        int i = Arrays.binarySearch(segPos, 0, nSeg, offset);
         if (i < 0) i = -i - 2;
         List<Item> items = new ArrayList<>();
         long pos = offset;
         while (pos < end) {
-            Segment s = segments.get(i);
-            long lo = pos - s.pos;
-            long k = Math.min(s.count - lo, end - pos);
-            if (s.rows != null) {
+            long a = pos - segPos[i];
+            long k = Math.min(cnt[i] - a, end - pos);
+            if (rows[i] != null) {
                 List<Piece> ps = new ArrayList<>(2);
-                s.rows.collect((int) lo, (int) k, s.kind == RANGE, ps);
+                rows[i].collect((int) a, (int) k, kind[i] == RANGE, ps);
                 items.add(new RowsItem(ps));
             } else {
-                items.add(new CutItem(s.lo, s.hi, s.count, s.excl == null ? null : new HashMap<>(s.excl), lo, lo + k));
+                long fLo = lo[i], fHi = hi[i], base = 0, endPos = cnt[i];
+                long[] at = anTs[i], ap = anPos[i];
+                if (at != null) {
+                    int j = upperBound(ap, ap.length, a) - 1; // last anchor at or before a
+                    if (j >= 0) {
+                        fLo = at[j];
+                        base = ap[j];
+                    }
+                    int j2 = lowerBound(ap, ap.length, a + k); // first anchor at or after a + k
+                    if (j2 < ap.length) {
+                        fHi = at[j2];
+                        endPos = ap[j2];
+                    }
+                }
+                Set<Object> un = null;
+                if (unres[i] != null) {
+                    un = new HashSet<>();
+                    for (PendingKey pk : pendingOf(i)) un.add(pk.key());
+                }
+                items.add(new CutItem(lo[i], hi[i], fLo, fHi, endPos - base,
+                        excl[i] == null ? null : new HashMap<>((Map<Object, Integer>) excl[i]), un, a - base,
+                        a + k - base));
             }
             pos += k;
             i++;
@@ -528,18 +783,26 @@ public final class LiveIndex {
 
     /**
      * The same plan with the exclusions of {@code newer} (a plan taken later) for every cold RANGE both contain.
-     * RANGEs that were evicted never change, only their exclusions grow, so rows fetched between the two plans
-     * can be fitted exactly (see {@link PageReader}).
+     * RANGEs that were evicted never change, only their exclusions grow (and adjacent ones may merge, hence the
+     * containment test), so rows fetched between the two plans can be fitted exactly (see {@link PageReader}).
      */
     public static Plan withExclusionsOf(Plan plan, Plan newer) {
-        Map<Long, Map<Object, Integer>> byLo = new HashMap<>();
+        List<CutItem> cuts = new ArrayList<>();
         for (Item it : newer.items()) {
-            if (it instanceof CutItem c && c.excl() != null) byLo.put(c.lo(), c.excl());
+            if (it instanceof CutItem c) cuts.add(c);
         }
         List<Item> out = new ArrayList<>(plan.items().size());
         for (Item it : plan.items()) {
-            if (it instanceof CutItem c && byLo.containsKey(c.lo())) {
-                out.add(new CutItem(c.lo(), c.hi(), c.count(), byLo.get(c.lo()), c.a(), c.b()));
+            CutItem hit = null;
+            if (it instanceof CutItem c) {
+                for (CutItem n : cuts) {
+                    if (n.segLo() <= c.segLo() && c.segHi() <= n.segHi()) hit = n;
+                }
+            }
+            if (hit != null) {
+                CutItem c = (CutItem) it;
+                out.add(new CutItem(c.segLo(), c.segHi(), c.lo(), c.hi(), c.count(), hit.excl(), hit.unresolved(),
+                        c.a(), c.b()));
             } else {
                 out.add(it);
             }
@@ -547,10 +810,19 @@ public final class LiveIndex {
         return new Plan(out);
     }
 
-    /** Pieces of a plan from the rows {@link #fetch} returned: cut to each RANGE, minus exclusions, fitted. */
+    /**
+     * Pieces of a plan from the rows {@link #fetch} returned: cut to each RANGE, minus exclusions, fitted.
+     *
+     * <p>Extra rows (more than the frozen count after the known exclusions) are first attributed to the keys of
+     * unresolved late upserts of that RANGE and dropped by key, so no counted row shifts. What stays unexplained
+     * ({@code unattributed}) cannot be told from a counted row: the segment is served as its frozen-count prefix
+     * in total order (trimmed from the end) and counted. That is the least bad choice: the count (and so every
+     * later position of the table) never moves, only rows of this one segment after the extra row are shifted
+     * by one and its last row falls off, versus guessing a row to drop and shifting unrelated positions.
+     */
     public static Page assemble(Plan plan, RowBatch fetched, RowOrder order) {
         List<Piece> out = new ArrayList<>();
-        long rows = 0, extraAll = 0, missingAll = 0;
+        long rows = 0, extraAll = 0, missingAll = 0, unattributedAll = 0;
         for (Item it : plan.items()) {
             if (it instanceof RowsItem r) {
                 for (Piece p : r.pieces()) {
@@ -578,8 +850,24 @@ public final class LiveIndex {
                 have = k;
             }
             long cnt = c.count();
-            extraAll += Math.max(0, have - cnt);
+            long extra = Math.max(0, have - cnt);
             missingAll += Math.max(0, cnt - have);
+            extraAll += extra;
+            if (extra > 0 && c.unresolved() != null) {
+                if (kept == null) {
+                    kept = new int[have];
+                    for (int i = 0; i < have; i++) kept[i] = ia + i;
+                }
+                long toDrop = extra;
+                int k = 0;
+                for (int i = 0; i < have; i++) { // drop up to `extra` rows carrying an unresolved upsert key
+                    if (toDrop > 0 && c.unresolved().contains(fetched.key(kept[i]))) toDrop--;
+                    else kept[k++] = kept[i];
+                }
+                extra = toDrop;
+                have = k;
+            }
+            unattributedAll += extra;
             int len = b - a;
             if (kept == null && have >= b) {
                 out.add(new Piece(fetched, null, ia + a, len, true));
@@ -593,7 +881,7 @@ public final class LiveIndex {
             }
             rows += len;
         }
-        return new Page(out, rows, extraAll, missingAll);
+        return new Page(out, rows, extraAll, missingAll, unattributedAll);
     }
 
     /** Adds the extra / missing counts of an executed page to the counters (under the lock). */
@@ -601,6 +889,7 @@ public final class LiveIndex {
         lastReadExtra = page.extra();
         extraRows += page.extra();
         missingRows += page.missing();
+        unattributedExtra += page.unattributed();
     }
 
     /** plan + execute + record in one call (single-threaded use and tests). */
@@ -633,6 +922,7 @@ public final class LiveIndex {
         return hotRows;
     }
 
+    /** rows that arrived after their segment was published (RAM only, never evicted, bounded by maxLateRows) */
     public long lateRows() {
         return lateRows;
     }
@@ -643,6 +933,11 @@ public final class LiveIndex {
 
     public long missingRows() {
         return missingRows;
+    }
+
+    /** extra rows no exclusion or unresolved upsert key explained (a segment served as its prefix) */
+    public long unattributedExtra() {
+        return unattributedExtra;
     }
 
     public long lastReadExtra() {
@@ -657,12 +952,31 @@ public final class LiveIndex {
         return updatedInPlace;
     }
 
+    /** late upserts seen (each is resolved against the hot copy or {@link KeyProbe}) */
     public long upsertUnknown() {
         return upsertUnknown;
     }
 
+    /** the failure that stops this index ({@code maxLateRows} exceeded), or null */
+    public TableFailedException failure() {
+        return failed;
+    }
+
+    /** number of segments (RANGE and LATE) */
+    public int segmentCount() {
+        return nSeg;
+    }
+
+    /** approximate heap held by the segment metadata arrays (capacity based, excludes hot rows and maps) */
+    public long metadataBytes() {
+        long perSeg = 1 + 8 * 4 + 8 /*rows*/ + 8 /*excl*/ + 8 /*unres*/ + 8 + 8 /*anchor refs*/ + 4 /*rangeIdx*/;
+        long anchors = 0;
+        for (int i = 0; i < nSeg; i++) if (anTs[i] != null) anchors += 16L * anTs[i].length + 48;
+        return perSeg * kind.length + anchors;
+    }
+
     public Stats stats() {
-        return new Stats(size, segments.size(), w, settle, pendingRows, hotRows, lateRows, extraRows, missingRows,
-                updatedInPlace, upsertUnknown);
+        return new Stats(size, nSeg, w, settle, pendingRows, hotRows, lateRows, extraRows, missingRows,
+                updatedInPlace, upsertUnknown, unattributedExtra, unresolvedKeys, metadataBytes());
     }
 }

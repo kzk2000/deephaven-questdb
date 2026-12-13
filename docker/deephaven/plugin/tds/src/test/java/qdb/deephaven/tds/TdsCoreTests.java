@@ -168,10 +168,25 @@ public final class TdsCoreTests {
             return HistoryIndex.Bounds.EMPTY_AT_ZERO;
         }, 8, () -> {});
         check(f.f() == 6 && calls[0] == 2, "f=" + f.f() + " calls=" + calls[0]);
-        // never still: first read wins
+    }
+
+    /** T3: a txn that never holds still is an error, not an approximation; pinned counts carry their txn */
+    static void freeze_with_moving_txn_is_an_error_and_pinned_counts_carry_their_txn() {
         long[] n = {0};
-        HistoryIndex.Frozen g = HistoryIndex.freezeHistory(() -> n[0]++, () -> HistoryIndex.Bounds.EMPTY_AT_ZERO, 3, () -> {});
-        check(g.f() == 0, "first");
+        try {
+            HistoryIndex.freezeHistory(() -> n[0]++, () -> HistoryIndex.Bounds.EMPTY_AT_ZERO, 3, () -> {});
+            check(false, "must throw");
+        } catch (HistoryIndex.HistoryNotStableException e) {
+            check(e.getMessage().contains("fromPinnedBuckets"), e.getMessage());
+        }
+        HistoryIndex.Frozen f = HistoryIndex.fromPinnedBuckets(105, 200, new long[] {100, 120}, new long[] {3, 2}, 42);
+        check(f.f() == 42 && Arrays.equals(f.history().cum(), new long[] {0, 3, 5}), "pinned");
+        try {
+            HistoryIndex.fromPinnedBuckets(0, 10, new long[0], new long[0], -1);
+            check(false, "must throw");
+        } catch (IllegalArgumentException expected) {
+            // ok
+        }
     }
 
     static void nap(int nanos) throws InterruptedException {
@@ -454,6 +469,166 @@ public final class TdsCoreTests {
         idx.push(upd, 102);
         check(idx.updatedInPlace() == 1, "update counter");
         check(idx.stats().segments() == 2, "one RANGE, one LATE");
+    }
+
+    // ---- core fixes (T1-T4) ---------------------------------------------------------------
+
+    static TestBatch asUpsert(TestBatch b) {
+        List<TestBatch.Row> o = new ArrayList<>();
+        for (TestBatch.Row x : b.rowsForTest()) o.add(new TestBatch.Row(x.ts(), x.id(), x.val(), x.seq(), Op.UPSERT, x.book()));
+        return TestBatch.of(o);
+    }
+
+    /** 60 rows (ts now-1, id now), one late insert so the tail is LATE, then every RANGE evicted */
+    static LiveIndex coldIndex(FakeTable t, Long coldMerge) throws Exception {
+        LiveIndex.Config cf = cfg(t, 0, 0, 0, false);
+        if (coldMerge != null) cf.coldMergeTicks = coldMerge;
+        LiveIndex idx = new LiveIndex(cf);
+        for (long now = 1; now <= 60; now++) idx.push(t.commit(r(now - 1, now)), now);
+        idx.push(t.commit(r(0, 500)), 100);
+        idx.setHotBudget(0);
+        return idx;
+    }
+
+    /** T2: a late UPSERT with an unknown key in an evicted RANGE must not shift a counted row on a re-read */
+    static void late_upsert_with_unknown_key_does_not_shift_cold_rereads() throws Exception {
+        FakeTable t = new FakeTable();
+        LiveIndex idx = coldIndex(t, null);
+        List<Long> before = view(idx, t);
+        // new key (ts 10, id 7001) applied by QuestDB, pushed as op 2; and a replacement of id 21 (ts 20)
+        idx.push(asUpsert(t.commit(r(10, 7001))), 200);
+        idx.push(asUpsert(t.commit(new long[] {20, 21, 5})), 201);
+        check(idx.stats().unresolvedKeys() == 2 && idx.upsertUnknown() == 2, "both wait for the probe");
+        for (int round = 0; round < 2; round++) {
+            Page p = idx.read(0, (int) idx.size(), t::fetch);
+            List<Long> v = TestBatch.ids(p);
+            eq(v.subList(0, before.size()), before);
+            check(p.extra() == 1 && p.unattributed() == 0 && p.missing() == 0,
+                    "extra " + p.extra() + " unattributed " + p.unattributed());
+        }
+        // the probe says: 7001 is new, 21 replaced a counted row
+        int done = LiveIndex.resolveUnknownKeys(new Object(), idx, (lo, hi, key, seq) -> {
+            long ts = (Long) ((List<?>) key).get(0);
+            check(lo <= ts && ts < hi, "range bounds");
+            return ((List<?>) key).get(1).equals(7001L);
+        });
+        check(done == 2 && idx.stats().unresolvedKeys() == 0, "resolved");
+        Page p = idx.read(0, (int) idx.size(), t::fetch);
+        eq(TestBatch.ids(p).subList(0, before.size()), before);
+        check(p.extra() == 0 && p.missing() == 0, "excluded like an insert: extra " + p.extra());
+        eq(TestBatch.ids(p).subList(before.size(), before.size() + 2), List.of(7001L, 21L));
+    }
+
+    /** hot RANGE: the hot copy is what was counted, decided at once (no probe), exactly */
+    static void late_upsert_in_a_hot_range_is_decided_from_the_hot_copy() throws Exception {
+        FakeTable t = new FakeTable();
+        LiveIndex idx = index(t, 0, 0, 0, false);
+        for (long now = 1; now <= 60; now++) idx.push(t.commit(r(now - 1, now)), now);
+        idx.push(t.commit(r(0, 500)), 100);
+        List<Long> before = view(idx, t);
+        idx.push(asUpsert(t.commit(r(10, 7001))), 200); // new
+        idx.push(asUpsert(t.commit(new long[] {20, 21, 5})), 201); // replacement
+        check(idx.stats().unresolvedKeys() == 0, "nothing waits");
+        idx.setHotBudget(0);
+        Page p = idx.read(0, (int) idx.size(), t::fetch);
+        eq(TestBatch.ids(p).subList(0, before.size()), before);
+        check(p.extra() == 0 && p.missing() == 0, "extra " + p.extra() + " missing " + p.missing());
+    }
+
+    /** extras nobody can explain are counted and only trimmed inside their own segment */
+    static void unattributed_extra_is_counted() throws Exception {
+        FakeTable t = new FakeTable();
+        LiveIndex idx = coldIndex(t, null);
+        List<Long> before = view(idx, t);
+        t.injectSilently(30, 7001);
+        Page p = idx.read(0, (int) idx.size(), t::fetch);
+        check(p.extra() == 1 && p.unattributed() == 1 && idx.unattributedExtra() == 1, "counted");
+        check(p.rows() == before.size(), "size frozen");
+    }
+
+    /** T4: metadata is compact and bounded over a simulated hour at one segment per second */
+    static void segment_metadata_is_compact_and_bounded_over_an_hour() throws Exception {
+        for (long merge : new long[] {0, 60_000}) {
+            FakeTable t = new FakeTable();
+            LiveIndex.Config cf = cfg(t, 0, 0, 0, false);
+            cf.alignTicks = 1;
+            cf.segmentTicks = 1000; // ticks = ms, one segment per second
+            cf.hotBudgetRows = 50;
+            cf.coldMergeTicks = merge;
+            LiveIndex idx = new LiveIndex(cf);
+            long id = 1;
+            for (long sec = 1; sec <= 3600; sec++) {
+                long now = sec * 1000;
+                idx.push(t.commit(r(now - 500, id++), r(now - 400, id++)), now);
+            }
+            LiveIndex.Stats st = idx.stats();
+            long perSeg = st.metadataBytes() / Math.max(1, st.segments());
+            check(perSeg <= 128, "bytes per segment " + perSeg);
+            if (merge == 0) check(st.segments() >= 3500, "segments " + st.segments());
+            else check(st.segments() <= 3600 / 60 + 40, "merged segments " + st.segments() + " bytes " + st.metadataBytes());
+            check(st.metadataBytes() <= 400_000, "metadata " + st.metadataBytes());
+            List<Long> hot = TestBatch.ids(idx.read(0, (int) idx.size(), t::fetch));
+            eq(new HashSet<>(hot), tableIds(t));
+            check(idx.extraRows() == 0 && idx.missingRows() == 0, "no extra/missing");
+        }
+    }
+
+    /** T4: a page of an evicted RANGE fetches only the sub-range it needs, with the same rows */
+    static void sub_range_fetch_equals_whole_segment_result() throws Exception {
+        FakeTable t = new FakeTable();
+        LiveIndex.Config cf = cfg(t, 0, 0, 0, false);
+        cf.segmentTicks = 1_000_000;
+        cf.anchorRows = 8;
+        LiveIndex idx = new LiveIndex(cf);
+        long id = 1;
+        long[][] rows = new long[3000][];
+        for (int i = 0; i < 3000; i++) rows[i] = r(i / 3, id++); // 3 rows per ts: runs of equal ts
+        idx.push(t.commit(rows), 1000);
+        idx.push(t.commit(r(5, 99_999)), 1001); // LATE tail, so the RANGE can be evicted
+        List<Long> hot = view(idx, t);
+        idx.setHotBudget(0);
+        long[] fetched = {0};
+        RangeFetcher counting = (lo, hi) -> {
+            RowBatch b = t.fetch(lo, hi);
+            fetched[0] += b.size();
+            return b;
+        };
+        Random rnd = new Random(11);
+        long maxFetch = 0;
+        for (int k = 0; k < 200; k++) {
+            int off = rnd.nextInt(hot.size() - 1), n = 1 + rnd.nextInt(40);
+            fetched[0] = 0;
+            Page p = idx.read(off, n, counting);
+            eq(TestBatch.ids(p), hot.subList(off, Math.min(hot.size(), off + n)));
+            check(p.extra() == 0 && p.missing() == 0, "no extra/missing");
+            maxFetch = Math.max(maxFetch, fetched[0]);
+        }
+        check(maxFetch <= 3 * (40 + 2 * 8 + 6), "sub-range only: fetched " + maxFetch + " of 3000");
+        eq(view(idx, t), hot); // the whole table in one page is the same
+    }
+
+    /** T1: LATE rows are RAM only: past maxLateRows the table fails with a clear error */
+    static void max_late_rows_fails_the_table() throws Exception {
+        FakeTable t = new FakeTable();
+        LiveIndex.Config cf = cfg(t, 0, 0, 0, false);
+        cf.maxLateRows = 5;
+        LiveIndex idx = new LiveIndex(cf);
+        for (long now = 1; now <= 20; now++) idx.push(t.commit(r(now - 1, now)), now);
+        idx.push(t.commit(r(1, 901), r(2, 902), r(3, 903), r(4, 904), r(5, 905)), 30);
+        check(idx.lateRows() == 5 && idx.failure() == null, "at the bound");
+        try {
+            idx.push(t.commit(r(6, 906)), 31);
+            check(false, "must fail");
+        } catch (LiveIndex.TableFailedException e) {
+            check(e.getMessage().contains("late rows") && e.getMessage().contains("5"), e.getMessage());
+        }
+        check(idx.failure() != null && idx.lateRows() == 5, "failed, nothing added");
+        try {
+            idx.push(t.commit(r(40, 907)), 41);
+            check(false, "stays failed");
+        } catch (LiveIndex.TableFailedException expected) {
+            // ok
+        }
     }
 
     static void sorting_is_stable_and_total() {

@@ -54,26 +54,43 @@ public final class HistoryIndex {
                 cum.stream().mapToLong(Long::longValue).toArray());
     }
 
+    /** The applied transaction never held still while history was counted: the counts cannot be pinned. */
+    public static final class HistoryNotStableException extends IllegalStateException {
+        private static final long serialVersionUID = 1L;
+
+        public HistoryNotStableException(String msg) {
+            super(msg);
+        }
+    }
+
     /**
-     * Counts history at a known applied transaction: retries {@code build} until the applied transaction held
-     * still across it; after {@code attempts} the first transaction read is returned with the last count (that
-     * can only duplicate a late row, never lose one).
+     * History counted as of exactly one transaction: the plugin's HISTOGRAM returns the bucket counts together
+     * with the seqTxn its MVCC-pinned reader sees. {@code seqTxn} is the {@code f0} of the live index: pushed
+     * rows with ts below w0 and seq at or below it are already in these counts and are dropped.
+     */
+    public static Frozen fromPinnedBuckets(
+            long start, long w0, long[] bucketStarts, long[] counts, long seqTxn) {
+        if (seqTxn < 0) throw new IllegalArgumentException("seqTxn of the history counts is required: " + seqTxn);
+        return new Frozen(fromBuckets(start, w0, bucketStarts, counts), seqTxn);
+    }
+
+    /**
+     * Counts history for a source that cannot pin its counts: retries {@code build} until the applied
+     * transaction held still across it. After {@code attempts} it throws {@link HistoryNotStableException}: an
+     * approximation (counts of one transaction labelled with another) would count rows in between twice (once in
+     * history, once pushed as late rows) and leave null rows, so there is none. Prefer
+     * {@link #fromPinnedBuckets}.
      */
     public static Frozen freezeHistory(
             LongSupplier appliedTxn, Supplier<Bounds> build, int attempts, Runnable pause) {
-        long first = Long.MIN_VALUE;
-        boolean haveFirst = false;
-        Bounds last = null;
         for (int a = 0; a < attempts; a++) {
             long before = appliedTxn.getAsLong();
-            if (!haveFirst) {
-                first = before;
-                haveFirst = true;
-            }
-            last = build.get();
-            if (appliedTxn.getAsLong() == before) return new Frozen(last, before);
+            Bounds counted = build.get();
+            if (appliedTxn.getAsLong() == before) return new Frozen(counted, before);
             pause.run();
         }
-        return new Frozen(last, first);
+        throw new HistoryNotStableException(
+                "the applied transaction kept moving during " + attempts + " history counts; count history with "
+                        + "a pinned transaction (HistoryIndex.fromPinnedBuckets) instead");
     }
 }

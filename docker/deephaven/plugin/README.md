@@ -163,3 +163,11 @@ TDS and `QuestDb.blink` side by side with listeners, `check.py` / `check_books.p
 | `qdb_feed.feed_query` / `feed_table` | views, `LATEST ON`, aggregates, dashboards (small state tables) | ~0.25 s, polls |
 
 Push needs the `qdb.pubsub` port (9010) and cannot read materialized views (they rewrite rows).
+
+## Java TDS settle
+
+The Java TDS core (`tds/`, `LiveIndex`) publishes rows below `now - settle`. A table with client-stamped
+timestamps (`trades`, receipt time) needs `settle >= its lateness` (0.3 s measured); a table stamped by the writer
+in commit order (`orderbooks`, `bbo`: server timestamps) runs at settle 0. Rows that still arrive late are kept in
+RAM and fail the table past `maxLateRows` (the error says so). Start the SUBSCRIBE before the HISTOGRAM that counts
+history. Tests: `tds/test.sh` (CI job `tds`).
