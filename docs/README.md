@@ -7,6 +7,7 @@ architecture, data model, operating modes, persistence and validation limits.
 | Topic | Guide |
 |---|---|
 | Current services and local review deployment | [Architecture and operations](CURRENT_STATUS.md) |
+| Planned and in-flight work | [Roadmap](ROADMAP.md) |
 | Venues, symbols, workers, conflation, synthetic feeds | [Ingestion](../docker/cryptofeed/INGEST.md) |
 | SSO, users, ACL configuration, apps, Claude/MCP | [Portal](../docker/portal/README.md) |
 | Applied-WAL push protocol and access control | [QuestDB plugin](../docker/questdb/plugin/README.md) |
