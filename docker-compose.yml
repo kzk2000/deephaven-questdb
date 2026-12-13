@@ -90,6 +90,8 @@ services:
       QUESTDB_AUTO_FLUSH_MS: 50
       # shared | per_worker: overrides books_writer of feeds.yaml (empty = use the file)
       BOOKS_WRITER: ${BOOKS_WRITER:-}
+      # 0 = no orderbooks rows (spot books channel off, perps books not written; liquidity stays)
+      INGEST_ORDERBOOKS: ${INGEST_ORDERBOOKS:-1}
     volumes:
       # what to subscribe to; edit, then `docker compose restart cryptofeed`
       - ./docker/cryptofeed/feeds.yaml:/cryptofeed/feeds.yaml:ro

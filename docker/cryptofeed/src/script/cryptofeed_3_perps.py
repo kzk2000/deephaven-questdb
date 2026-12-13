@@ -41,6 +41,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import liquidity
 import perps
 from ingest.books_channel import route_books
+from ingest.config import orderbooks_enabled
 from perps_feeds import (
     aggregated_feed_class,
     bbo_callback,
@@ -124,6 +125,9 @@ def main():
 
     names = perps.selected_venues(os.environ.get("PERP_VENUES"))
     reprobe = int(os.environ.get("PERP_REPROBE_SECONDS", "600"))
+    books_on = orderbooks_enabled()
+    if not books_on:
+        print("[perps] INGEST_ORDERBOOKS=0: orderbooks rows are not written (liquidity still is)")
     writer = route_books(QuestDBWriter(), label="perps")
     # only this process's venues (stored exchange names equal the upper-cased venue keys)
     seeded = writer.seed_seen_trades(exchanges=[n.upper() for n in names])
@@ -178,8 +182,8 @@ def main():
                 symbols=symbols,
                 max_depth=BOOK_DEPTH,
                 callbacks={
-                    L2_BOOK: [
-                        book_callback(writer, specs, venue.aliases),
+                    L2_BOOK: ([book_callback(writer, specs, venue.aliases)] if books_on else [])
+                    + [
                         liquidity_callback(
                             writer, specs, aliases=venue.aliases, deep_books=deep_books
                         ),
