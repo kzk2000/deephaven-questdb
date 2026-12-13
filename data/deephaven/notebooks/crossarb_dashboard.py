@@ -371,10 +371,12 @@ with ca_scope.open():
     ca_pairs_raw = _ca_buy.join(_ca_sell, on=["Symbol"]).where("BuyEx != SellEx")
 
     ca_samples = ca_pairs_raw.snapshot_when(ca_trigger, stamp_cols=["SampleTs = Timestamp"])
+    # chart history: a blink trigger cross-joined (no key) with the pairs gives the pairs of every
+    # tick as blink rows (`snapshot_when(history=True)` of a blink trigger passes the trigger's
+    # removals into an append-only result: AssertionFailure `updateToSend.removed.empty()`, and an
+    # append-only history is unbounded anyway); the ring keeps the last CA_HIST_ROWS of them
     ca_hist_raw = ring_table(
-        ca_pairs_raw.snapshot_when(
-            ca_hist_trigger, stamp_cols=["SampleTs = Timestamp"], history=True
-        ),
+        ca_hist_trigger.view(["SampleTs = Timestamp"]).join(ca_pairs_raw, on=[]),
         CA_HIST_ROWS,
     )
     ca_lat_samples = ca_latest.snapshot_when(ca_trigger, stamp_cols=["SampleTs = Timestamp"])
