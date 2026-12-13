@@ -55,12 +55,17 @@ DEFAULTS = {
     "lag_p99_ms": 50,  # mean of a worker's loop-lag p99 samples in the window
     "stats_stale_s": 60,  # ingest_stats is written every 10 s
     "wal_lag_txn": 1000,  # sequencerTxn - writerTxn (~60 commits/s in total)
-    "write_amp_p99": 10,
+    "write_amp_p99": 10,  # per table: --set write_amp_p99.<table>=N
+    "write_amp_p90": 10,  # judged at any sample count; per table: write_amp_p90.<table>=N
+    # the histogram restarts with QuestDB: below this many commits p99 is the single worst one
+    "write_amp_min_samples": 500,
     "disk_free_pct": 10,
     "disk_free_gb": 20,
     "data_gb": 10,  # a held CHECKPOINT grew 2 GB to 42 GB (CLAUDE.md)
     "pubsub_timeout_s": 8,
 }
+# perps_liquidity is left out on purpose: it is stamped with exchange time until the writer-stamp
+# change lands (p99 ~31,000); add it with `write_amp_tables` once its p99 is ~1.
 WRITE_AMP_TABLES = ["orderbooks", "bbo", "orderbooks_1s", "perps_trades_10s"]
 
 
@@ -252,7 +257,8 @@ def collect(base, cfg, pubsub_addr=None, data_dir=DATA_DIR):
         )
     ]
     snap["tables"] = rest.rows(
-        "select table_name, table_write_amp_p99, table_write_amp_count, table_suspended from tables()"
+        "select table_name, table_write_amp_p90, table_write_amp_p99, table_write_amp_count, "
+        "table_suspended from tables()"
     )
     free = shutil.disk_usage(data_dir if Path(data_dir).exists() else ROOT)
     snap["disk"] = {
@@ -317,12 +323,22 @@ def evaluate(snap, cfg, ages):
             problems.append(f"view: {v['name']} status {v['status']} {v['reason'] or ''}".rstrip())
     watch = cfg.get("write_amp_tables", WRITE_AMP_TABLES)
     for t in snap.get("tables", []):
-        amp = t.get("table_write_amp_p99")
-        if t["table_name"] in watch and amp is not None and amp > cfg["write_amp_p99"]:
-            problems.append(
-                f"write amp: {t['table_name']} p99 {amp:.1f} (> {cfg['write_amp_p99']:g}), "
-                "server-stamp / period-refresh regression?"
-            )
+        name = t["table_name"]
+        if name not in watch:
+            continue
+        n = t.get("table_write_amp_count")
+        for q in ("p90", "p99"):
+            amp = t.get(f"table_write_amp_{q}")
+            if amp is None:
+                continue
+            if q == "p99" and n is not None and n < cfg["write_amp_min_samples"]:
+                continue  # p99 of a few commits is the maximum: one late merge after a restart
+            limit = cfg.get(f"write_amp_{q}.{name}", cfg[f"write_amp_{q}"])
+            if amp > limit:
+                problems.append(
+                    f"write amp: {name} {q} {amp:.1f} (> {limit:g}), "
+                    "server-stamp / period-refresh regression?"
+                )
 
     d = snap["disk"]
     pct = 100.0 * d["free_bytes"] / d["total_bytes"] if d["total_bytes"] else 100.0
@@ -360,9 +376,11 @@ def build_config(overrides):
     for k, v in overrides.items():
         if k in cfg:
             cfg[k] = float(v)
+        elif k.startswith("write_amp_p90.") or k.startswith("write_amp_p99."):
+            cfg[k] = float(v)
         elif not k.startswith("age."):
             raise SystemExit(
-                f"unknown threshold {k!r}; known: {', '.join(sorted(cfg))}, age.<table>.<VENUE>"
+                f"unknown threshold {k!r}; known: {', '.join(sorted(cfg))}, age.<table>.<VENUE>, write_amp_p90|p99.<table>"
             )
     return cfg
 
