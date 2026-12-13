@@ -27,7 +27,7 @@ services:
   questdb:
     environment:
       QDB_ACL_JWT_HS256_SECRET: ${QDB_JWT_SECRET:?run docker/portal/setup.sh}
-      QDB_ACL_GRANTS_FILE: /etc/qdb-acl/acl.conf
+      QDB_ACL_GRANTS_FILE: /etc/qdb-acl/acl.conf,/etc/qdb-acl-apps/acl.apps.conf  # + generated app grants
       QDB_HTTP_USER: admin
       QDB_HTTP_PASSWORD: ${QDB_ADMIN_PASSWORD:?run docker/portal/setup.sh}
       QDB_PG_USER: admin
@@ -41,6 +41,7 @@ services:
       - "127.0.0.1:9010:9010"
     volumes:
       - ./docker/portal/conf:/etc/qdb-acl:ro
+      - portal-state:/etc/qdb-acl-apps:ro
 
   cryptofeed:
     environment:
@@ -140,6 +141,7 @@ services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - portal-state:/var/lib/portal
+      - ./docker/portal/conf:/etc/qdb-acl:ro
     depends_on:
       questdb:
         condition: service_healthy

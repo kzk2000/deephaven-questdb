@@ -34,12 +34,20 @@ import java.util.Set;
 public final class Grants {
     private static final Log LOG = LogFactory.getLog(Grants.class);
     private final Path file;
+    /** optional further files (comma separated in the setting), e.g. generated per-app grants; may be missing */
+    private final List<Path> extra = new ArrayList<>();
     private volatile Map<String, List<String[]>> bySubject = Map.of();
     private volatile long mtime = Long.MIN_VALUE;
     private volatile long nextCheck;
 
     public Grants(String file) {
-        this.file = file == null ? null : Path.of(file);
+        String[] parts = file == null ? new String[0] : file.split(",");
+        this.file = parts.length == 0 ? null : Path.of(parts[0].trim());
+        for (int i = 1; i < parts.length; i++) {
+            if (!parts[i].isBlank()) {
+                extra.add(Path.of(parts[i].trim()));
+            }
+        }
         refresh(true);
     }
 
@@ -165,10 +173,21 @@ public final class Grants {
         nextCheck = now + 1000;
         try {
             long mt = Files.getLastModifiedTime(file).toMillis();
+            for (Path x : extra) {
+                if (Files.exists(x)) {
+                    mt += Files.getLastModifiedTime(x).toMillis() + 1;
+                }
+            }
             if (!force && mt == mtime) {
                 return;
             }
-            Map<String, List<String[]>> m = parse(Files.readAllLines(file, StandardCharsets.UTF_8));
+            List<String> all = new ArrayList<>(Files.readAllLines(file, StandardCharsets.UTF_8));
+            for (Path x : extra) {
+                if (Files.exists(x)) {
+                    all.addAll(Files.readAllLines(x, StandardCharsets.UTF_8));
+                }
+            }
+            Map<String, List<String[]>> m = parse(all);
             bySubject = m;
             mtime = mt;
             LOG.advisory().$("acl grants loaded [file=").$(file.toString()).$(", subjects=").$(m.size()).I$();
