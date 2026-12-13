@@ -1,4 +1,4 @@
-package qdb.deephaven;
+package qdb.deephaven.common;
 
 import io.deephaven.base.clock.Clock;
 import io.deephaven.engine.rowset.RowSet;

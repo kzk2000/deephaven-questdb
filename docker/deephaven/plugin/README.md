@@ -2,7 +2,7 @@
 
 QuestDB push subscriptions (the `qdb.pubsub` QuestDB plugin, see
 [../../questdb/plugin/README.md](../../questdb/plugin/README.md)) as Deephaven tables, ingested in Java.
-This is the Deephaven extension `qdb-deephaven.jar`: it replaces polling with a push, and no Python is on the data path.
+This is the Deephaven extension, three jars by function (below): `qdb-deephaven-push.jar` is the push-table part: it replaces polling with a push, and no Python is on the data path.
 
 ```
 QuestDB applies a txn -> qdb.pubsub pushes a QWP RESULT_BATCH -> QuestDbSubscription (Java thread)
@@ -59,31 +59,45 @@ subscriptions going) or `QDB_TOKEN` (`-Dqdb.token.file` / `-Dqdb.token` also wor
 token fails `start` at once; a revoked grant ends the stream, which retries (1, 2, 4, 8 s, then every 8 s) and
 resumes exactly (SINCE + row-hash dedup) when access returns.
 
+## Layout: one jar per function
+
+| Module (dir) | Jar | Package | Contents |
+|---|---|---|---|
+| `common/` | `qdb-deephaven-common.jar` | `qdb.deephaven.common` | shared public API: `PushStream` (connect, bearer token, `SUBSCRIBE`, reconnect backoff, stall watchdog; hands batches to a `Handler`), `QwpColumns` (QWP wire column -> Deephaven column), `ResumeDedup`, `QdbToken`, `ArrivalLatency`, `LatencyProbe` |
+| `push/` | `qdb-deephaven-push.jar` | `qdb.deephaven` | `QuestDb.blink/ring/appendOnly` and `QuestDbSubscription` (a `PushStream` feeding a `StreamToBlinkTableAdapter`); what `qdb_java.py` calls |
+| `tds/` | `qdb-deephaven-tds.jar` | `qdb.deephaven.tds` | the Java TableDataService (`QuestDbTds`) |
+
+`push` and `tds` depend on `common` only, never on each other. Nothing needed package-private
+access across the split: the members `push` uses are public in `common`.
+
 ## Build
 
 The Deephaven image compiles this from source (`docker/deephaven/Dockerfile`: against the jars
-of the base image's server plus QuestDB's Java client from Maven Central). Outside Docker:
+of the base image's server plus QuestDB's Java client from Maven Central, modules in dependency order).
+Outside Docker:
 
 ```
-./build.sh <server-jetty-<v>/lib> questdb-client-<v>.jar     # -> target/qdb-deephaven.jar
+./build.sh <server-jetty-<v>/lib> questdb-client-<v>.jar     # -> target/qdb-deephaven-{common,push,tds}.jar
 ```
 
 The Docker build runs `javac --release 25` (Deephaven 43.1 is Java 25; questdb-client 1.3.12) and the image sets
-`EXTRA_CLASSPATH=/opt/qdb/qdb-deephaven.jar:/opt/qdb/questdb-client.jar`.
+`EXTRA_CLASSPATH=/opt/qdb/qdb-deephaven-common.jar:/opt/qdb/qdb-deephaven-push.jar:/opt/qdb/qdb-deephaven-tds.jar:/opt/qdb/questdb-client.jar`.
 
-Run Deephaven with `EXTRA_CLASSPATH=qdb-deephaven.jar:questdb-client-<v>.jar`.
+Run Deephaven with `EXTRA_CLASSPATH` listing the three jars plus `questdb-client-<v>.jar`
+(`test/run_dh.sh` does; `QDB_PLUGIN_JARS` overrides).
 
 ## Upgrading Deephaven or the QuestDB client
 
 1. Bump `DEEPHAVEN_IMAGE` and/or `QDB_CLIENT_VERSION` in `docker/deephaven/Dockerfile`
    (Current: Deephaven 43.1, Java 25, questdb-client 1.3.12. `JDK_IMAGE` must be at least the Java of the Deephaven image, and `javac --release` in the
    Dockerfile / `build.sh` the same: 25 since Deephaven 43.0, which moved to a Java 25 base).
-2. `docker compose build deephaven`. Compile errors point at moved APIs; the plugin uses:
-   - **Deephaven**: `StreamPublisher` / `StreamConsumer`, `StreamToBlinkTableAdapter`,
+2. `docker compose build deephaven`. Compile errors point at moved APIs; the jars use:
+   - **Deephaven, `push` jar**: `StreamPublisher` / `StreamConsumer`, `StreamToBlinkTableAdapter`,
      `StreamChunkUtils`, `UpdateGraph.requestRefresh`, `ExecutionContext`, `RingTableTools`,
-     `BlinkTableTools`, `InstrumentedTableUpdateListenerAdapter`, `ArrayBackedColumnSource.BLOCK_SIZE`,
-     chunk types (`WritableChunk`, `WritableObjectChunk`, ...), fastutil, HdrHistogram.
-   - **QuestDB client**: `QwpQueryClient` (`newPlainText`, `withBearerToken`, `execute`, `cancel`),
+     `BlinkTableTools`, `ArrayBackedColumnSource.BLOCK_SIZE`.
+   - **Deephaven, `common` jar**: `InstrumentedTableUpdateListenerAdapter` (`LatencyProbe`), `ColumnDefinition` / `TableDefinition`,
+     chunk types (`WritableChunk`, `WritableObjectChunk`, ...), fastutil, HdrHistogram, the engine logger.
+   - **QuestDB client** (`common`: `PushStream`, `QwpColumns`): `QwpQueryClient` (`newPlainText`, `withBearerToken`, `execute`, `cancel`),
      `QwpColumnBatchHandler`, `QwpColumnBatch` (typed getters, `arrayRowAddr`), `QwpConstants`
      wire type codes. A new wire type shows up as a String column until mapped in `QwpColumns`.
    (43.1: every API above compiled unchanged on Java 25; `sun.misc.Unsafe` use in `QwpColumns`

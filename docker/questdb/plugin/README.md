@@ -15,7 +15,7 @@ with db.query("SUBSCRIBE trades SNAPSHOT 15m") as result:
 `count()` / range queries (the repository's TableDataService backend and `qdb_feed` do, at 50 ms to
 seconds). This plugin instead tails the WAL behind QuestDB's apply job and pushes each applied row
 once, a few ms after it becomes visible to SQL. The consumer in this repository is
-[`qdb-deephaven.jar`](../../deephaven/plugin/README.md) (Deephaven tables); any QWP client works.
+[`qdb-deephaven-push.jar`](../../deephaven/plugin/README.md) (Deephaven tables); any QWP client works.
 
 **Port and framing.** `:9010` (`pubsub.port`), HTTP upgrade to WebSocket, then QuestDB's QWP egress
 frames written by QuestDB's own encoder: `SERVER_INFO` right after the 101, `QUERY_REQUEST` /

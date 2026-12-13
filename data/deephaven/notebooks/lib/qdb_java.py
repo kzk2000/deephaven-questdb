@@ -1,5 +1,5 @@
 """
-QuestDB push subscriptions as Deephaven tables, ingested in Java (qdb-deephaven plugin).
+QuestDB push subscriptions as Deephaven tables, ingested in Java (qdb-deephaven-push plugin).
 
     from qdb_java import push_table
     trades = push_table("trades")                           # last 200k rows, ticking

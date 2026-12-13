@@ -1,4 +1,4 @@
-package qdb.deephaven;
+package qdb.deephaven.common;
 
 import io.deephaven.chunk.WritableByteChunk;
 import io.deephaven.chunk.WritableCharChunk;
@@ -30,32 +30,32 @@ import java.util.List;
  * as byte, per {@code StreamChunkUtils}); no Arrow, no Python, no intermediate objects for
  * numeric columns.
  */
-final class QwpColumns {
+public final class QwpColumns {
     private QwpColumns() {
     }
 
-    abstract static class Col {
-        final String name;
-        final byte wireType;
+    public abstract static class Col {
+        public final String name;
+        public final byte wireType;
 
-        Col(String name, byte wireType) {
+        public Col(String name, byte wireType) {
             this.name = name;
             this.wireType = wireType;
         }
 
-        abstract ColumnDefinition<?> definition();
+        public abstract ColumnDefinition<?> definition();
 
         /** append rows [lo, hi) of column c of the batch to the chunk (positions out..) */
-        abstract void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> chunk, int out);
+        public abstract void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> chunk, int out);
 
         /** a hash of the value at (c, row), for de-duplicating re-sent rows */
-        abstract long hash(QwpColumnBatch b, int c, int row);
+        public abstract long hash(QwpColumnBatch b, int c, int row);
     }
 
     /** result of {@link #map} when a column of ours is missing or retyped */
-    static final int[] INCOMPATIBLE = new int[0];
+    public static final int[] INCOMPATIBLE = new int[0];
 
-    static TableDefinition definition(List<Col> cols) {
+    public static TableDefinition definition(List<Col> cols) {
         List<ColumnDefinition<?>> defs = new ArrayList<>(cols.size());
         for (Col col : cols) {
             defs.add(col.definition());
@@ -63,7 +63,7 @@ final class QwpColumns {
         return TableDefinition.of(defs);
     }
 
-    static List<Col> of(QwpColumnBatch b) {
+    public static List<Col> of(QwpColumnBatch b) {
         List<Col> cols = new ArrayList<>(b.getColumnCount());
         for (int c = 0; c < b.getColumnCount(); c++) {
             cols.add(of(b.getColumnName(c), b.getColumnWireType(c)));
@@ -76,7 +76,7 @@ final class QwpColumns {
      * wire type; null when the layouts are identical, {@link #INCOMPATIBLE} when one of ours is missing
      * or retyped.
      */
-    static int[] map(List<Col> ours, List<Col> theirs) {
+    public static int[] map(List<Col> ours, List<Col> theirs) {
         if (sameShape(ours, theirs)) {
             return null;
         }
@@ -96,7 +96,7 @@ final class QwpColumns {
         return m;
     }
 
-    static boolean sameShape(List<Col> a, List<Col> b) {
+    public static boolean sameShape(List<Col> a, List<Col> b) {
         if (a.size() != b.size()) {
             return false;
         }
@@ -108,15 +108,15 @@ final class QwpColumns {
         return true;
     }
 
-    static Col of(String name, byte t) {
+    public static Col of(String name, byte t) {
         switch (t) {
             case QwpConstants.TYPE_BOOLEAN:
                 return new Col(name, t) {
-                    ColumnDefinition<?> definition() {
+                    public ColumnDefinition<?> definition() {
                         return ColumnDefinition.ofBoolean(name);
                     }
 
-                    void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
+                    public void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
                         WritableByteChunk<Values> k = ch.asWritableByteChunk();
                         for (int r = lo; r < hi; r++, out++) {
                             k.set(out, b.isNull(c, r) ? BooleanUtils.NULL_BOOLEAN_AS_BYTE
@@ -124,126 +124,126 @@ final class QwpColumns {
                         }
                     }
 
-                    long hash(QwpColumnBatch b, int c, int r) {
+                    public long hash(QwpColumnBatch b, int c, int r) {
                         return b.isNull(c, r) ? 2 : (b.getBoolValue(c, r) ? 1 : 0);
                     }
                 };
             case QwpConstants.TYPE_BYTE:
                 return new Col(name, t) {
-                    ColumnDefinition<?> definition() {
+                    public ColumnDefinition<?> definition() {
                         return ColumnDefinition.ofByte(name);
                     }
 
-                    void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
+                    public void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
                         WritableByteChunk<Values> k = ch.asWritableByteChunk();
                         for (int r = lo; r < hi; r++, out++) {
                             k.set(out, b.isNull(c, r) ? QueryConstants.NULL_BYTE : b.getByteValue(c, r));
                         }
                     }
 
-                    long hash(QwpColumnBatch b, int c, int r) {
+                    public long hash(QwpColumnBatch b, int c, int r) {
                         return b.isNull(c, r) ? Long.MIN_VALUE : b.getByteValue(c, r);
                     }
                 };
             case QwpConstants.TYPE_SHORT:
                 return new Col(name, t) {
-                    ColumnDefinition<?> definition() {
+                    public ColumnDefinition<?> definition() {
                         return ColumnDefinition.ofShort(name);
                     }
 
-                    void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
+                    public void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
                         WritableShortChunk<Values> k = ch.asWritableShortChunk();
                         for (int r = lo; r < hi; r++, out++) {
                             k.set(out, b.isNull(c, r) ? QueryConstants.NULL_SHORT : b.getShortValue(c, r));
                         }
                     }
 
-                    long hash(QwpColumnBatch b, int c, int r) {
+                    public long hash(QwpColumnBatch b, int c, int r) {
                         return b.isNull(c, r) ? Long.MIN_VALUE : b.getShortValue(c, r);
                     }
                 };
             case QwpConstants.TYPE_CHAR:
                 return new Col(name, t) {
-                    ColumnDefinition<?> definition() {
+                    public ColumnDefinition<?> definition() {
                         return ColumnDefinition.ofChar(name);
                     }
 
-                    void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
+                    public void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
                         WritableCharChunk<Values> k = ch.asWritableCharChunk();
                         for (int r = lo; r < hi; r++, out++) {
                             k.set(out, b.isNull(c, r) ? QueryConstants.NULL_CHAR : b.getCharValue(c, r));
                         }
                     }
 
-                    long hash(QwpColumnBatch b, int c, int r) {
+                    public long hash(QwpColumnBatch b, int c, int r) {
                         return b.isNull(c, r) ? Long.MIN_VALUE : b.getCharValue(c, r);
                     }
                 };
             case QwpConstants.TYPE_INT:
                 return new Col(name, t) {
-                    ColumnDefinition<?> definition() {
+                    public ColumnDefinition<?> definition() {
                         return ColumnDefinition.ofInt(name);
                     }
 
-                    void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
+                    public void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
                         WritableIntChunk<Values> k = ch.asWritableIntChunk();
                         for (int r = lo; r < hi; r++, out++) {
                             k.set(out, b.isNull(c, r) ? QueryConstants.NULL_INT : b.getIntValue(c, r));
                         }
                     }
 
-                    long hash(QwpColumnBatch b, int c, int r) {
+                    public long hash(QwpColumnBatch b, int c, int r) {
                         return b.isNull(c, r) ? Long.MIN_VALUE : b.getIntValue(c, r);
                     }
                 };
             case QwpConstants.TYPE_LONG:
                 return new Col(name, t) {
-                    ColumnDefinition<?> definition() {
+                    public ColumnDefinition<?> definition() {
                         return ColumnDefinition.ofLong(name);
                     }
 
-                    void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
+                    public void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
                         WritableLongChunk<Values> k = ch.asWritableLongChunk();
                         for (int r = lo; r < hi; r++, out++) {
                             k.set(out, b.isNull(c, r) ? QueryConstants.NULL_LONG : b.getLongValue(c, r));
                         }
                     }
 
-                    long hash(QwpColumnBatch b, int c, int r) {
+                    public long hash(QwpColumnBatch b, int c, int r) {
                         return b.isNull(c, r) ? Long.MIN_VALUE : b.getLongValue(c, r);
                     }
                 };
             case QwpConstants.TYPE_FLOAT:
                 return new Col(name, t) {
-                    ColumnDefinition<?> definition() {
+                    public ColumnDefinition<?> definition() {
                         return ColumnDefinition.ofFloat(name);
                     }
 
-                    void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
+                    public void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
                         WritableFloatChunk<Values> k = ch.asWritableFloatChunk();
                         for (int r = lo; r < hi; r++, out++) {
                             k.set(out, b.isNull(c, r) ? QueryConstants.NULL_FLOAT : b.getFloatValue(c, r));
                         }
                     }
 
-                    long hash(QwpColumnBatch b, int c, int r) {
+                    public long hash(QwpColumnBatch b, int c, int r) {
                         return b.isNull(c, r) ? Long.MIN_VALUE : Float.floatToRawIntBits(b.getFloatValue(c, r));
                     }
                 };
             case QwpConstants.TYPE_DOUBLE:
                 return new Col(name, t) {
-                    ColumnDefinition<?> definition() {
+                    public ColumnDefinition<?> definition() {
                         return ColumnDefinition.ofDouble(name);
                     }
 
-                    void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
+                    public void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
                         WritableDoubleChunk<Values> k = ch.asWritableDoubleChunk();
                         for (int r = lo; r < hi; r++, out++) {
                             k.set(out, b.isNull(c, r) ? QueryConstants.NULL_DOUBLE : b.getDoubleValue(c, r));
                         }
                     }
 
-                    long hash(QwpColumnBatch b, int c, int r) {
+                    public long hash(QwpColumnBatch b, int c, int r) {
                         return b.isNull(c, r) ? Long.MIN_VALUE : Double.doubleToRawLongBits(b.getDoubleValue(c, r));
                     }
                 };
@@ -252,30 +252,30 @@ final class QwpColumns {
             case QwpConstants.TYPE_DATE: {
                 final long toNanos = t == QwpConstants.TYPE_TIMESTAMP ? 1_000L : t == QwpConstants.TYPE_DATE ? 1_000_000L : 1L;
                 return new Col(name, t) {
-                    ColumnDefinition<?> definition() {
+                    public ColumnDefinition<?> definition() {
                         return ColumnDefinition.of(name, Type.instantType());
                     }
 
-                    void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
+                    public void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
                         WritableLongChunk<Values> k = ch.asWritableLongChunk();
                         for (int r = lo; r < hi; r++, out++) {
                             k.set(out, b.isNull(c, r) ? QueryConstants.NULL_LONG : b.getLongValue(c, r) * toNanos);
                         }
                     }
 
-                    long hash(QwpColumnBatch b, int c, int r) {
+                    public long hash(QwpColumnBatch b, int c, int r) {
                         return b.isNull(c, r) ? Long.MIN_VALUE : b.getLongValue(c, r);
                     }
                 };
             }
             case QwpConstants.TYPE_DOUBLE_ARRAY:
                 return new Col(name, t) {
-                    ColumnDefinition<?> definition() {
+                    public ColumnDefinition<?> definition() {
                         // dimensionality is only known per row; Object holds double[] or double[][]
                         return ColumnDefinition.fromGenericType(name, Object.class);
                     }
 
-                    void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
+                    public void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
                         WritableObjectChunk<Object, Values> k = ch.asWritableObjectChunk();
                         ColumnView v = b.column(c);
                         for (int r = lo; r < hi; r++, out++) {
@@ -283,7 +283,7 @@ final class QwpColumns {
                         }
                     }
 
-                    long hash(QwpColumnBatch b, int c, int r) {
+                    public long hash(QwpColumnBatch b, int c, int r) {
                         if (b.isNull(c, r)) {
                             return Long.MIN_VALUE;
                         }
@@ -297,36 +297,36 @@ final class QwpColumns {
                 };
             case QwpConstants.TYPE_SYMBOL:
                 return new Col(name, t) {
-                    ColumnDefinition<?> definition() {
+                    public ColumnDefinition<?> definition() {
                         return ColumnDefinition.ofString(name);
                     }
 
-                    void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
+                    public void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
                         WritableObjectChunk<String, Values> k = ch.asWritableObjectChunk();
                         for (int r = lo; r < hi; r++, out++) {
                             k.set(out, b.isNull(c, r) ? null : b.getSymbol(c, r)); // dictionary strings, shared
                         }
                     }
 
-                    long hash(QwpColumnBatch b, int c, int r) {
+                    public long hash(QwpColumnBatch b, int c, int r) {
                         return b.isNull(c, r) ? Long.MIN_VALUE : b.getSymbol(c, r).hashCode();
                     }
                 };
             default:
                 // VARCHAR, UUID, IPv4, LONG256, GEOHASH, BINARY, DECIMAL...: as text
                 return new Col(name, t) {
-                    ColumnDefinition<?> definition() {
+                    public ColumnDefinition<?> definition() {
                         return ColumnDefinition.ofString(name);
                     }
 
-                    void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
+                    public void fill(QwpColumnBatch b, int c, int lo, int hi, WritableChunk<Values> ch, int out) {
                         WritableObjectChunk<String, Values> k = ch.asWritableObjectChunk();
                         for (int r = lo; r < hi; r++, out++) {
                             k.set(out, b.isNull(c, r) ? null : b.getString(c, r));
                         }
                     }
 
-                    long hash(QwpColumnBatch b, int c, int r) {
+                    public long hash(QwpColumnBatch b, int c, int r) {
                         return b.isNull(c, r) ? Long.MIN_VALUE : b.getString(c, r).hashCode();
                     }
                 };
@@ -335,7 +335,7 @@ final class QwpColumns {
 
     /** [nDims u8][dim i32 x nDims][float64 row-major] -> double[][] (2-D), else double[] (any other
      *  dimensionality, flattened row-major) */
-    static Object doubleArray(long addr) {
+    public static Object doubleArray(long addr) {
         final sun.misc.Unsafe u = Unsafe.getUnsafe();
         final int nDims = u.getByte(addr) & 0xFF;
         long p = addr + 1 + 4L * nDims;
@@ -361,7 +361,7 @@ final class QwpColumns {
         return out;
     }
 
-    static boolean isInstant(Col c) {
+    public static boolean isInstant(Col c) {
         return c.definition().getDataType() == Instant.class;
     }
 }
