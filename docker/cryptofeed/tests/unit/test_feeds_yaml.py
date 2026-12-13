@@ -27,5 +27,23 @@ class FeedsYaml(unittest.TestCase):
         self.assertIn(plan.settings["books_writer"], ("shared", "per_worker"))
 
 
+class OrderbooksSwitch(unittest.TestCase):
+    def test_ingest_orderbooks_off_drops_only_the_books_channel(self):
+        from src.ingest.config import orderbooks_enabled
+
+        cfg = load(os.path.join(ROOT, "feeds.yaml"))
+
+        def channels(env):
+            plan = build_plan(cfg, cpu_count=4, env=env)
+            return {s.channel for w in plan.workers for s in w}
+
+        on, off = channels({}), channels({"INGEST_ORDERBOOKS": "0"})
+        self.assertIn("books", on)
+        self.assertNotIn("books", off)
+        self.assertEqual(off, on - {"books"})
+        self.assertFalse(orderbooks_enabled({"INGEST_ORDERBOOKS": "off"}))
+        self.assertTrue(orderbooks_enabled({}))
+
+
 if __name__ == "__main__":
     unittest.main()

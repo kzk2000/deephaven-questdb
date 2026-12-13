@@ -102,7 +102,15 @@ def _channel_params(venue, channel, defaults):
     return params
 
 
-def build_plan(cfg, cpu_count=None):
+def orderbooks_enabled(env=None):
+    """False when INGEST_ORDERBOOKS is 0/false/no/off: no books channel, no orderbooks rows
+    (spot workers and the perps feed; perps liquidity metrics are still computed)."""
+    env = os.environ if env is None else env
+    return str(env.get("INGEST_ORDERBOOKS", "1")).strip().lower() not in ("0", "false", "no", "off")
+
+
+def build_plan(cfg, cpu_count=None, env=None):
+    books_on = orderbooks_enabled(env)
     defaults = cfg.get("defaults") or {}
     max_per_conn = int(defaults.get("max_symbols_per_connection", 100))
     shards = []
@@ -112,6 +120,8 @@ def build_plan(cfg, cpu_count=None):
         per_conn = int(venue.get("max_symbols_per_connection", max_per_conn))
         options = dict(venue.get("options") or {})
         for channel in CHANNELS:
+            if channel == "books" and not books_on:
+                continue
             params = _channel_params(venue, channel, defaults)
             if params is None:
                 continue
