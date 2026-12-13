@@ -139,6 +139,20 @@ dump files, default `/tmp`; the Groovy app reads it as `-Dqdb.work`, and `-Dqdb.
 select the subscription). To verify a disposable pair: mount `test/app.d` as the application dir and a host
 directory as `-Dqdb.work`, run `trades_ingest.py` with `QDB_HTTP` set, then `QDB_HTTP=... QDB_WORK=... python verify.py`.
 
+## Java TableDataService (`qdb-deephaven-tds.jar`, phase 0 spike)
+
+`QuestDbTds.live(host, 9000, 9010, table, opts)` (Python: `qdb_java.tds_table`): history below the start
+watermark is counted once with `HISTOGRAM` (pinned to one txn) and paged from QuestDB with range queries; rows
+from `SUBSCRIBE t SINCE W0` go through `LiveIndex.push` on the receiving thread, then
+`location.handleUpdate(flat(size))` + `UpdateGraph.requestRefresh()` on the same thread (settle 0, no executor
+hop). Cold pages use `PageReader.read` (applied txn after the fetch, wait for the stream, refit; waits that
+time out count in `read_wait_timeouts`). The Deephaven side mirrors `PythonTableDataService`
+(`PartitionAwareSourceTable` + `AbstractTableLocationProvider` / `AbstractTableLocation` /
+`AbstractColumnLocation` + `AppendOnlyFixedSizePageRegion*`). Files: `QuestDbTds` (entry, start, page reads),
+`TdsLocations`, `ChunkBatch` (RowBatch over chunks), `Layout` / `Cells` (order, keys), `QdbClients` (pooled QWP
+query clients), `TdsSchema`, `TdsHops` (per-hop latency). Harness: `test/tds/` (`feed.py`, `app.d/tds.groovy` =
+TDS and `QuestDb.blink` side by side with listeners, `check.py` / `check_books.py` exactness, `browser_hop.js`).
+
 ## Which Deephaven read path
 
 | Path | Use it for | Latency |

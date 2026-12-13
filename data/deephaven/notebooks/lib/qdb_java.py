@@ -58,3 +58,30 @@ def stats():
 
 def close_all():
     _QuestDb.closeAll()
+
+
+def tds_table(
+    table_name,
+    history_seconds=600,
+    settle_ms=0,
+    hot_rows=200_000,
+    host=DEFAULT_HOST,
+    http_port=9000,
+    port=DEFAULT_PORT,
+):
+    """`table_name` as a Java TableDataService table (spike): `history_seconds` of history paged from QuestDB,
+    then every pushed row appended in arrival order the moment it is received (settle_ms=0).
+    Needs `qdb-deephaven-tds.jar`. Returns the same table on a re-run."""
+    opts = jpy.get_type("java.util.HashMap")()
+    opts.put("history_seconds", jpy.get_type("java.lang.Long")(int(history_seconds)))
+    opts.put("settle_ms", jpy.get_type("java.lang.Long")(int(settle_ms)))
+    opts.put("hot_rows", jpy.get_type("java.lang.Long")(int(hot_rows)))
+    return Table(
+        j_table=jpy.get_type("qdb.deephaven.tds.QuestDbTds").live(
+            host, http_port, port, table_name, opts
+        )
+    )
+
+
+def tds_stats(table_name):
+    return jpy.get_type("qdb.deephaven.tds.QuestDbTds").of(table_name).stats()
