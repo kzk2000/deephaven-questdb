@@ -35,8 +35,11 @@ WINDOW_SIZES = [500, 1000, 5000]
 BIN_SECONDS = {"1s": 1, "5s": 5, "30s": 30, "1m": 60}
 EXCHANGES = ["COINBASE", "BITSTAMP", "KRAKEN"]  # upper case in QuestDB
 
-# Live QuestDB-backed table (the backend registry makes re-running this file safe)
-trades_live = create_live_table("trades", refreshing=True)
+# Live QuestDB-backed table (the backend registry makes re-running this file safe). The charts
+# show the last ~1000 rows, so only the last 10 minutes are loaded (an unbounded history would
+# be re-read and kept for the life of the server).
+HISTORY_SECONDS = 600
+trades_live = create_live_table("trades", refreshing=True, history_seconds=HISTORY_SECONDS)
 
 
 # =============================================================================

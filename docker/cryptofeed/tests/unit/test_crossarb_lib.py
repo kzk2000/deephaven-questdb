@@ -172,12 +172,50 @@ def test_fees_and_symbols_are_separate():
     assert t.stats()["count"] == 1
 
 
+def _flip(t, t0_ns, n):
+    """n open/close cycles of one pair, 1 s apart; returns the next free time."""
+    now = t0_ns
+    for _ in range(n):
+        t.on_quote("X", "A", 99.9, 1.0, 100.0, 1.0, now, now)  # keep A fresh
+        t.on_quote("X", "B", 100.2, 1.0, 100.3, 1.0, now, now)  # 20 bps: opens
+        now += S
+        t.on_quote("X", "B", 99.9, 1.0, 100.0, 1.0, now, now)  # closes
+        now += S
+    return now
+
+
+def test_closed_episodes_are_bounded_by_count():
+    t, _ = _tracker(keep_episodes=5, keep_hours=24)
+    t.on_quote("X", "A", 99.9, 1.0, 100.0, 1.0, 0, 0)
+    _flip(t, S, 20)
+    assert len(t.closed) == 5 and not t.open
+    assert [e.id for e in t.episodes] == [16, 17, 18, 19, 20]  # the newest survive, ids go on
+    assert t.stats()["count"] == 5
+
+
+def test_closed_episodes_are_bounded_by_age_and_open_ones_stay():
+    t, _ = _tracker(keep_episodes=1000, keep_hours=1)
+    t.on_quote("X", "A", 99.9, 1.0, 100.0, 1.0, 0, 0)
+    now = _flip(t, S, 3)
+    assert len(t.closed) == 3
+    t.on_quote("X", "B", 100.2, 1.0, 100.3, 1.0, now, now)  # opens a 4th
+    t.sweep(now + 2 * 3600 * S)  # two hours later: closed ones age out, the stale open one closes
+    assert not t.open and len(t.closed) == 1 and t.closed[0].id == 4
+    t.sweep(now + 4 * 3600 * S)
+    assert not t.closed
+
+
 def test_perp_membership_linear_only():
     assert lib.perp_membership("DERIBIT", "BTC-USDC-PERP") == ("BTC", "Deribit (USDC)")
     assert lib.perp_membership("OKX", "ETH-USDT-PERP") == ("ETH", "OKX (USDT)")
     assert lib.perp_membership("BINANCE_FUTURES", "SOL-USDT-PERP") == ("SOL", "Binance (USDT)")
     assert lib.perp_membership("BYBIT", "BTC-USDT-PERP") == ("BTC", "Bybit (USDT)")
     assert lib.perp_membership("HYPERLIQUID", "ETH-USDC-PERP") == ("ETH", "Hyperliquid (USDC)")
+
+
+def test_book_symbols_match_bbo_symbols():
+    syms = lib.book_symbols()
+    assert syms == lib.bbo_symbols() and "BTC-USDC-PERP" in syms and "BTC-USD" not in syms
 
 
 def test_perp_membership_excludes_others():

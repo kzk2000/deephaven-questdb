@@ -25,6 +25,7 @@ PAGE_SIZE = 64_000  # Deephaven page size
 TRANSPORT = globals().get("TRANSPORT", "qwp")
 # Rows appear once settled, SETTLE_SECONDS after their timestamp, so every row is exact and
 # row positions never move (see qdb_backend.py). latency_seconds below shows that delay.
+HISTORY_SECONDS = globals().get("HISTORY_SECONDS", 900)  # None = the whole table
 SETTLE_SECONDS = globals().get("SETTLE_SECONDS", 0.3)
 
 
@@ -38,6 +39,8 @@ trades = create_live_table(
     use_liveness_scope=True,
     transport=TRANSPORT,
     settle_seconds=SETTLE_SECONDS,
+    # bounded start: without it the whole `trades` table (days of rows) is indexed and kept
+    history_seconds=HISTORY_SECONDS,
 ).sort_descending(order_by=["timestamp"])
 
 trades = trades.update_view(

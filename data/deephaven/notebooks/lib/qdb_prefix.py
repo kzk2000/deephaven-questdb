@@ -21,8 +21,12 @@ segment. Consequences:
   - positions below the published size never change while no row arrives later than
     `settle` (measured; see create_live_table) and nothing is deleted;
   - a row that does arrive later than `settle` (or a row dropped by TTL) is detected by
-    re-counting the published range on every poll (`late_rows` / `missing_rows`), and can only
-    change rows inside its own segment (about one second of data), never shift later ones.
+    re-counting the published range (`late_rows` / `missing_rows`): the last `recent_seconds`
+    (30 s) of segments on every poll, the whole range every `full_check_seconds` (30 s), so a
+    row later than `recent_seconds` is noticed within `full_check_seconds` instead of at once
+    (a count over the whole history every 50 ms scanned the same partitions again and again).
+    Such a row can only change rows inside its own segment (about one second of data), never
+    shift later ones.
     Deephaven cannot retract rows, so such a row is not added to the table; a vanished row
     is served as nulls.
 
@@ -34,6 +38,8 @@ import time
 
 TICKS_PER_SECOND = {"ns": 1_000_000_000, "us": 1_000_000}
 DEFAULT_SEGMENT_SECONDS = 1.0
+DEFAULT_RECENT_SECONDS = 30.0  # segments re-counted on every poll
+DEFAULT_FULL_CHECK_SECONDS = 30.0  # the whole published range is re-counted this often
 
 
 class StablePrefix:
@@ -56,6 +62,8 @@ class StablePrefix:
         unit="ns",
         now=None,
         segment_seconds=DEFAULT_SEGMENT_SECONDS,
+        recent_seconds=DEFAULT_RECENT_SECONDS,
+        full_check_seconds=DEFAULT_FULL_CHECK_SECONDS,
         log=print,
     ):
         self._count = count
@@ -73,7 +81,11 @@ class StablePrefix:
         # holding C[k+1] - C[k] rows. B[-1] is the published watermark, C[-1] the size.
         self.bounds = [self.start]
         self.cum = [0]
-        self._observed = 0  # rows currently in QuestDB below the watermark (last poll)
+        self._observed = 0  # rows currently in QuestDB below the watermark (last check)
+        self._seg_obs = []  # per segment: rows seen in QuestDB at the last check of it
+        self._recent = int(recent_seconds * self.ticks_per_second)
+        self._full_every = int(full_check_seconds * self.ticks_per_second)
+        self._last_full = None  # clock of the last whole-range check
         self.late_rows = 0  # rows that appeared below the published watermark
         self.missing_rows = 0  # published rows that disappeared (TTL, deletes)
         self.violations = []  # (watermark, drift) of each detected change, newest last
@@ -114,19 +126,42 @@ class StablePrefix:
             self.bounds.append(w)
             self.cum.append(self.cum[-1] + (buckets[-1][1] if buckets else 0))
         self._observed = self.size
+        self._seg_obs = [self.cum[k + 1] - self.cum[k] for k in range(len(self.cum) - 1)]
+        self._last_full = self._now()
         self.initialized = True
         return self.size
 
     def poll(self):
         """Advance the watermark. Returns the new size if it grew, else None.
 
-        Also re-counts the published range [start, watermark): a change means a row arrived
-        later than settle (positive drift) or rows were removed (negative drift).
+        Also re-counts the published range: the recent segments on every poll, everything every
+        `full_check_seconds`. A change means a row arrived later than settle (positive drift)
+        or rows were removed (negative drift).
         """
         w_new = self.target()
-        below = self._count(self.start, self.watermark) if self.watermark > self.start else 0
-        drift = below - self._observed
+        self._check_published()
+        if w_new <= self.watermark:
+            return None
+        n = self._count(self.watermark, w_new)
+        self._observed += n
+        self._append(w_new, n)
+        return self.size if n else None
+
+    def _check_published(self):
+        if self.watermark <= self.start:
+            return
+        now = self._now()
+        if self._last_full is None or now - self._last_full >= self._full_every:
+            first, self._last_full = 0, now
+        else:
+            first = bisect.bisect_left(self.bounds, self.watermark - self._recent)
+            first = min(first, len(self._seg_obs) - 1)
+        lo = self.bounds[first]
+        seen = self._count(lo, self.watermark)
+        drift = seen - sum(self._seg_obs[first:])
         if drift:
+            self._seg_obs[-1] += drift  # attributed to the newest checked segment
+            self._observed += drift
             if drift > 0:
                 self.late_rows += drift
             else:
@@ -138,13 +173,6 @@ class StablePrefix:
                 f"(late_rows={self.late_rows}, missing_rows={self.missing_rows}); "
                 f"positions after the affected segment are unchanged"
             )
-        self._observed = below
-        if w_new <= self.watermark:
-            return None
-        n = self._count(self.watermark, w_new)
-        self._observed += n
-        self._append(w_new, n)
-        return self.size if n else None
 
     def _append(self, w_new, n):
         k = len(self.bounds) - 1
@@ -153,9 +181,11 @@ class StablePrefix:
         if k >= 1 and self.bounds[k] - self.bounds[k - 1] < self._segment:
             self.bounds[k] = w_new
             self.cum[k] += n
+            self._seg_obs[k - 1] += n
         else:
             self.bounds.append(w_new)
             self.cum.append(self.cum[-1] + n)
+            self._seg_obs.append(n)
 
     # ---- paging
     def locate(self, lo, hi):

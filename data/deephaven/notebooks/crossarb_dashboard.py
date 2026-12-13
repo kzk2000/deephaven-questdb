@@ -54,8 +54,11 @@ import deephaven.ui as ui
 import qdb_feed
 import qdb_java
 from deephaven import DynamicTableWriter, agg, dtypes, merge, new_table, time_table
-from deephaven.column import string_col
+from deephaven.column import double_col, long_col, string_col
+from deephaven.execution_context import get_exec_ctx
 from deephaven.liveness_scope import LivenessScope
+from deephaven.stream.table_publisher import table_publisher
+from deephaven.table import TableDefinition
 from deephaven.table_factory import ring_table
 from deephaven.table_listener import listen
 
@@ -78,6 +81,12 @@ CA_SNAPSHOT = "2m"  # initial rows of the subscription (a quiet venue still show
 CA_DEFAULT_STALE_S = 2.0
 CA_DEFAULT_THRESHOLD_BPS = 0.5  # 0 shows every sub-bp flicker (hundreds of episodes a minute)
 CA_LOG_ROWS = 200
+# Bounded episode state: the tracker keeps closed episodes for CA_KEEP_HOURS and at most
+# CA_KEEP_EPISODES of them; the table of episode changes is a ring of CA_EPISODE_EVENTS rows
+# (an episode emits ~2-10 change rows), so neither the tracker nor Deephaven grows with uptime.
+CA_KEEP_EPISODES = crossarb_lib.KEEP_EPISODES
+CA_KEEP_HOURS = crossarb_lib.KEEP_HOURS
+CA_EPISODE_EVENTS = 4 * CA_KEEP_EPISODES
 
 CA_UP, CA_DOWN, CA_WARN, CA_MUTED = (
     crossarb_lib.UP,
@@ -95,7 +104,7 @@ CA_NUM = {"fontVariantNumeric": "tabular-nums"}
 _ca_registry = qdb_feed.__dict__.setdefault("_ca_state", {})
 _ca_persist = qdb_feed.__dict__.setdefault("_ca_persist_scope", LivenessScope())
 # the sources of the latest-quote table are part of the version: a change rebuilds the engine too
-CA_SOURCES = b"orderbooks+bbo(symbol filter),receipt_timestamp,sorted_last"
+CA_SOURCES = b"orderbooks+bbo(symbol filter),receipt_timestamp,sorted_last,bounded episodes"
 _ca_lib_hash = hashlib.md5(Path(ca_lib.__file__).read_bytes() + CA_SOURCES).hexdigest()
 
 
@@ -124,9 +133,19 @@ def _ca_quote_view(push, bid, bid_sz, ask, ask_sz):
 with _ca_persist.open():
     # blink tables: only rows of the current cycle are held; the aggregation below keeps one row
     # per key. Each is subscribed once for the life of the server (a re-run reuses it).
+    # orderbooks also holds every spot book and the other perps: QuestDB sends only the compared
+    # perp symbols. A subscription made without that filter is closed and replaced.
+    _ca_book_syms = ca_lib.book_symbols()
+    if _ca_registry.get("book_syms") != _ca_book_syms:
+        if "books_q" in _ca_registry:
+            qdb_java._QuestDb.close("orderbooks")  # only this notebook subscribes to orderbooks
+            del _ca_registry["books_q"]
+        _ca_registry["book_syms"] = _ca_book_syms
     if "books_q" not in _ca_registry:
         # a new subscription: one made before receipt_timestamp existed lacks that column
-        _ca_push = qdb_java.push_table("orderbooks", snapshot=CA_SNAPSHOT, capacity=0)
+        _ca_push = qdb_java.push_table(
+            "orderbooks", snapshot=CA_SNAPSHOT, capacity=0, symbols=_ca_book_syms
+        )
         _ca_registry["books_q"] = (
             _ca_push,
             _ca_quote_view(
@@ -198,6 +217,14 @@ with _ca_persist.open():
 ca_latest = _ca_registry["latest_ext"]
 
 
+def _ca_col(name, values):
+    """A one-row column of the episode table's type."""
+    t = CaEngine.COLUMNS[name]
+    if t == dtypes.string:
+        return string_col(name, values)
+    return (long_col if t == dtypes.int64 else double_col)(name, values)
+
+
 class CaEngine:
     """Episode tracker + log writer + listeners; one per version of crossarb_lib."""
 
@@ -216,10 +243,18 @@ class CaEngine:
         "Ticks": dtypes.int64,
     }
 
+    DEFINITION = TableDefinition(COLUMNS)
+
     def __init__(self, lib, latest):
-        self.writer = DynamicTableWriter(self.COLUMNS)
+        # a blink table fed by a publisher; `episode_events` is a ring of the last rows, so the
+        # episode state in Deephaven is bounded (an append-only writer table never shrinks)
+        self.blink, self.publisher = table_publisher("ca_episode_events", self.DEFINITION)
+        self.events = ring_table(self.blink, CA_EPISODE_EVENTS)
+        self.exec_ctx = get_exec_ctx()
         self.tracker = lib.EpisodeTracker(
             emit=self._emit,
+            keep_episodes=CA_KEEP_EPISODES,
+            keep_hours=CA_KEEP_HOURS,
             fees=lib.preset_fees(lib.DEFAULT_PRESET, lib.PERP_LABELS),
             stale_s=CA_DEFAULT_STALE_S,
             threshold_bps=CA_DEFAULT_THRESHOLD_BPS,
@@ -227,11 +262,11 @@ class CaEngine:
         self.errors = 0
         self.lock = threading.Lock()
         self.quote_listener = listen(latest, self._on_update, do_replay=True)
-        self.ticker = time_table("PT1S")
+        self.ticker = time_table("PT1S", blink_table=True)  # only the tick is used
         self.sweep_listener = listen(self.ticker, self._on_tick)
 
     def _emit(self, ep):
-        self.writer.write_row(
+        row = [
             ep.id,
             ep.symbol,
             ep.buy,
@@ -244,7 +279,11 @@ class CaEngine:
             ep.best_size,
             ep.best_profit_usd,
             ep.ticks,
-        )
+        ]
+        with self.exec_ctx:
+            self.publisher.add(
+                new_table([_ca_col(c, [v]) for c, v in zip(self.COLUMNS, row, strict=True)])
+            )
 
     def _on_update(self, update, is_replay):
         cols = ["Symbol", "Venue", "TsNs", "Bid", "BidSz", "Ask", "AskSz"]
@@ -322,8 +361,9 @@ def ca_write_params(fees, stale_s, threshold_bps):
 # =============================================================================
 
 with ca_scope.open():
-    ca_trigger = time_table(CA_SAMPLE)
-    ca_hist_trigger = time_table(CA_HIST_SAMPLE)
+    # blink triggers: the snapshots only need the tick (and its Timestamp), not the history
+    ca_trigger = time_table(CA_SAMPLE, blink_table=True)
+    ca_hist_trigger = time_table(CA_HIST_SAMPLE, blink_table=True)
 
     # every ordered pair of venues quoting the same symbol: buy the ask of A, sell the bid of B
     _ca_buy = ca_latest.view(["Symbol", "BuyEx = Venue", "AskTs = Ts", "Ask", "AskSz"])
@@ -331,19 +371,29 @@ with ca_scope.open():
     ca_pairs_raw = _ca_buy.join(_ca_sell, on=["Symbol"]).where("BuyEx != SellEx")
 
     ca_samples = ca_pairs_raw.snapshot_when(ca_trigger, stamp_cols=["SampleTs = Timestamp"])
+    # chart history: a blink trigger cross-joined (no key) with the pairs gives the pairs of every
+    # tick as blink rows (`snapshot_when(history=True)` of a blink trigger passes the trigger's
+    # removals into an append-only result: AssertionFailure `updateToSend.removed.empty()`, and an
+    # append-only history is unbounded anyway); the ring keeps the last CA_HIST_ROWS of them
     ca_hist_raw = ring_table(
-        ca_pairs_raw.snapshot_when(
-            ca_hist_trigger, stamp_cols=["SampleTs = Timestamp"], history=True
-        ),
+        ca_hist_trigger.view(["SampleTs = Timestamp"]).join(ca_pairs_raw, on=[]),
         CA_HIST_ROWS,
     )
     ca_lat_samples = ca_latest.snapshot_when(ca_trigger, stamp_cols=["SampleTs = Timestamp"])
 
-    # episodes: one row per id (the writer appends a row each time an episode changes)
-    ca_episodes = ca_engine.writer.table.last_by(["Id"])
-    ca_log_trigger = time_table("PT1S")
-    ca_log = (
+    # episodes: one row per id of the ring of change rows (older episodes roll out with it); each
+    # second the snapshot is cut to the last CA_KEEP_HOURS and CA_KEEP_EPISODES before the
+    # sort / aggregation, so those never see more than that
+    ca_episodes = ca_engine.events.last_by(["Id"])
+    ca_log_trigger = time_table("PT1S", blink_table=True)
+    ca_recent = (
         ca_episodes.snapshot_when(ca_log_trigger, stamp_cols=["SampleTs = Timestamp"])
+        .where(f"EndNs < 0 || EndNs > epochNanos(SampleTs) - {int(CA_KEEP_HOURS * 3600e9)}L")
+        .sort_descending(["Id"])
+        .head(CA_KEEP_EPISODES)
+    )
+    ca_log = (
+        ca_recent.head(CA_LOG_ROWS)
         .update_view(
             [
                 "Start = epochNanosToInstant(StartNs)",
@@ -358,10 +408,8 @@ with ca_scope.open():
             ["Id", "Start", "Symbol", "Pair", "Basis", "Status", "DurationS", "PeakNetBps"]
             + ["PeakGrossBps", "Size", "ProfitUsd"]
         )
-        .sort_descending(["Id"])
-        .head(CA_LOG_ROWS)
     )
-    ca_log_stats = ca_episodes.agg_by(
+    ca_log_stats = ca_recent.agg_by(
         [
             agg.count_("N"),
             agg.sum_("TotalProfit = ProfitUsd"),

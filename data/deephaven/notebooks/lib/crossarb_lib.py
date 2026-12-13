@@ -22,6 +22,7 @@ definition of the math: the same expressions are evaluated by `pair_metrics` in 
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass, field
 
 # =============================================================================
@@ -159,6 +160,12 @@ def bbo_symbols() -> list:
     Coinbase / Kraken), which must never reach the board. `perp_membership` (exchange + exact
     symbol) is the second guard."""
     return sorted({sym for _, sym, _, _ in membership_rows()})
+
+
+def book_symbols() -> list:
+    """Same symbols for the `orderbooks` subscription (Hyperliquid is stored as `-USDC-PERP` in
+    both tables): the table also holds every spot book and the other perps."""
+    return bbo_symbols()
 
 
 def venue_order(labels) -> list:
@@ -329,6 +336,10 @@ class Episode:
         return ((self.end_ns if self.end_ns is not None else self.last_ns) - self.start_ns) / 1e9
 
 
+KEEP_EPISODES = 5_000  # closed episodes kept (the smaller of this and KEEP_HOURS applies)
+KEEP_HOURS = 24.0
+
+
 class EpisodeTracker:
     """Turns a stream of book updates into opportunity episodes.
 
@@ -339,11 +350,24 @@ class EpisodeTracker:
     book, not a fill estimate: the book may move while you trade). `emit(episode)` is called when
     an episode opens, when it closes, and at most every `emit_every_s` while its peak grows.
 
+    Closed episodes are kept for `keep_hours` and at most `keep_episodes` of them (`closed` is a
+    deque in closing order, trimmed on every close and sweep), so memory and `stats()` stay bounded;
+    open episodes are never dropped.
+
     Feed it with `on_quote` for every changed book, and call `sweep` on a timer so that a pair
     whose legs simply stop updating still goes stale and closes.
     """
 
-    def __init__(self, emit=None, fees=None, stale_s=2.0, threshold_bps=0.0, emit_every_s=0.25):
+    def __init__(
+        self,
+        emit=None,
+        fees=None,
+        stale_s=2.0,
+        threshold_bps=0.0,
+        emit_every_s=0.25,
+        keep_episodes=KEEP_EPISODES,
+        keep_hours=KEEP_HOURS,
+    ):
         self.emit = emit or (lambda ep: None)
         self.fees = dict(fees or {})
         self.stale_s = float(stale_s)
@@ -351,8 +375,21 @@ class EpisodeTracker:
         self.emit_every_ns = int(emit_every_s * 1e9)
         self.quotes = {}  # (symbol, venue label) -> (bid, bid_sz, ask, ask_sz, ts_ns)
         self.open = {}  # (symbol, buy, sell) -> Episode
-        self.episodes = []  # all, in order of opening
+        self.closed = deque()  # closed episodes, in order of closing (bounded, see _trim)
+        self.keep_episodes = int(keep_episodes)
+        self.keep_ns = int(keep_hours * 3600 * 1e9)
         self._next_id = 1
+
+    @property
+    def episodes(self):
+        """Retained episodes (open and closed), in order of opening."""
+        return sorted([*self.closed, *self.open.values()], key=lambda e: e.id)
+
+    def _trim(self, now_ns):
+        while self.closed and (
+            len(self.closed) > self.keep_episodes or now_ns - self.closed[0].end_ns > self.keep_ns
+        ):
+            self.closed.popleft()
 
     def set_params(self, fees=None, stale_s=None, threshold_bps=None):
         if fees is not None:
@@ -399,7 +436,6 @@ class EpisodeTracker:
                 )
                 self._next_id += 1
                 self.open[key] = ep
-                self.episodes.append(ep)
                 ep._emitted_ns = now_ns
                 self.emit(ep)
             else:
@@ -419,6 +455,8 @@ class EpisodeTracker:
         elif ep is not None:
             ep.end_ns = now_ns
             del self.open[key]
+            self.closed.append(ep)
+            self._trim(now_ns)
             self.emit(ep)
 
     def on_quote(self, symbol, venue, bid, bid_sz, ask, ask_sz, ts_ns, now_ns):
@@ -432,9 +470,10 @@ class EpisodeTracker:
         """Re-evaluate the open episodes (time passes: legs go stale, parameters change)."""
         for symbol, buy, sell in list(self.open):
             self._evaluate(symbol, buy, sell, now_ns)
+        self._trim(now_ns)
 
     def stats(self):
-        done = [e for e in self.episodes]
+        done = self.episodes
         return {
             "count": len(done),
             "open": len(self.open),
