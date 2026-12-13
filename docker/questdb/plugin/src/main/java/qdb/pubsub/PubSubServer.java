@@ -146,20 +146,24 @@ public final class PubSubServer implements AutoCloseable {
 
     private void accept() throws IOException {
         SocketChannel sc;
-        int pending = -1;
+        java.util.Map<String, Integer> perHost = null;
+        int[] total = null;
         while ((sc = acceptor.accept()) != null) {
-            if (pending < 0) {
-                pending = pendingHandshakes();
+            if (perHost == null) {
+                perHost = new java.util.HashMap<>();
+                total = new int[]{pendingHandshakes(System.currentTimeMillis(), perHost)};
             }
-            if (!Guards.admitPending(pending, cfg.maxPendingHandshakes)) {
-                LOG.info().$("pubsub connection refused: too many pending handshakes [limit=").$(cfg.maxPendingHandshakes).I$();
+            String host = QwpConn.hostOf(sc);
+            if (!Guards.admitPending(total[0], perHost.getOrDefault(host, 0), cfg.maxPendingHandshakes,
+                    cfg.maxPendingHandshakesPerAddress)) {
+                LOG.info().$("pubsub connection refused: too many pending handshakes [limit=").$(cfg.maxPendingHandshakes)
+                        .$(", perAddress=").$(cfg.maxPendingHandshakesPerAddress).$(", address=").$(host).I$();
                 try {
                     sc.close();
                 } catch (IOException ignored) {
                 }
                 continue;
             }
-            pending++;
             sc.configureBlocking(false);
             sc.setOption(StandardSocketOptions.TCP_NODELAY, true);
             SelectionKey k = sc.register(selector, SelectionKey.OP_READ);
@@ -169,12 +173,18 @@ public final class PubSubServer implements AutoCloseable {
         }
     }
 
-    private int pendingHandshakes() {
+    /**
+     * Handshakes that have been pending longer than {@link Guards#PENDING_GRACE_MILLIS}, in total and per
+     * remote address (into {@code perHost}). A burst of fresh connections (all clients reconnecting after a
+     * restart) does not count: those complete in milliseconds. Only connections that linger fill the caps.
+     */
+    private int pendingHandshakes(long now, java.util.Map<String, Integer> perHost) {
         int n = 0;
         for (int i = 0, m = conns.size(); i < m; i++) {
             QwpConn c = conns.get(i);
-            if (!c.isUpgraded() && !c.isClosed()) {
+            if (!c.isUpgraded() && !c.isClosed() && now - c.acceptedMillis >= Guards.PENDING_GRACE_MILLIS) {
                 n++;
+                perHost.merge(c.host, 1, Integer::sum);
             }
         }
         return n;

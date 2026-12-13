@@ -31,7 +31,8 @@ public final class PubSubConfig {
     public final long authRecheckMillis = num("pubsub.auth.recheck.millis", 5_000);
 
     /** cap on accepted connections that have not completed the WebSocket upgrade and authentication yet */
-    public final int maxPendingHandshakes = (int) num("pubsub.max.pending.handshakes", 64);
+    public final int maxPendingHandshakes = (int) num("pubsub.max.pending.handshakes", 256);
+    public final int maxPendingHandshakesPerAddress = (int) num("pubsub.max.pending.handshakes.per.address", 16);
     /** a connection that has not completed the upgrade this long after accept is closed */
     public final long handshakeTimeoutMillis = num("pubsub.handshake.timeout.millis", 5_000);
 
@@ -64,6 +65,7 @@ public final class PubSubConfig {
                 + ", spinMicros=" + spinMicros
                 + ", parkMillis=" + parkMillis
                 + ", maxPendingHandshakes=" + maxPendingHandshakes
+                + ", maxPendingHandshakesPerAddress=" + maxPendingHandshakesPerAddress
                 + ", handshakeTimeoutMillis=" + handshakeTimeoutMillis;
     }
 }

@@ -27,6 +27,7 @@ public final class AclHttpAuthenticator implements HttpAuthenticator {
     private final String adminUser;
     private final byte[] adminPassword;
     private final ObjList<CharSequence> groups = new ObjList<>();
+    private long expSeconds = -1;
     private String principal;
     private byte authType = SecurityContext.AUTH_TYPE_NONE;
 
@@ -47,6 +48,7 @@ public final class AclHttpAuthenticator implements HttpAuthenticator {
     /** Same as {@link #authenticate(HttpRequestHeader)} for a raw Authorization header value. */
     public boolean authenticate(String authorization) {
         principal = null;
+        expSeconds = -1;
         authType = SecurityContext.AUTH_TYPE_NONE;
         groups.clear();
         if (authorization == null) {
@@ -86,11 +88,17 @@ public final class AclHttpAuthenticator implements HttpAuthenticator {
             return false;
         }
         principal = c.principal();
+        expSeconds = c.expSeconds();
         authType = SecurityContext.AUTH_TYPE_JWK_TOKEN;
         for (String g : c.groups()) {
             groups.add(g);
         }
         return true;
+    }
+
+    /** {@code exp} (epoch seconds) of the token accepted by the last authenticate, -1 when none */
+    public long getExpSeconds() {
+        return expSeconds;
     }
 
     @Override
@@ -111,6 +119,7 @@ public final class AclHttpAuthenticator implements HttpAuthenticator {
     @Override
     public void clear() {
         principal = null;
+        expSeconds = -1;
         authType = SecurityContext.AUTH_TYPE_NONE;
         groups.clear();
     }

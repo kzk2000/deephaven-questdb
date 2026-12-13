@@ -52,6 +52,7 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
     private NativeBuf in = new NativeBuf(HANDSHAKE_CAP);
     private NativeBuf out = new NativeBuf(2 << 10);
     final long acceptedMillis = System.currentTimeMillis();
+    final String host;
     private final WebSocketFrameParser parser = new WebSocketFrameParser();
     private final QwpEgressRequestDecoder decoder = new QwpEgressRequestDecoder();
     private final BindVariableServiceImpl binds;
@@ -94,6 +95,7 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
         this.cfg = cfg;
         this.ch = ch;
         this.key = key;
+        this.host = hostOf(ch);
         this.binds = new BindVariableServiceImpl(engine.getConfiguration());
         this.maxBatchRows = cfg.maxBatchRows;
     }
@@ -613,6 +615,16 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
             credit -= qwpSize;
         }
         return true;
+    }
+
+    /** the remote IP without port ("?" when unknown): the key of the per-address handshake cap */
+    static String hostOf(SocketChannel ch) {
+        try {
+            return ch.getRemoteAddress() instanceof java.net.InetSocketAddress a && a.getAddress() != null
+                    ? a.getAddress().getHostAddress() : "?";
+        } catch (IOException e) {
+            return "?";
+        }
     }
 
     String remote() {

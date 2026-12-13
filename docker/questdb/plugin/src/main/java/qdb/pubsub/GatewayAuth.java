@@ -74,15 +74,6 @@ final class GatewayAuth {
         }
     }
 
-    /**
-     * The {@code exp} of a JWT (Bearer, or the password of a Basic header) in epoch milliseconds,
-     * Long.MAX_VALUE when the credential is not a JWT or has none (plain user/password: no expiry). Read after the server's authenticator accepted the token, so the
-     * signature was already verified: only the claim is extracted.
-     */
-    static long expiryMillis(String authorization) {
-        return Guards.expiryMillis(authorization);
-    }
-
     /** Has the token this identity connected with expired? (A stream must not outlive it.) */
     static boolean expired(Identity id, long nowMillis) {
         return id != null && nowMillis >= id.expiresAtMillis();
@@ -110,7 +101,8 @@ final class GatewayAuth {
                 }
             }
             return new Identity(a.getPrincipal().toString(), groups, a.getAuthType(),
-                    a.getAuthType() == SecurityContext.AUTH_TYPE_CREDENTIALS ? Long.MAX_VALUE : expiryMillis(authorization));
+                    a.getAuthType() == SecurityContext.AUTH_TYPE_CREDENTIALS || !(a instanceof qdb.acl.AclHttpAuthenticator acl)
+                            ? Long.MAX_VALUE : Guards.expiryMillis(acl.getExpSeconds()));
         } catch (Throwable t) {
             return null;
         } finally {
