@@ -162,6 +162,15 @@ class SupervisorSettings(unittest.TestCase):
 
 
 class Plan(unittest.TestCase):
+    def test_flush_mode_setting(self):
+        cfg = {"venues": [{"exchange": "KRAKEN", "symbols": ["BTC-USD"], "trades": True}]}
+        self.assertEqual(build_plan(cfg).settings["flush_mode"], "adaptive")
+        cfg["defaults"] = {"flush_mode": "Interval"}
+        self.assertEqual(build_plan(cfg).settings["flush_mode"], "interval")
+        cfg["defaults"] = {"flush_mode": "eager"}
+        with self.assertRaises(ValueError):
+            build_plan(cfg)
+
     def test_books_writer_setting(self):
         cfg = {"venues": [{"exchange": "KRAKEN", "symbols": ["BTC-USD"], "trades": True}]}
         self.assertEqual(build_plan(cfg).settings["books_writer"], "shared")

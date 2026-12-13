@@ -88,6 +88,8 @@ services:
     environment:
       # ms a row may wait in the client buffer; each flush is one QuestDB WAL commit
       QUESTDB_AUTO_FLUSH_MS: 50
+      # adaptive | interval (empty = feeds.yaml flush_mode, default adaptive)
+      QUESTDB_FLUSH_MODE: ${QUESTDB_FLUSH_MODE:-}
       # shared | per_worker: overrides books_writer of feeds.yaml (empty = use the file)
       BOOKS_WRITER: ${BOOKS_WRITER:-}
     volumes:

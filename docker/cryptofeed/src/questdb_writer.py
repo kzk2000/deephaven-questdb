@@ -73,6 +73,8 @@ FALSE_VALUES = ("0", "false", "no", "off", "")
 # buffered and replayed instead of back-pressuring row() (10 ms stalled ~2.4 s in a 5 s outage,
 # 25 ms did not). The ingest sets 50 through QUESTDB_AUTO_FLUSH_MS / feeds.yaml.
 DEFAULT_AUTO_FLUSH_INTERVAL_MS = 25
+FLUSH_MODES = ("adaptive", "interval")
+DEFAULT_FLUSH_MODE = "adaptive"
 # Recently written trade ids kept to drop replays (see QuestDBWriter.write_trade)
 SEEN_TRADES_CAPACITY = 500_000
 # newest ids loaded per (exchange, symbol) at start; 20 keys x 20,000 ~ the capacity
@@ -101,6 +103,7 @@ class QuestDBWriter:
         sender_id=None,
         bbo_table="bbo",
         server_timestamps=None,
+        flush_mode=None,
     ):
         """
         Initialize QuestDB writer with official SDK
@@ -114,6 +117,14 @@ class QuestDBWriter:
                 Every flush is one WAL commit, so a larger value means fewer, bigger commits
                 and less QuestDB CPU at the price of freshness. Defaults to the
                 QUESTDB_AUTO_FLUSH_MS environment variable, then 25 (compose sets 50)
+            flush_mode: 'adaptive' (default) or 'interval' (ws only). interval: the SDK
+                publishes a row once the buffer is `auto_flush_interval_ms` old (checked when
+                the next row is appended) plus a timer for the last row of a quiet feed.
+                adaptive: a row arriving at least one interval after the last flush is sent
+                at once (next loop iteration, so rows of one tick share a frame); otherwise a
+                flush is armed for last flush + interval. Under load that is the same one
+                flush per interval (same WAL commits/s), after a quiet gap the first row
+                skips the wait. Defaults to the QUESTDB_FLUSH_MODE environment variable.
             verbose: Print initialization messages (default: True)
             http_port: HTTP port for SQL queries via REST (default: 9000)
             trades_table: Destination table for trades (default: 'trades')
@@ -133,6 +144,11 @@ class QuestDBWriter:
             auto_flush_interval_ms = float(
                 os.environ.get("QUESTDB_AUTO_FLUSH_MS") or DEFAULT_AUTO_FLUSH_INTERVAL_MS
             )
+        flush_mode = (flush_mode or os.environ.get("QUESTDB_FLUSH_MODE") or DEFAULT_FLUSH_MODE)
+        flush_mode = flush_mode.lower()
+        if flush_mode not in FLUSH_MODES:
+            raise ValueError(f"flush_mode must be one of {FLUSH_MODES}, got {flush_mode!r}")
+        self.flush_mode = flush_mode
         self.host = host
         self.ilp_port = ilp_port
         self.protocol = protocol
@@ -159,6 +175,8 @@ class QuestDBWriter:
         # armed on the event loop whenever a row is written (see _arm_flush).
         self._flush_interval_s = float(auto_flush_interval_ms) / 1000.0
         self._flush_armed = False
+        self._clock = time.monotonic  # replaced in tests
+        self._last_flush = float("-inf")
         # called (no arguments) after an explicit flush: the books writer acknowledges to its
         # producers the rows that are now in the sender
         self.after_flush = None
@@ -166,7 +184,12 @@ class QuestDBWriter:
         # Build configuration string for the SDK
         self.conf = f"{protocol}::addr={host}:{ilp_port};"
         if protocol in ("ws", "wss"):
-            self.conf += f"auto_flush_interval={int(auto_flush_interval_ms)};"
+            # adaptive drives the time-based flush itself: the SDK's interval would add flushes
+            # (the row-count trigger, 600 rows, stays as a safety valve)
+            if self.flush_mode == "adaptive":
+                self.conf += "auto_flush_interval=off;"
+            else:
+                self.conf += f"auto_flush_interval={int(auto_flush_interval_ms)};"
         # QuestDB with access control (multi-tenant mode): this service's bearer token
         self._token = os.environ.get("QUESTDB_TOKEN") or None
         if self._token and protocol in ("ws", "wss", "http", "https"):
@@ -218,12 +241,22 @@ class QuestDBWriter:
         except RuntimeError:
             return
         self._flush_armed = True
+        if self.flush_mode == "adaptive":
+            wait = self._last_flush + self._flush_interval_s - self._clock()
+            if wait <= 0:
+                # quiet for a whole interval: publish now (next iteration, so the rows of
+                # this tick share one frame)
+                loop.call_soon(self._timed_flush)
+                return
+            loop.call_later(wait, self._timed_flush)
+            return
         loop.call_later(self._flush_interval_s, self._timed_flush)
 
     def _timed_flush(self):
         self._flush_armed = False
         try:
             if self._sender is not None:
+                self._last_flush = self._clock()
                 self._sender.flush()
                 if self.after_flush is not None:
                     self.after_flush()
@@ -579,6 +612,7 @@ class QuestDBWriter:
         """Publish buffered rows. wait=True (ws only) also blocks until the server has
         acknowledged them, about 10 ms per call: use it at shutdown or in tests, not per tick."""
         if self._sender:
+            self._last_flush = self._clock()
             if self._db is not None:
                 self._sender.flush(wait=wait)
             else:
