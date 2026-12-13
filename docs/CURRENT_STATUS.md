@@ -219,8 +219,8 @@ Recorded October 26, 2026 (QuestDB 10.1.0, Deephaven 42.7):
 Reproduce the base checks with `make test` and `make pytest`; run portal unit tests
 with `python -m unittest discover -s docker/portal/test`. The storage-policy harness is
 `docker/questdb/questdb-patches/test/storage_policy.sh`; it requires the short
-check/retry intervals documented in its header. The opt-in ACL/cold regressions
-in `tests/stack/test_runtime.py` need dedicated configured endpoints. Cold-tier
+check/retry intervals documented in its header. The ACL regressions are in
+`docker/questdb/plugin/test/acl_checks.py` (CI). Cold-tier
 failure/recovery tests are under `docker/questdb/plugin/test/tier/` and must use
 disposable data. These harnesses are not read-only production health checks.
 

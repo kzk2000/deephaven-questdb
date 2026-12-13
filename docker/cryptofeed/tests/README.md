@@ -18,9 +18,7 @@ tests/
 ├── integration/          # need QuestDB on localhost:9000: writer -> table -> SQL
 ├── simulation/           # need QuestDB: simulated multi-exchange book feed
 ├── utils/                # manual scripts, not collected by pytest
-│   ├── check_trades.py, verify_data.py, system_status.py      # read the live tables
 │   └── synthetic_feed.py                                      # SYNTH-labelled rows (see its docstring)
-└── run_tests.sh          # same suites through pytest, after checking QuestDB answers
 ```
 
 Tests never write to the live `trades` / `orderbooks`: the `writer` fixture targets
@@ -31,7 +29,6 @@ create tables use `test_*` names too.
 
 ```bash
 make pytest                                        # everything
-cd docker/cryptofeed/tests && ./run_tests.sh unit  # or integration | simulation | all
 uvx pytest docker/cryptofeed/tests/unit/test_writer.py -v   # one file (needs numpy, questdb, pyarrow:
                                                             # copy the --with flags from the Makefile)
 ```
@@ -55,5 +52,4 @@ def test_trade_roundtrip(writer, mock_trade, wait_for_rows):
 
 ## Manual scripts
 
-`utils/check_trades.py`, `verify_data.py` and `system_status.py` read the live tables;
-`synthetic_feed.py` writes labelled test rows (see its docstring for the clean-up).
+Live-table checks are `make health` and `make test`; `utils/synthetic_feed.py` writes labelled test rows (see its docstring for the clean-up).
