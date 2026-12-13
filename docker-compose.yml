@@ -11,6 +11,9 @@ x-service-defaults: &service-defaults
 services:
   deephaven:
     <<: *service-defaults
+    cpus: 4
+    mem_limit: 16g
+    memswap_limit: 16g
     container_name: deephaven
     build:
       context: docker/deephaven
@@ -19,7 +22,7 @@ services:
     environment:
       # UpdateGraph.minimumCycleDurationToLogMillis: the update graph logged one INFO line per cycle of 25 ms or
       # more (~500 lines/min); now only cycles of 1 s or more
-      START_OPTS: -Xmx12g -Dio.deephaven.app.GcApplication.enabled=true -DAuthHandlers=io.deephaven.auth.AnonymousAuthenticationHandler -DPeriodicUpdateGraph.targetCycleDurationMillis=250 -Dbarrage.minUpdateInterval=100 -Ddeephaven.application.dir=/app.d -DUpdateGraph.minimumCycleDurationToLogMillis=1000
+      START_OPTS: -Xmx12g -XX:MaxDirectMemorySize=2g -Dio.deephaven.app.GcApplication.enabled=true -DAuthHandlers=io.deephaven.auth.AnonymousAuthenticationHandler -DPeriodicUpdateGraph.targetCycleDurationMillis=250 -Dbarrage.minUpdateInterval=100 -Ddeephaven.application.dir=/app.d -DUpdateGraph.minimumCycleDurationToLogMillis=1000
     ports:
       - "10000:10000"
     volumes:
@@ -33,6 +36,7 @@ services:
 
   questdb:
     <<: *service-defaults
+    cpus: 6
     container_name: questdb
     # QuestDB 10.2.0 (source build + storage-policy patch) + the qdb.pubsub plugin (push subscriptions on 9010, see docker/questdb)
     build: ./docker/questdb
@@ -79,6 +83,7 @@ services:
 
   cryptofeed:
     <<: *service-defaults
+    cpus: 3
     container_name: cryptofeed
     # the supervisor stops the producers (up to 10 s), then the books writer (up to 10 s: it
     # reads their last rows and flushes); the 10 s default would kill it mid-drain
