@@ -28,6 +28,7 @@ from dataclasses import asdict, dataclass, field
 
 CHANNELS = ("trades", "quotes", "books")
 BOOKS_WRITER_MODES = ("shared", "per_worker")
+FLUSH_MODES = ("adaptive", "interval")
 DEFAULT_WEIGHT = {"trades": 1.0, "quotes": 4.0, "books": 6.0}
 LEGACY_SCRIPTS = {
     "perps": "src/script/cryptofeed_3_perps.py",
@@ -156,9 +157,13 @@ def build_plan(cfg, cpu_count=None, env=None):
     books_writer = str(defaults.get("books_writer", "shared")).lower()
     if books_writer not in BOOKS_WRITER_MODES:
         raise ValueError(f"books_writer must be one of {BOOKS_WRITER_MODES}, got {books_writer!r}")
+    flush_mode = str(defaults.get("flush_mode", "adaptive")).lower()
+    if flush_mode not in FLUSH_MODES:
+        raise ValueError(f"flush_mode must be one of {FLUSH_MODES}, got {flush_mode!r}")
     settings = {
         "books_writer": books_writer,
         "flush_ms": int(defaults.get("flush_ms", 50)),
+        "flush_mode": flush_mode,
         "stats_seconds": float(defaults.get("stats_seconds", 10)),
     }
     return Plan(workers, legacy, settings)

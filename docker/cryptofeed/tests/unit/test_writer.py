@@ -75,6 +75,7 @@ def test_writer_close_is_safe():
 
 def test_auto_flush_interval_comes_from_the_environment(mock_connect, mock_sender, monkeypatch):
     monkeypatch.setenv("QUESTDB_AUTO_FLUSH_MS", "250")
+    monkeypatch.setenv("QUESTDB_FLUSH_MODE", "interval")
     writer = QuestDBWriter(host="questdb", verbose=False)
     assert writer.conf == "ws::addr=questdb:9000;auto_flush_interval=250;"
     # an explicit argument wins over the environment
@@ -83,7 +84,7 @@ def test_auto_flush_interval_comes_from_the_environment(mock_connect, mock_sende
 
 
 def test_default_protocol_is_qwp_with_short_auto_flush(mock_connect, mock_sender):
-    writer = QuestDBWriter(host="questdb", verbose=False)
+    writer = QuestDBWriter(host="questdb", verbose=False, flush_mode="interval")
     assert writer.protocol == "ws"
     assert writer.conf == "ws::addr=questdb:9000;auto_flush_interval=25;"
     mock_connect.assert_called_once()
@@ -106,7 +107,9 @@ def test_env_var_selects_ilp_http(monkeypatch, mock_connect, mock_sender):
 
 def test_explicit_protocol_beats_env(monkeypatch, mock_connect):
     monkeypatch.setenv("QUESTDB_PROTOCOL", "http")
-    writer = QuestDBWriter(host="questdb", protocol="ws", auto_flush_interval_ms=10, verbose=False)
+    writer = QuestDBWriter(
+        host="questdb", protocol="ws", auto_flush_interval_ms=10, verbose=False, flush_mode="interval"
+    )
     assert writer.conf == "ws::addr=questdb:9000;auto_flush_interval=10;"
     writer.close()
 
@@ -459,7 +462,9 @@ def test_last_row_is_flushed_by_timer_even_if_no_row_follows(mock_connect):
     """The SDK checks its auto-flush interval only when a row is appended."""
     import asyncio
 
-    writer = QuestDBWriter(host="questdb", verbose=False, auto_flush_interval_ms=20)
+    writer = QuestDBWriter(
+        host="questdb", verbose=False, auto_flush_interval_ms=20, flush_mode="interval"
+    )
     sender = mock_connect.return_value.sender.return_value
 
     async def run():
@@ -476,7 +481,9 @@ def test_last_row_is_flushed_by_timer_even_if_no_row_follows(mock_connect):
 def test_burst_arms_a_single_flush_and_sync_callers_arm_none(mock_connect):
     import asyncio
 
-    writer = QuestDBWriter(host="questdb", verbose=False, auto_flush_interval_ms=20)
+    writer = QuestDBWriter(
+        host="questdb", verbose=False, auto_flush_interval_ms=20, flush_mode="interval"
+    )
     sender = mock_connect.return_value.sender.return_value
     writer.write_trade(_trade(id="sync"))  # no running loop: nothing armed
     assert writer._flush_armed is False
@@ -639,3 +646,155 @@ def test_seed_query_filters_venues_and_quotes():
     assert "exchange IN ('DERIBIT','O''KX')" in q
     assert "rn <= 20" in q and "LIMIT 500" in q and "dateadd('h', -6, now())" in q
     assert "exchange IN" not in seed_query(6, 500, None, 20)
+
+
+# ---------------------------------------------------------------------------
+# adaptive flush: leading edge after a quiet gap, then at most one flush per interval
+# ---------------------------------------------------------------------------
+
+
+class _FakeLoop:
+    """call_soon / call_later recorder driven by a fake clock."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.pending = []  # (due, seq, fn)
+        self._seq = 0
+
+    def call_soon(self, fn):
+        self.call_later(0, fn)
+
+    def call_later(self, delay, fn):
+        self._seq += 1
+        self.pending.append((self.now + delay, self._seq, fn))
+
+    def advance(self, to):
+        """Run due callbacks in order up to time `to`."""
+        while True:
+            due = sorted(p for p in self.pending if p[0] <= to)
+            if not due:
+                break
+            item = due[0]
+            self.pending.remove(item)
+            self.now = max(self.now, item[0])
+            item[2]()
+        self.now = to
+
+
+def _adaptive(mock_connect, monkeypatch, mode="adaptive", interval_ms=50):
+    import asyncio
+
+    writer = QuestDBWriter(
+        host="questdb", verbose=False, auto_flush_interval_ms=interval_ms, flush_mode=mode
+    )
+    loop = _FakeLoop()
+    writer._clock = lambda: loop.now
+    monkeypatch.setattr(asyncio, "get_running_loop", lambda: loop)
+    sender = mock_connect.return_value.sender.return_value
+    flushes = []
+    sender.flush.side_effect = lambda *a, **k: flushes.append(round(loop.now - 1000.0, 6))
+    return writer, loop, flushes
+
+
+def test_adaptive_disables_the_sdk_interval_and_interval_mode_keeps_it(mock_connect):
+    w = QuestDBWriter(host="questdb", verbose=False, flush_mode="adaptive")
+    assert w.conf == "ws::addr=questdb:9000;auto_flush_interval=off;"
+    w.close()
+    w = QuestDBWriter(host="questdb", verbose=False, flush_mode="interval")
+    assert w.conf == "ws::addr=questdb:9000;auto_flush_interval=25;"
+    w.close()
+
+
+def test_flush_mode_default_env_and_validation(mock_connect, monkeypatch):
+    monkeypatch.delenv("QUESTDB_FLUSH_MODE", raising=False)
+    assert QuestDBWriter(host="questdb", verbose=False).flush_mode == "adaptive"
+    monkeypatch.setenv("QUESTDB_FLUSH_MODE", "Interval")
+    assert QuestDBWriter(host="questdb", verbose=False).flush_mode == "interval"
+    monkeypatch.setenv("QUESTDB_FLUSH_MODE", "")
+    assert QuestDBWriter(host="questdb", verbose=False).flush_mode == "adaptive"
+    import pytest
+
+    with pytest.raises(ValueError):
+        QuestDBWriter(host="questdb", verbose=False, flush_mode="eager")
+
+
+def test_adaptive_isolated_row_is_flushed_immediately(mock_connect, monkeypatch):
+    w, loop, flushes = _adaptive(mock_connect, monkeypatch)
+    w.write_trade(_trade(id="a"))
+    loop.advance(loop.now + 0.0001)  # the next loop iteration, not the 50 ms interval
+    assert flushes == [0.0]
+    # a second isolated row after a quiet gap again goes at once
+    loop.advance(loop.now + 1.0)
+    w.write_trade(_trade(id="b"))
+    loop.advance(loop.now + 0.0001)
+    assert len(flushes) == 2
+    w.close()
+
+
+def test_adaptive_rows_of_one_tick_share_one_flush(mock_connect, monkeypatch):
+    w, loop, flushes = _adaptive(mock_connect, monkeypatch)
+    for i in range(5):
+        w.write_trade(_trade(id=f"t{i}"))
+    loop.advance(loop.now + 0.2)
+    assert flushes == [0.0]
+    w.close()
+
+
+def test_adaptive_burst_is_one_immediate_flush_then_one_per_interval(mock_connect, monkeypatch):
+    w, loop, flushes = _adaptive(mock_connect, monkeypatch)
+    t0 = loop.now
+    # a row every 5 ms for 300 ms
+    for k in range(60):
+        loop.advance(t0 + k * 0.005)
+        w.write_trade(_trade(id=f"r{k}"))
+    loop.advance(t0 + 1.0)
+    assert flushes[0] == 0.0
+    gaps = [b - a for a, b in zip(flushes, flushes[1:])]
+    assert all(g >= 0.05 - 1e-9 for g in gaps), gaps  # never faster than one per interval
+    assert all(g <= 0.05 + 0.005 + 1e-9 for g in gaps[:-1]), gaps  # and no longer wait than it
+    assert len(flushes) <= 1 + 300 // 50 + 1
+    w.close()
+
+
+def test_adaptive_trailing_row_is_flushed_at_last_flush_plus_interval(mock_connect, monkeypatch):
+    w, loop, flushes = _adaptive(mock_connect, monkeypatch)
+    w.write_trade(_trade(id="lead"))
+    loop.advance(loop.now + 0.01)  # leading flush at t=0
+    w.write_trade(_trade(id="trail"))  # 10 ms later: must wait until 50 ms after the last flush
+    loop.advance(loop.now + 0.039)
+    assert flushes == [0.0]
+    loop.advance(loop.now + 0.002)
+    assert flushes == [0.0, 0.05]
+    w.close()
+
+
+def test_adaptive_explicit_flush_counts_as_the_last_flush(mock_connect, monkeypatch):
+    w, loop, flushes = _adaptive(mock_connect, monkeypatch)
+    w.write_trade(_trade(id="x"))
+    w.flush()
+    loop.advance(loop.now + 0.001)
+    w.write_trade(_trade(id="y"))  # 1 ms after an explicit flush: not a leading edge
+    loop.advance(loop.now + 0.01)
+    assert len(flushes) == 2  # explicit + the timed one that was already armed for x
+    w.close()
+
+
+def test_interval_mode_waits_a_full_interval_even_after_a_quiet_gap(mock_connect, monkeypatch):
+    w, loop, flushes = _adaptive(mock_connect, monkeypatch, mode="interval")
+    loop.advance(loop.now + 10)
+    w.write_trade(_trade(id="a"))
+    loop.advance(loop.now + 0.049)
+    assert flushes == []
+    loop.advance(loop.now + 0.002)
+    assert flushes == [10.05]
+    w.close()
+
+
+def test_adaptive_calls_the_after_flush_hook(mock_connect, monkeypatch):
+    w, loop, flushes = _adaptive(mock_connect, monkeypatch)
+    acks = []
+    w.after_flush = lambda: acks.append(1)
+    w.write_trade(_trade(id="a"))
+    loop.advance(loop.now + 0.001)
+    assert acks == [1]
+    w.close()

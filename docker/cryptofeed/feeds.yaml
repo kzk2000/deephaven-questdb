@@ -7,6 +7,9 @@ defaults:
   books_writer: shared             # shared = orderbooks + bbo rows of every process through ONE
                                    # writer process (fewer, larger WAL commits); per_worker = own sender each
   flush_ms: 50                     # client flush = one WAL commit per worker and table
+  flush_mode: adaptive             # adaptive = a row after a quiet gap is sent at once, then at most one
+                                   # flush per flush_ms; interval = the old fixed flush_ms timer
+                                   # (env QUESTDB_FLUSH_MODE overrides)
   stats_seconds: 10
   max_symbols_per_connection: 100  # one websocket connection per venue/channel/chunk
   quotes: {conflate_ms: 0}         # 0 = every change (unchanged quotes are always skipped)
