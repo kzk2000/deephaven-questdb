@@ -1,4 +1,4 @@
-"""The shared QuestDB writer for `orderbooks` and `bbo` (feeds.yaml `books_writer: shared`).
+"""The shared QuestDB writer for `trades`, `orderbooks` and `bbo` (feeds.yaml `books_writer: shared`).
 
     python -m src.ingest.books_writer
 
@@ -7,6 +7,13 @@ and appends them to ONE QWP sender (store-and-forward spool, sender id `ingest-b
 producer's rows share the same flush and the same WAL commit. Reports its own rows/s,
 loop lag and rejections to `ingest_stats` as worker `<host>-books`, channels `orderbooks` / `bbo`.
 Started and restarted by the supervisor; producers buffer while it is down.
+
+Timestamps: the writer stamps every row of the three tables from ONE strictly increasing clock
+(QuestDBWriter._stamp, max(now_ns, previous + 1)) when it appends the row to its sender, so the
+table order is the append order and commits are append-only. The producer's receipt time travels
+in the frame and is stored untouched as `receipt_timestamp`. The trade-id replay guard lives here
+only (seeded for all exchanges at start): a venue replay or a producer resend after a lost
+connection is dropped before it gets a stamp (a second stamp would defeat the table's DEDUP).
 
 Delivery: each flush of the QuestDB sender is followed by one u64 acknowledgement per connection
 (frames received so far on it); a producer keeps a frame until it is acknowledged and sends the
@@ -34,6 +41,7 @@ class AckHub:
 
     def __init__(self):
         self.sinks = set()
+        self.failures = {}  # frame signature -> consecutive failed writes
 
     def ack_all(self):
         for s in list(self.sinks):
@@ -47,6 +55,7 @@ class Sink(asyncio.Protocol):
         self.parser = FrameParser()
         self.books = stats.channel("orderbooks")
         self.bbo = stats.channel("bbo")
+        self.trades = stats.channel("trades")
         self.transport = None
         self.applied = 0  # frames handled on this connection (the producer's numbering)
         self.acked = 0
@@ -65,23 +74,49 @@ class Sink(asyncio.Protocol):
             self.transport.write(_ACK.pack(self.applied))
             self.acked = self.applied
 
+    def _stat(self, kind):
+        return {"book": self.books, "bbo": self.bbo, "trade": self.trades}[kind]
+
     def data_received(self, data):
         frames, err = self.parser.feed_partial(data)
+        failed = False
         for kind, f in frames:
-            self.applied += 1
             if kind == "bad":  # undecodable body, framing intact: skip it
+                self.applied += 1
                 print(f"[books-writer] bad frame skipped: {f}", flush=True)
                 self.books.skipped += 1
                 continue
             try:
                 self._apply(kind, f)
-            except Exception as e:  # one bad row must not stop the stream
-                print(f"[books-writer] row failed: {e}", flush=True)
-                (self.books if kind == "book" else self.bbo).skipped += 1
-        if err is not None:
+            except (ValueError, TypeError, KeyError) as e:
+                # this row can never be written (bad value): skip it, do not resend it forever
+                self.applied += 1
+                print(f"[books-writer] row skipped: {e}", flush=True)
+                self._stat(kind).skipped += 1
+                continue
+            except Exception as e:
+                # the sender failed: this frame is NOT acknowledged. Close the connection after
+                # acknowledging the frames before it; the producer resends from this one (the
+                # frames after it in this chunk were not applied either)
+                # A frame that keeps failing (3 times, across reconnects) is a poison row:
+                # skipped, so it cannot loop forever.
+                sig = (kind, f.get("exchange"), f.get("symbol"), f.get("receipt"))
+                n = self.hub.failures[sig] = self.hub.failures.get(sig, 0) + 1
+                if n >= 3:
+                    self.hub.failures.pop(sig, None)
+                    self.applied += 1
+                    print(f"[books-writer] row skipped after {n} failures: {e}", flush=True)
+                    self._stat(kind).skipped += 1
+                    continue
+                print(f"[books-writer] write failed, closing connection: {e}", flush=True)
+                failed = True
+                break
+            self.applied += 1
+        if err is not None or failed:
             # the frames before the broken one were applied: flush and ack them first, so the
             # producer does not send them again, then drop the connection
-            print(f"[books-writer] bad stream, closing connection: {err}", flush=True)
+            if err is not None:
+                print(f"[books-writer] bad stream, closing connection: {err}", flush=True)
             flush = getattr(self.writer, "flush", None)
             if flush is not None:
                 try:
@@ -94,11 +129,17 @@ class Sink(asyncio.Protocol):
 
     def _apply(self, kind, f):
         w = self.writer
-        st = self.books if kind == "book" else self.bbo
+        st = self._stat(kind)
         st.msgs += 1
         if f["exchange_ts"]:
             st.delay(f["receipt"] - f["exchange_ts"])
-        if kind == "book":
+        if kind == "trade":
+            ok = w.write_trade_row(
+                f["exchange"], f["symbol"], f["side"], f["price"], f["size"], f["trade_id"],
+                f["exchange_ts"], f["receipt"], f["size_native"], f["contract_size"],
+                f["notional_usd"], f["size_unit"], f["contract_type"],
+            )  # fmt: skip
+        elif kind == "book":
             ok = w.write_orderbook_arrays(
                 f["exchange"], f["symbol"], f["bids"], f["asks"], f["receipt"], f["exchange_ts"]
             )
@@ -120,6 +161,8 @@ async def amain(path):
     writer = QuestDBWriter(sender_id="ingest-books")
     hub = AckHub()
     writer.after_flush = hub.ack_all  # rows are in the sender: acknowledge them
+    # the only replay guard of trades: every exchange, before the first frame is stamped
+    print(f"[{name}] seeded {writer.seed_seen_trades()} recent trade ids", flush=True)
     stats = Stats(name, "all", 0, writer, interval=float(os.environ.get("STATS_SECONDS", 10)))
     loop = asyncio.get_running_loop()
     tmp = f"{path}.{os.getpid()}"

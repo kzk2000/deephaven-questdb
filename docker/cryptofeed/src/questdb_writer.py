@@ -130,13 +130,15 @@ class QuestDBWriter:
             trades_table: Destination table for trades (default: 'trades')
             orderbooks_table: Destination table for orderbooks (default: 'orderbooks')
             bbo_table: Destination table for 1-level top-of-book rows (default: 'bbo')
-            server_timestamps: let QuestDB assign the designated timestamp of orderbooks and bbo
-                rows when they arrive (QWP ``at=ServerTimestamp``; the client's receipt time is
-                kept in ``receipt_timestamp``). Several writers then append in (nearly) time
-                order instead of each committing its own, interleaved client clock, which
-                avoids an out-of-order merge per commit. Defaults to the QUESTDB_SERVER_TS
-                environment variable, then True. Not used for trades: their DEDUP keys include
-                the timestamp.
+            server_timestamps: opt-in: let QuestDB assign the designated timestamp of orderbooks
+                and bbo rows (QWP ``at=ServerTimestamp``). Default False (env QUESTDB_SERVER_TS,
+                "1" = on): this writer stamps every row of trades, orderbooks and bbo itself
+                from one strictly increasing clock (``_stamp``: max(now_ns, previous + 1)), so
+                a single sender appends in timestamp order, as the server stamp did, and trades
+                (whose DEDUP keys include the timestamp) can use the same logic. The client's
+                receipt time is kept in ``receipt_timestamp`` on all three tables. Only the
+                rows of ONE process are ordered: with several writers (books_writer: per_worker)
+                their clocks interleave and commits are out of order again.
         """
         host = host or default_host()
         protocol = protocol or os.environ.get("QUESTDB_PROTOCOL") or DEFAULT_PROTOCOL
@@ -157,8 +159,10 @@ class QuestDBWriter:
         self.orderbooks_table = orderbooks_table
         self.bbo_table = bbo_table
         if server_timestamps is None:
-            server_timestamps = os.environ.get("QUESTDB_SERVER_TS", "1").lower() not in FALSE_VALUES
+            server_timestamps = os.environ.get("QUESTDB_SERVER_TS", "0").lower() not in FALSE_VALUES
         self.server_timestamps = bool(server_timestamps)
+        self._time_ns = time.time_ns  # replaced in tests
+        self._last_stamp = 0
         # unique suffix for trades that arrive without an id (see write_trade)
         self._synthetic_ids = itertools.count(1)
         # (exchange, symbol, trade_id) of recent trades: a replay gets a fresh receipt
@@ -227,6 +231,15 @@ class QuestDBWriter:
         not as exceptions from row())."""
         return self._rejections[0]
 
+    def _stamp(self):
+        """The designated timestamp of the next row: max(now_ns, previous + 1), one counter for
+        every table, so rows of this writer are strictly increasing in append order."""
+        ns = self._time_ns()
+        if ns <= self._last_stamp:
+            ns = self._last_stamp + 1
+        self._last_stamp = ns
+        return ns
+
     def _arm_flush(self):
         """Publish buffered rows within the flush interval even if no further row arrives.
 
@@ -268,42 +281,72 @@ class QuestDBWriter:
     # =========================================================================
 
     def _claim_trade_id(self, exchange, symbol, trade_id):
-        """The id to store for a trade, or None for a replay (counted in replays_skipped).
+        """The id to store for a trade, or None for a replay (counted in replays_skipped); the
+        id is marked seen at once. Writers that can fail after the claim use `_peek_trade_id`
+        and `_mark_seen` instead (the id is only remembered once the row is in the sender)."""
+        tid, key = self._peek_trade_id(exchange, symbol, trade_id)
+        if tid is not None:
+            self._mark_seen(key)
+        return tid
+
+    def _peek_trade_id(self, exchange, symbol, trade_id):
+        """(id to store, seen-key) or (None, None) for a replay (counted in replays_skipped).
 
         trades is deduplicated on (timestamp, exchange, symbol, trade_id) and a NULL id would
         collapse distinct trades that share a timestamp, so a trade without an id gets a unique
-        `rx-` one (not idempotent on replay, but nothing is lost). Otherwise: the exchange
-        re-sends its last trade on (re)subscribe and the client may redeliver after a reconnect;
-        the designated timestamp is the receipt time, so a replay would be a new row to the
-        table's DEDUP and is recognised here by (exchange, symbol, id) instead."""
+        `rx-` one (key None: not idempotent on replay, but nothing is lost). Otherwise: the
+        exchange re-sends its last trade on (re)subscribe and a producer may redeliver after a
+        lost connection; every row gets a fresh designated timestamp, so a replay would be a
+        new row to the table's DEDUP and is recognised here by (exchange, symbol, id)."""
         if trade_id is None or trade_id == "":
-            return f"rx-{time.time_ns()}-{next(self._synthetic_ids)}"
+            return f"rx-{self._time_ns()}-{next(self._synthetic_ids)}", None
         trade_id = str(trade_id)
         key = (exchange, symbol, trade_id)
-        seen = self._seen_trades
-        if key in seen:
+        if key in self._seen_trades:
             self.replays_skipped += 1
-            return None
+            return None, None
+        return trade_id, key
+
+    def _mark_seen(self, key):
+        if key is None:
+            return
+        seen = self._seen_trades
         seen[key] = None
         if len(seen) > self._seen_capacity:
             seen.popitem(last=False)
-        return trade_id
 
-    def write_trade_fields(
-        self, exchange, symbol, side, price, size, trade_id, timestamp, receipt_timestamp
+    def write_trade_row(
+        self,
+        exchange,
+        symbol,
+        side,
+        price,
+        size,
+        trade_id,
+        timestamp,
+        receipt_timestamp,
+        size_native=None,
+        contract_size=None,
+        notional_usd=None,
+        size_unit=None,
+        contract_type=None,
     ):
-        """Hot path for plain spot/perp trades (no dict, no contract extras). price/size: floats;
-        timestamp/receipt_timestamp: epoch seconds (exchange time may be None). False = skipped."""
-        trade_id = self._claim_trade_id(exchange, symbol, trade_id)
+        """The one trade row writer. price/size/...: floats; timestamp (exchange time, may be
+        None) and receipt_timestamp: epoch seconds. Defaults give a plain spot trade. Returns
+        False for a replay (dropped). Raises when the sender rejects the row; the id is then NOT
+        remembered (it was only claimed, not stored)."""
+        trade_id, key = self._peek_trade_id(exchange, symbol, trade_id)
         if trade_id is None:
             return False
+        receipt = receipt_timestamp or timestamp or time.time()
         columns = {
             "price": price,
             "size": size,
             "trade_id": trade_id,
-            "size_native": size,
-            "contract_size": 1.0,
-            "notional_usd": price * size,
+            "size_native": float(size if size_native is None else size_native),
+            "contract_size": float(contract_size or 1.0),
+            "notional_usd": float(price * size if notional_usd is None else notional_usd),
+            "receipt_timestamp": _ns(receipt),
         }
         if timestamp:
             columns["exchange_timestamp"] = _ns(timestamp)
@@ -313,14 +356,24 @@ class QuestDBWriter:
                 "exchange": exchange,
                 "symbol": symbol,
                 "side": side,
-                "size_unit": "BASE",
-                "contract_type": "spot",
+                "size_unit": size_unit or "BASE",
+                "contract_type": contract_type or "spot",
             },
             columns=columns,
-            at=_ns(receipt_timestamp or timestamp or time.time()),
+            at=TimestampNanos(self._stamp()),
         )
+        self._mark_seen(key)
         self._arm_flush()
         return True
+
+    def write_trade_fields(
+        self, exchange, symbol, side, price, size, trade_id, timestamp, receipt_timestamp
+    ):
+        """Hot path for plain spot/perp trades (no dict, no contract extras). price/size: floats;
+        timestamp/receipt_timestamp: epoch seconds (exchange time may be None). False = skipped."""
+        return self.write_trade_row(
+            exchange, symbol, side, price, size, trade_id, timestamp, receipt_timestamp
+        )
 
     def write_quote(
         self,
@@ -344,73 +397,41 @@ class QuestDBWriter:
         Write trade data to QuestDB via the SDK sender (QWP by default)
 
         Args:
-            data: Trade data dict with keys: exchange, symbol, side, price, size, timestamp, etc.
+            data: Trade data dict with keys: exchange, symbol, side, price, amount, id,
+                timestamp, receipt_timestamp and optionally the contract columns (perps.py:
+                `amount` is already base coin and size_native / contract_size / notional_usd /
+                size_unit / contract_type describe the venue's number).
         """
         try:
-            # Extract data
-            exchange = data["exchange"]
-            symbol = data["symbol"]
-            side = data["side"]
-            price = data["price"]
-            size = data["amount"]
-            trade_id = self._claim_trade_id(exchange, symbol, data.get("id"))
-            if trade_id is None:
-                return
-            timestamp = data.get("timestamp")
-            receipt_timestamp = data.get("receipt_timestamp") or timestamp
-            if not receipt_timestamp:
-                receipt_timestamp = time.time()
-
-            # The designated timestamp is when we received the trade: rows then commit in
-            # (nearly) timestamp order, so a reader can publish a prefix of the table
-            # almost immediately. The exchange's own time is kept as exchange_timestamp.
-            ts_nanos = _ns(receipt_timestamp)
-
-            symbols = {
-                "exchange": exchange,
-                "symbol": symbol,
-                "side": side,
-            }
-            columns = {
-                "price": price,
-                "size": size,
-                "trade_id": trade_id,
-            }
-            if timestamp:
-                columns["exchange_timestamp"] = _ns(timestamp)
-            # Contract columns. Derivative feeds pass their own (see perps.py: `size` is already
-            # base coin and size_native / contract_size / notional_usd describe the venue's
-            # number). Spot rows get the identity values so notional and volume queries work
-            # across every row without special cases.
-            size_native = data.get("size_native")
-            columns["size_native"] = float(size if size_native is None else size_native)
-            columns["contract_size"] = float(data.get("contract_size") or 1.0)
-            notional = data.get("notional_usd")
-            columns["notional_usd"] = float(price * size if notional is None else notional)
-            symbols["size_unit"] = data.get("size_unit") or "BASE"
-            symbols["contract_type"] = data.get("contract_type") or "spot"
-
-            # Send via SDK (sender always exists from __init__)
-            self._sender.row(
-                self.trades_table,
-                symbols=symbols,
-                columns=columns,
-                at=ts_nanos,
+            return self.write_trade_row(
+                data["exchange"],
+                data["symbol"],
+                data["side"],
+                data["price"],
+                data["amount"],
+                data.get("id"),
+                data.get("timestamp"),
+                data.get("receipt_timestamp") or data.get("timestamp"),
+                size_native=data.get("size_native"),
+                contract_size=data.get("contract_size"),
+                notional_usd=data.get("notional_usd"),
+                size_unit=data.get("size_unit"),
+                contract_type=data.get("contract_type"),
             )
-            self._arm_flush()
-
         except Exception as e:
             print(f"Error writing trade to QuestDB: {e}")
+            return False
 
     # =========================================================================
     # Orderbook Method (using SDK with 2D numpy arrays)
     # =========================================================================
 
     def _book_timestamp(self, receipt):
-        """`at` for an orderbooks / bbo row: the server's arrival time, or the receipt time."""
+        """`at` for an orderbooks / bbo row: this writer's strictly increasing stamp, or (opt-in)
+        the server's arrival time."""
         if self.server_timestamps:
             return ServerTimestamp
-        return _ns(receipt)
+        return TimestampNanos(self._stamp())
 
     def write_bbo(
         self,

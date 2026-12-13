@@ -287,18 +287,20 @@ def test_orderbook_symbol_override(mock_connect):
     writer.close()
 
 
-def test_trade_is_stamped_with_receipt_time_and_keeps_exchange_time(mock_connect):
+def test_trade_is_stamped_by_the_writer_and_keeps_receipt_and_exchange_time(mock_connect):
     writer = QuestDBWriter(host="questdb", verbose=False)
     writer.write_trade(
         _trade(id="t1", timestamp=1_700_000_000.5, receipt_timestamp=1_700_000_000.75)
     )
     row = _last_row(mock_connect)
-    assert row["at"].value // 1000 == 1_700_000_000_750_000  # designated: receipt time
+    # designated: the writer's stamp (now), the receipt time is its own column
+    assert abs(row["at"].value - time.time_ns()) < 5_000_000_000
+    assert row["columns"]["receipt_timestamp"].value // 1000 == 1_700_000_000_750_000
     assert row["columns"]["exchange_timestamp"].value // 1000 == 1_700_000_000_500_000
-    # a feed without its own time still gets a row, stamped with the receipt time
+    # a feed without its own time still gets a row
     writer.write_trade(_trade(id="t2", timestamp=None, receipt_timestamp=1_700_000_001.0))
     row = _last_row(mock_connect)
-    assert row["at"].value // 1000 == 1_700_000_001_000_000
+    assert row["columns"]["receipt_timestamp"].value // 1000 == 1_700_000_001_000_000
     assert "exchange_timestamp" not in row["columns"]
     writer.close()
 
@@ -403,38 +405,70 @@ def _book():
     )
 
 
-def test_orderbook_gets_a_server_timestamp_and_keeps_receipt_and_exchange_time(mock_connect):
+def test_orderbook_gets_a_writer_stamp_and_keeps_receipt_and_exchange_time(mock_connect):
     from questdb import ServerTimestamp
 
     writer = QuestDBWriter(host="questdb", verbose=False)
     assert writer.write_orderbook(_book(), 1_700_000_000.9, depth=5)
     row = _last_row(mock_connect)
-    assert row["at"] is ServerTimestamp  # QuestDB stamps the row on arrival
+    assert row["at"] is not ServerTimestamp  # the writer stamps (QUESTDB_SERVER_TS=1 opts out)
+    assert abs(row["at"].value - time.time_ns()) < 5_000_000_000
     assert row["columns"]["receipt_timestamp"].value // 1000 == 1_700_000_000_900_000
     assert row["columns"]["exchange_timestamp"].value // 1000 == 1_700_000_000_500_000
     writer.close()
 
 
-def test_orderbook_client_timestamp_when_server_timestamps_are_off(mock_connect, monkeypatch):
-    writer = QuestDBWriter(host="questdb", verbose=False, server_timestamps=False)
-    assert writer.write_orderbook(_book(), 1_700_000_000.9, depth=5)
-    row = _last_row(mock_connect)
-    assert row["at"].value // 1000 == 1_700_000_000_900_000
-    writer.close()
-    monkeypatch.setenv("QUESTDB_SERVER_TS", "0")
-    assert QuestDBWriter(host="questdb", verbose=False).server_timestamps is False
-
-
-def test_trades_keep_client_receipt_timestamps(mock_connect):
+def test_orderbook_server_timestamp_is_an_explicit_opt_in(mock_connect, monkeypatch):
     from questdb import ServerTimestamp
 
-    writer = QuestDBWriter(host="questdb", verbose=False)
+    writer = QuestDBWriter(host="questdb", verbose=False, server_timestamps=True)
+    assert writer.write_orderbook(_book(), 1_700_000_000.9, depth=5)
+    assert _last_row(mock_connect)["at"] is ServerTimestamp
+    writer.close()
+    assert QuestDBWriter(host="questdb", verbose=False).server_timestamps is False
+    monkeypatch.setenv("QUESTDB_SERVER_TS", "1")
+    assert QuestDBWriter(host="questdb", verbose=False).server_timestamps is True
+
+
+def test_trades_never_use_the_server_timestamp(mock_connect):
+    from questdb import ServerTimestamp
+
+    writer = QuestDBWriter(host="questdb", verbose=False, server_timestamps=True)
     writer.write_trade(_trade(id="x1", receipt_timestamp=1_700_000_000.75))
     assert _last_row(mock_connect)["at"] is not ServerTimestamp  # DEDUP keys on timestamp
     writer.close()
 
 
-def test_bbo_row_goes_to_the_bbo_table_with_a_server_timestamp(mock_connect):
+def test_stamps_are_strictly_increasing_across_all_three_tables(mock_connect):
+    """One counter: even with a frozen (or backwards) clock, every row gets a larger stamp."""
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    times = iter([1000, 1000, 1000, 900, 5000, 5000])
+    writer._time_ns = lambda: next(times)
+    writer.write_trade_fields("KRAKEN", "BTC-USD", "buy", 1.0, 1.0, "a", None, 1.7e9)
+    writer.write_bbo("KRAKEN", "BTC-USD", 1.0, 1.0, 2.0, 1.0, None, 1.7e9)
+    writer.write_orderbook_arrays("KRAKEN", "BTC-USD", [[1.0], [1.0]], [[2.0], [1.0]], 1.7e9)
+    writer.write_trade_fields("KRAKEN", "BTC-USD", "buy", 1.0, 1.0, "b", None, 1.7e9)
+    writer.write_bbo("KRAKEN", "BTC-USD", 1.0, 1.0, 2.0, 1.0, None, 1.7e9)
+    rows = mock_connect.return_value.sender.return_value.row.call_args_list
+    stamps = [c.kwargs["at"].value for c in rows]
+    assert stamps == [1000, 1001, 1002, 1003, 5000]
+    writer.close()
+
+
+def test_a_failed_row_does_not_mark_the_trade_id_seen(mock_connect):
+    """Audit L1: the id is remembered only once the sender accepted the row."""
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    sender = mock_connect.return_value.sender.return_value
+    sender.row.side_effect = [RuntimeError("boom"), None]
+    assert writer.write_trade(_trade(id="f1")) is False  # logged, not raised
+    assert writer.write_trade(_trade(id="f1")) is True  # the retry is not taken for a replay
+    assert writer.replays_skipped == 0
+    assert writer.write_trade(_trade(id="f1")) is False  # now it is one
+    assert writer.replays_skipped == 1
+    writer.close()
+
+
+def test_bbo_row_goes_to_the_bbo_table_with_a_writer_stamp(mock_connect):
     from questdb import ServerTimestamp
 
     writer = QuestDBWriter(host="questdb", verbose=False)
@@ -444,7 +478,7 @@ def test_bbo_row_goes_to_the_bbo_table_with_a_server_timestamp(mock_connect):
     row = _last_row(mock_connect)
     call = mock_connect.return_value.sender.return_value.row.call_args
     assert call.args[0] == "bbo"
-    assert row["at"] is ServerTimestamp
+    assert row["at"] is not ServerTimestamp
     assert row["symbols"] == {"exchange": "HYPERLIQUID", "symbol": "BTC-USDC-PERP"}
     cols = row["columns"]
     assert (cols["bid"], cols["bid_size"], cols["ask"], cols["ask_size"]) == (
@@ -498,7 +532,7 @@ def test_burst_arms_a_single_flush_and_sync_callers_arm_none(mock_connect):
     writer.close()
 
 
-def test_spot_quote_lands_in_bbo_with_server_and_receipt_timestamp(mock_connect):
+def test_spot_quote_lands_in_bbo_with_writer_stamp_and_receipt_timestamp(mock_connect):
     from questdb import ServerTimestamp
 
     writer = QuestDBWriter(host="questdb", verbose=False)
@@ -508,7 +542,7 @@ def test_spot_quote_lands_in_bbo_with_server_and_receipt_timestamp(mock_connect)
     row = _last_row(mock_connect)
     call = mock_connect.return_value.sender.return_value.row.call_args
     assert call.args[0] == "bbo"
-    assert row["at"] is ServerTimestamp
+    assert row["at"] is not ServerTimestamp
     assert row["symbols"] == {"exchange": "COINBASE", "symbol": "BTC-USD"}
     cols = row["columns"]
     assert (cols["bid"], cols["bid_size"], cols["ask"]) == (100.0, 0.5, 101.0)
@@ -517,12 +551,12 @@ def test_spot_quote_lands_in_bbo_with_server_and_receipt_timestamp(mock_connect)
     writer.close()
 
 
-def test_spot_quote_without_server_timestamps_uses_receipt_time(mock_connect):
+def test_spot_quote_with_server_timestamps_opt_in(mock_connect):
     from questdb import ServerTimestamp
 
-    writer = QuestDBWriter(host="questdb", verbose=False, server_timestamps=False)
+    writer = QuestDBWriter(host="questdb", verbose=False, server_timestamps=True)
     writer.write_quote("KRAKEN", "BTC-USD", 1.0, 1.0, 2.0, 1.0, None, 1_700_000_000.9)
-    assert _last_row(mock_connect)["at"] is not ServerTimestamp
+    assert _last_row(mock_connect)["at"] is ServerTimestamp
     writer.close()
 
 
@@ -548,7 +582,8 @@ def test_trade_fast_path_and_dict_path_write_the_same_row(mock_connect):
     )
     b = _last_row(mock_connect)
     assert repr(sorted(a["columns"].items())) == repr(sorted(b["columns"].items()))
-    assert a["symbols"] == b["symbols"] and repr(a["at"]) == repr(b["at"])
+    assert a["symbols"] == b["symbols"]
+    assert b["at"].value > a["at"].value  # each row gets the next stamp
     assert a["columns"]["notional_usd"] == 3000.0 == a["columns"]["price"] * a["columns"]["size"]
     assert a["columns"]["trade_id"] == "42"
     assert a["symbols"]["size_unit"] == "BASE" and a["symbols"]["contract_type"] == "spot"
@@ -596,7 +631,7 @@ def test_derivative_trade_keeps_the_venues_own_size_and_notional(mock_connect):
     writer.close()
 
 
-def test_orderbook_arrays_row_has_server_stamp_and_receipt(mock_connect):
+def test_orderbook_arrays_row_has_writer_stamp_and_receipt(mock_connect):
     import numpy as np
     from questdb import ServerTimestamp
 
@@ -604,7 +639,7 @@ def test_orderbook_arrays_row_has_server_stamp_and_receipt(mock_connect):
     bids = np.array([[1.0, 0.5], [2.0, 3.0]])
     writer.write_orderbook_arrays("KRAKEN", "BTC-USD", bids, bids, 1.7e9, 1.7e9 - 1)
     row = _last_row(mock_connect)
-    assert row["at"] is ServerTimestamp
+    assert row["at"] is not ServerTimestamp
     assert set(row["columns"]) == {"bids", "asks", "receipt_timestamp", "exchange_timestamp"}
     assert row["symbols"] == {"exchange": "KRAKEN", "symbol": "BTC-USD"}
     writer.write_orderbook_arrays("KRAKEN", "BTC-USD", bids, bids, 1.7e9)

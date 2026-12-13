@@ -1,4 +1,5 @@
-"""Local channel that funnels every `orderbooks` and `bbo` row into one QuestDB writer process.
+"""Local channel that funnels every `trades`, `orderbooks` and `bbo` row into one QuestDB writer
+process, which stamps them from one strictly increasing clock.
 
 Why: each ingest process (spot workers, perps) has its own QWP sender flushing every
 `flush_ms`, and every flush is one WAL commit per table. With N writers the orderbooks table
@@ -13,6 +14,11 @@ Wire format (Unix stream socket, little endian), one frame per row:
               sizes), asks float64[2*n_asks]
     bbo  (2): f64 receipt, f64 exchange_ts (NaN = none), f64 bid, f64 ask, f64 bid_size,
               f64 ask_size (NaN = none), u16 len(exchange), u16 len(symbol), exchange, symbol
+
+    trade (3): f64 receipt, f64 exchange_ts (NaN = none), f64 price, f64 size, f64 size_native,
+              f64 contract_size, f64 notional_usd (NaN = none for the last three), u16 lengths of
+              exchange, symbol, side, trade_id, size_unit, contract_type, then those six strings
+              (an empty trade_id = the venue gave none)
 
 Arrays travel as raw bytes: no pickling and no per-level Python work on the writer side.
 
@@ -46,11 +52,13 @@ import numpy as np
 
 KIND_BOOK = 1
 KIND_BBO = 2
+KIND_TRADE = 3
 NAN = float("nan")
 
 _LEN = struct.Struct("<I")
 _BOOK = struct.Struct("<ddHHHH")
 _BBO = struct.Struct("<ddddddHH")
+_TRADE = struct.Struct("<dddddddHHHHHH")
 MAX_FRAME = 8 * 1024 * 1024
 DEFAULT_SOCKET = "/tmp/qdb-books.sock"
 
@@ -111,9 +119,71 @@ def encode_bbo(exchange, symbol, bid, bid_size, ask, ask_size, exchange_ts, rece
     return _LEN.pack(len(body)) + body
 
 
+def encode_trade(
+    exchange,
+    symbol,
+    side,
+    price,
+    size,
+    trade_id,
+    exchange_ts,
+    receipt,
+    size_native=None,
+    contract_size=None,
+    notional_usd=None,
+    size_unit=None,
+    contract_type=None,
+):
+    """One trades row (same arguments as QuestDBWriter.write_trade_row)."""
+    parts = [
+        str(x or "").encode()
+        for x in (exchange, symbol, side, trade_id, size_unit, contract_type)
+    ]
+    body = b"".join(
+        (
+            bytes((KIND_TRADE,)),
+            _TRADE.pack(
+                float(receipt),
+                _none_nan(exchange_ts),
+                float(price),
+                float(size),
+                _none_nan(size_native),
+                _none_nan(contract_size),
+                _none_nan(notional_usd),
+                *(len(x) for x in parts),
+            ),
+            *parts,
+        )
+    )
+    return _LEN.pack(len(body)) + body
+
+
 def decode(body):
-    """Frame body (after the length) -> ("book", dict) or ("bbo", dict)."""
+    """Frame body (after the length) -> ("book" | "bbo" | "trade", dict)."""
     kind = body[0]
+    if kind == KIND_TRADE:
+        receipt, ets, price, size, nat, csz, notl, *lens = _TRADE.unpack_from(body, 1)
+        o = 1 + _TRADE.size
+        strs = []
+        for n in lens:
+            strs.append(bytes(body[o : o + n]).decode())
+            o += n
+        ex, sy, side, tid, unit, ctype = strs
+        return "trade", {
+            "exchange": ex,
+            "symbol": sy,
+            "side": side,
+            "price": price,
+            "size": size,
+            "trade_id": tid or None,
+            "exchange_ts": _nan_none(ets),
+            "receipt": receipt,
+            "size_native": _nan_none(nat),
+            "contract_size": _nan_none(csz),
+            "notional_usd": _nan_none(notl),
+            "size_unit": unit or None,
+            "contract_type": ctype or None,
+        }
     if kind == KIND_BOOK:
         receipt, ets, le, ls, nb, na = _BOOK.unpack_from(body, 1)
         o = 1 + _BOOK.size
@@ -240,6 +310,9 @@ class BooksClient:
         self._enqueue(
             encode_bbo(exchange, symbol, bid, bid_size, ask, ask_size, exchange_ts, receipt)
         )
+
+    def send_trade(self, *args, **kwargs):
+        self._enqueue(encode_trade(*args, **kwargs))
 
     def close(self, drain_s=2.0):
         """Deliver the backlog and wait for the writer's acks (blocking up to drain_s), then
@@ -428,9 +501,9 @@ class BooksClient:
 
 
 class RoutedWriter:
-    """A QuestDBWriter whose orderbooks and bbo rows go through the books channel.
+    """A QuestDBWriter whose trades, orderbooks and bbo rows go through the books channel.
 
-    Everything else (trades, ingest_stats, liquidity rows, SQL) is the wrapped writer's own.
+    Everything else (ingest_stats, liquidity rows, SQL) is the wrapped writer's own.
     Drop-in for the handlers and the perps callbacks: same method names and arguments."""
 
     def __init__(self, writer, client):
@@ -472,6 +545,51 @@ class RoutedWriter:
     def write_quote(self, *args):
         self.write_bbo(*args)
 
+    # Trades: no producer-side replay guard. The writer owns the only guard (seeded for every
+    # exchange, see books_writer): a second, partial one here would not catch what matters (a
+    # resend after a lost writer connection) and costs a dict lookup per trade. A replayed
+    # frame is cheap and the writer counts it as `skipped`.
+    def write_trade_fields(
+        self, exchange, symbol, side, price, size, trade_id, timestamp, receipt_timestamp
+    ):
+        self.books_client.send_trade(
+            exchange,
+            symbol,
+            side,
+            price,
+            size,
+            trade_id,
+            timestamp,
+            receipt_timestamp or timestamp or time.time(),
+        )
+        return True
+
+    def write_trade(self, data):
+        try:
+            self.books_client.send_trade(
+                data["exchange"],
+                data["symbol"],
+                data["side"],
+                data["price"],
+                data["amount"],
+                data.get("id"),
+                data.get("timestamp"),
+                data.get("receipt_timestamp") or data.get("timestamp") or time.time(),
+                size_native=data.get("size_native"),
+                contract_size=data.get("contract_size"),
+                notional_usd=data.get("notional_usd"),
+                size_unit=data.get("size_unit"),
+                contract_type=data.get("contract_type"),
+            )
+            return True
+        except Exception as e:
+            print(f"Error routing trade: {e}")
+            return False
+
+    def seed_seen_trades(self, *args, **kwargs):
+        """The writer seeds the guard; nothing to load here."""
+        return 0
+
     def close(self):
         self.books_client.close()
         self._w.close()
@@ -482,5 +600,5 @@ def route_books(writer, label="producer"):
     (BOOKS_SOCKET set by the supervisor for `books_writer: shared`)."""
     if not os.environ.get("BOOKS_SOCKET"):
         return writer
-    print(f"[{label}] orderbooks and bbo rows go to the shared writer", flush=True)
+    print(f"[{label}] trades, orderbooks and bbo rows go to the shared writer", flush=True)
     return RoutedWriter(writer, BooksClient(label=label))

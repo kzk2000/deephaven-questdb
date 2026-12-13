@@ -32,8 +32,10 @@ TRADES_EXTRA_COLUMNS = (
     ("contract_size", "DOUBLE"),
     ("contract_type", "SYMBOL CAPACITY 16 CACHE"),
     ("notional_usd", "DOUBLE"),
-    # the designated `timestamp` is when we received the row; this is the venue's own time
+    # the designated `timestamp` is the shared writer's stamp (commit order); these are the
+    # venue's own time and the time cryptofeed received the row (see INGEST.md, "which timestamp")
     ("exchange_timestamp", "TIMESTAMP_NS"),
+    ("receipt_timestamp", "TIMESTAMP_NS"),
 )
 
 
@@ -257,7 +259,8 @@ def ensure_trades_table(host, http_port, table="trades"):
             contract_size DOUBLE,
             contract_type SYMBOL CAPACITY 16 CACHE,
             notional_usd DOUBLE,
-            exchange_timestamp TIMESTAMP_NS
+            exchange_timestamp TIMESTAMP_NS,
+            receipt_timestamp TIMESTAMP_NS
         ) TIMESTAMP(timestamp) PARTITION BY HOUR TTL {RETENTION} WAL
     """
     result = execute_sql(host, http_port, ddl)
@@ -287,9 +290,9 @@ def ensure_trades_table(host, http_port, table="trades"):
         )
 
 
-# orderbooks and bbo: the designated `timestamp` is assigned by QuestDB when the row arrives
-# (QWP at=ServerTimestamp), so every writer appends in time order and a commit rarely needs an
-# out-of-order merge. The cryptofeed process's own receipt time is kept in `receipt_timestamp`.
+# trades, orderbooks and bbo: the designated `timestamp` is the shared writer's strictly
+# increasing stamp (QuestDBWriter._stamp), so one sender appends in time order and a commit rarely
+# needs an out-of-order merge. The cryptofeed process's receipt time is `receipt_timestamp`.
 ORDERBOOKS_EXTRA_COLUMNS = (
     ("exchange_timestamp", "TIMESTAMP_NS"),
     ("receipt_timestamp", "TIMESTAMP_NS"),
