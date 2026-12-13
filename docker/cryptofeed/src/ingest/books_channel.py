@@ -136,8 +136,7 @@ def encode_trade(
 ):
     """One trades row (same arguments as QuestDBWriter.write_trade_row)."""
     parts = [
-        str(x or "").encode()
-        for x in (exchange, symbol, side, trade_id, size_unit, contract_type)
+        str(x or "").encode() for x in (exchange, symbol, side, trade_id, size_unit, contract_type)
     ]
     body = b"".join(
         (

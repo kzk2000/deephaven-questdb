@@ -93,10 +93,10 @@ class QuestDBWriter:
     def __init__(
         self,
         host=None,
-        ilp_port=9000,
+        ilp_port=None,
         protocol=None,
         verbose=True,
-        http_port=9000,
+        http_port=None,
         trades_table="trades",
         orderbooks_table="orderbooks",
         auto_flush_interval_ms=None,
@@ -146,11 +146,14 @@ class QuestDBWriter:
             auto_flush_interval_ms = float(
                 os.environ.get("QUESTDB_AUTO_FLUSH_MS") or DEFAULT_AUTO_FLUSH_INTERVAL_MS
             )
-        flush_mode = (flush_mode or os.environ.get("QUESTDB_FLUSH_MODE") or DEFAULT_FLUSH_MODE)
+        flush_mode = flush_mode or os.environ.get("QUESTDB_FLUSH_MODE") or DEFAULT_FLUSH_MODE
         flush_mode = flush_mode.lower()
         if flush_mode not in FLUSH_MODES:
             raise ValueError(f"flush_mode must be one of {FLUSH_MODES}, got {flush_mode!r}")
         self.flush_mode = flush_mode
+        # QUESTDB_PORT: QuestDB's REST / QWP port (default 9000), for a QuestDB on other ports
+        ilp_port = int(ilp_port or os.environ.get("QUESTDB_PORT") or 9000)
+        http_port = int(http_port or os.environ.get("QUESTDB_PORT") or 9000)
         self.host = host
         self.ilp_port = ilp_port
         self.protocol = protocol

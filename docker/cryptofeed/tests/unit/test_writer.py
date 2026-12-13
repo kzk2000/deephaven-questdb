@@ -108,7 +108,11 @@ def test_env_var_selects_ilp_http(monkeypatch, mock_connect, mock_sender):
 def test_explicit_protocol_beats_env(monkeypatch, mock_connect):
     monkeypatch.setenv("QUESTDB_PROTOCOL", "http")
     writer = QuestDBWriter(
-        host="questdb", protocol="ws", auto_flush_interval_ms=10, verbose=False, flush_mode="interval"
+        host="questdb",
+        protocol="ws",
+        auto_flush_interval_ms=10,
+        verbose=False,
+        flush_mode="interval",
     )
     assert writer.conf == "ws::addr=questdb:9000;auto_flush_interval=10;"
     writer.close()

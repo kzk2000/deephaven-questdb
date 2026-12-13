@@ -284,11 +284,11 @@ these recorded results:
   interval 100 ms. `init_questdb_tables.py` only ALTERs when state differs, because every ALTER
   ends all push subscriptions.
 - **New:** cross-exchange arbitrage dashboard (`crossarb_dashboard.py`).
-- **Server timestamps:** `orderbooks` and `bbo` write amplification p50/p90 fell from 3,184 / 24,320
-  to 1.0 / 1.0; `trades` (client stamps, DEDUP) still shows p90 ~20-30k. QuestDB CPU is ~4.4-5.8
-  cores, mostly per-commit overhead (~62 WAL commits/s); an A/B on the live stack gave 567-576%
-  with client stamps vs 507-512% with server stamps. Push latency from receipt: 43 / 58 / 91 ms
-  p50 / p90 / p99 at a host subscriber, 44 / 58 / 87 ms at the Deephaven listener.
+- **Timestamps (one writer clock):** the shared writer stamps `trades`, `orderbooks` and `bbo`
+  from one strictly increasing clock; `receipt_timestamp` is cryptofeed's receipt time on all
+  three. Measurements (out-of-order rows, write amp, commits/s, CPU, latency) are in CLAUDE.md,
+  gotcha "One writer clock ...", and nowhere else. The earlier server-stamp A/B (orderbooks write amp
+  3,184 / 24,320 -> 1.0) is history there too.
 - **Cleanup:** `quotes` / `quotes_1s` dropped (spot top of book is in `bbo`); QuestDB usage
   telemetry off (`QDB_TELEMETRY_ENABLED=false`; the local `sys.telemetry_wal` table remains); log
   rotation and `restart: unless-stopped` on all services; ACL admin gates need the `admin` grant;

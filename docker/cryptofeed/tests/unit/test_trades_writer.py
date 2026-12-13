@@ -13,9 +13,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
-import numpy as np  # noqa: E402
 
-from src.ingest import books_channel  # noqa: E402
 from src.ingest.books_channel import (  # noqa: E402
     BooksClient,
     RoutedWriter,
@@ -50,7 +48,9 @@ class Codec(unittest.TestCase):
         self.assertEqual((f["exchange"], f["symbol"], f["side"]), ("OKX", "BTC-USDT-PERP", "buy"))
         self.assertEqual((f["price"], f["size"], f["trade_id"]), (100.5, 0.25, "t9"))
         self.assertEqual((f["receipt"], f["exchange_ts"]), (2.5, 1.5))
-        self.assertEqual((f["size_native"], f["contract_size"], f["notional_usd"]), (5.0, 0.01, 25.125))
+        self.assertEqual(
+            (f["size_native"], f["contract_size"], f["notional_usd"]), (5.0, 0.01, 25.125)
+        )
         self.assertEqual((f["size_unit"], f["contract_type"]), ("CONTRACTS", "linear"))
 
     def test_trade_without_optionals(self):
@@ -85,7 +85,8 @@ class WriterSide(unittest.TestCase):
     def test_receipt_time_is_stored_untouched_and_stamps_increase(self):
         self.sink.data_received(self.trade("a", 1700000000.25) + self.trade("b", 1699999999.5))
         recs = [c.kwargs["columns"]["receipt_timestamp"].value for c in self.row.call_args_list]
-        self.assertEqual([r // 1000 for r in recs], [1700000000250000, 1699999999500000])  # the producer's
+        for got, want in zip(recs, [1700000000250000000, 1699999999500000000]):
+            self.assertAlmostEqual(got, want, delta=1000)  # the producer's (float rounding)
         st = self.stamps()
         self.assertTrue(st[0] < st[1])  # stamped in append order, whatever the receipts say
 
