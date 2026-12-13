@@ -108,13 +108,14 @@ def container_orderbooks_env(container="cryptofeed"):
 
 
 def resolve_orderbooks(mode="auto", env=None, container_value=None):
-    """True when orderbooks must be flowing: --orderbooks on|off, else env, else the container."""
+    """True when orderbooks must be flowing: --orderbooks on|off, else the running container's
+    value, else the host environment, else the default (on)."""
     if mode in ("on", "off"):
         return mode == "on"
+    if container_value is not None:
+        return orderbooks_enabled(container_value)
     env = os.environ if env is None else env
-    if env.get("INGEST_ORDERBOOKS") is not None:
-        return orderbooks_enabled(env["INGEST_ORDERBOOKS"])
-    return orderbooks_enabled(container_value)
+    return orderbooks_enabled(env.get("INGEST_ORDERBOOKS"))
 
 
 def expected_ages(feeds, perps, overrides=None, orderbooks=True):
@@ -403,8 +404,8 @@ def main(argv=None):
         "--orderbooks",
         choices=("on", "off", "auto"),
         default="auto",
-        help="expect orderbooks rows (auto: INGEST_ORDERBOOKS in the environment, else the "
-        "cryptofeed container's)",
+        help="expect orderbooks rows (auto: INGEST_ORDERBOOKS of the running cryptofeed "
+        "container, else the host environment, else on)",
     )
     ap.add_argument("--json", action="store_true", help="JSON output")
     ap.add_argument("--webhook", metavar="URL", help="POST the JSON result here when unhealthy")

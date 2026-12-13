@@ -12,7 +12,8 @@ services:
   deephaven:
     <<: *service-defaults
     cpus: 4
-    mem_limit: 14g
+    mem_limit: 16g
+    memswap_limit: 16g
     container_name: deephaven
     build:
       context: docker/deephaven
@@ -21,7 +22,7 @@ services:
     environment:
       # UpdateGraph.minimumCycleDurationToLogMillis: the update graph logged one INFO line per cycle of 25 ms or
       # more (~500 lines/min); now only cycles of 1 s or more
-      START_OPTS: -Xmx12g -Dio.deephaven.app.GcApplication.enabled=true -DAuthHandlers=io.deephaven.auth.AnonymousAuthenticationHandler -DPeriodicUpdateGraph.targetCycleDurationMillis=250 -Dbarrage.minUpdateInterval=100 -Ddeephaven.application.dir=/app.d -DUpdateGraph.minimumCycleDurationToLogMillis=1000
+      START_OPTS: -Xmx12g -XX:MaxDirectMemorySize=2g -Dio.deephaven.app.GcApplication.enabled=true -DAuthHandlers=io.deephaven.auth.AnonymousAuthenticationHandler -DPeriodicUpdateGraph.targetCycleDurationMillis=250 -Dbarrage.minUpdateInterval=100 -Ddeephaven.application.dir=/app.d -DUpdateGraph.minimumCycleDurationToLogMillis=1000
     ports:
       - "10000:10000"
     volumes:

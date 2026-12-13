@@ -161,7 +161,10 @@ def test_resolve_orderbooks():
     assert not hc.resolve_orderbooks("auto", env={"INGEST_ORDERBOOKS": "0"})
     assert not hc.resolve_orderbooks("auto", env={}, container_value="off")
     assert hc.resolve_orderbooks("auto", env={}, container_value=None)
-    assert hc.resolve_orderbooks("auto", env={"INGEST_ORDERBOOKS": "1"}, container_value="0")
+    # the running container wins over a stale shell export
+    assert not hc.resolve_orderbooks("auto", env={"INGEST_ORDERBOOKS": "1"}, container_value="0")
+    assert hc.resolve_orderbooks("auto", env={"INGEST_ORDERBOOKS": "1"}, container_value="1")
+    assert not hc.resolve_orderbooks("auto", env={"INGEST_ORDERBOOKS": "0"}, container_value=None)
 
 
 def test_container_env_silent_without_docker(monkeypatch):
