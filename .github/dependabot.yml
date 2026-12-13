@@ -27,6 +27,10 @@ updates:
   - package-ecosystem: npm
     directory: /docker/portal/frontend
     schedule: {interval: weekly}
+    ignore:
+      # majors (TypeScript, Vite, React plugin, lucide) need code changes: bump by hand
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       portal-frontend: {patterns: ["*"]}
 
