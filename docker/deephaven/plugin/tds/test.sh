@@ -5,9 +5,10 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 MAIN=${1:-TdsCoreTests}; [ "$MAIN" = bench ] && MAIN=TdsCoreBench
-if command -v javac >/dev/null && javac -version 2>&1 | grep -q ' 25'; then
+if command -v javac >/dev/null && grep -q ' 25' <<<"$(javac -version 2>&1)"; then
   rm -rf "$HERE/target" && mkdir -p "$HERE/target"
-  javac --release 25 -Xlint:all -d "$HERE/target" $(find "$HERE/src" -name '*.java')
+  mapfile -t SRCS < <(find "$HERE/src" -name '*.java')
+  javac --release 25 -Xlint:all -d "$HERE/target" "${SRCS[@]}"
   java -cp "$HERE/target" "qdb.deephaven.tds.$MAIN"
 else
   nice -n 15 docker run --rm --cpus=2 --memory=2g -v "$HERE":/w -w /w eclipse-temurin:25-jdk bash -c \
