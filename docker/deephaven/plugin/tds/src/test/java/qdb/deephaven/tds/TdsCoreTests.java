@@ -7,7 +7,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
 
 /** Main-based runner (no JUnit, no network): exits non-zero when a test fails. */
 public final class TdsCoreTests {
@@ -175,45 +174,68 @@ public final class TdsCoreTests {
         check(g.f() == 0, "first");
     }
 
-    /** stream + folding thread under one lock, concurrent readers outside it: positions never move */
+    static void nap(int nanos) throws InterruptedException {
+        Thread.sleep(nanos / 1_000_000, nanos % 1_000_000);
+    }
+
     static void threads_end_to_end() throws Exception {
+        threads(3, Long.MAX_VALUE / 2, 20, false, 1, 300);
+    }
+
+    /** tiny segments and hot budget (almost every read is cold), settle 0, three readers, random pauses
+     *  between a QuestDB commit and its push: the window in which a row is applied but not yet pushed */
+    static void threads_stress() throws Exception {
+        threads(0, 10, 5, true, 3, 300);
+    }
+
+    /**
+     * stream + folding under one lock, concurrent readers using the PageReader protocol: every page read while
+     * the table grows must be a prefix of the final table, and the final table holds every row once.
+     */
+    static void threads(long settle, long hotBudget, long segTicks, boolean sleeps, int readers, int rounds)
+            throws Exception {
         FakeTable t = new FakeTable();
         for (long i = 0; i < 100; i++) t.commit(r(i, 1000 + i));
-        LiveIndex idx = index(t, 100, t.txn, 3, true);
+        LiveIndex.Config cf = cfg(t, 100, t.txn, settle, true);
+        cf.hotBudgetRows = hotBudget;
+        cf.segmentTicks = segTicks;
+        LiveIndex idx = new LiveIndex(cf);
         Object lock = new Object();
         synchronized (lock) {
             idx.push(t.snapshot(100), 100);
         }
         AtomicBoolean stop = new AtomicBoolean();
-        AtomicLong clock = new AtomicLong(100);
-        List<List<Long>> seen = new ArrayList<>();
-        List<Throwable> errors = new ArrayList<>();
-        Thread reader = new Thread(() -> {
-            try {
-                while (!stop.get()) {
-                    LiveIndex.Plan p;
-                    synchronized (lock) {
-                        p = idx.plan(0, Integer.MAX_VALUE);
+        List<List<Long>> seen = java.util.Collections.synchronizedList(new ArrayList<>());
+        List<Throwable> errors = java.util.Collections.synchronizedList(new ArrayList<>());
+        List<Thread> rs = new ArrayList<>();
+        for (int k = 0; k < readers; k++) {
+            Thread reader = new Thread(() -> {
+                try {
+                    Random rnd = new Random();
+                    while (!stop.get()) {
+                        Page page = PageReader.read(lock, idx, 0, Integer.MAX_VALUE, t::fetch, ORDER,
+                                () -> t.txn, 2_000_000_000L);
+                        if (page.extra() > 0 || page.missing() > 0) {
+                            errors.add(new AssertionError("page extra=" + page.extra() + " missing=" + page.missing()));
+                        }
+                        seen.add(TestBatch.ids(page));
+                        nap(rnd.nextInt(1_000_000));
                     }
-                    Page page = LiveIndex.execute(p, t::fetch, ORDER);
-                    synchronized (lock) {
-                        idx.recordRead(page);
-                    }
-                    seen.add(TestBatch.ids(page));
-                    Thread.sleep(1);
+                } catch (Throwable e) {
+                    errors.add(e);
                 }
-            } catch (Throwable e) {
-                errors.add(e);
-            }
-        });
-        reader.start();
-        for (long now = 101; now < 400; now++) {
+            });
+            reader.start();
+            rs.add(reader);
+        }
+        Random rnd = new Random(5);
+        for (long now = 101; now < 100 + rounds; now++) {
             TestBatch b;
             synchronized (t.mu) {
-                b = now % 17 == 0 ? t.commit(r(now - 1, now), r(now - 30, 9000 + now)) : t.commit(r(now - 1, now));
+                b = now % 7 == 0 ? t.commit(r(now - 1, now), r(now - 30, 9000 + now)) : t.commit(r(now - 1, now));
             }
+            if (sleeps && rnd.nextInt(3) == 0) nap(rnd.nextInt(2_000_000)); // commit -> push gap
             synchronized (lock) {
-                clock.set(now);
                 idx.push(b, now);
             }
             if (now % 40 == 0) {
@@ -223,19 +245,16 @@ public final class TdsCoreTests {
             }
         }
         synchronized (lock) {
-            idx.fold(500);
+            idx.fold(100 + rounds + 100);
         }
+        Thread.sleep(5);
         stop.set(true);
-        reader.join();
+        for (Thread th : rs) th.join();
         check(errors.isEmpty(), "reader failed: " + errors);
         List<Long> fin = view(idx, t);
-        List<List<Long>> snaps;
-        synchronized (lock) {
-            snaps = new ArrayList<>(seen);
-        }
-        for (List<Long> s : snaps) eq(fin.subList(0, s.size()), s);
+        for (List<Long> s : new ArrayList<>(seen)) eq(fin.subList(0, s.size()), s);
         eq(new HashSet<>(fin), tableIds(t));
-        check(unique(fin) && idx.missingRows() == 0, "unique/missing");
+        check(unique(fin) && idx.missingRows() == 0 && idx.extraRows() == 0, "unique/missing/extra " + idx.stats());
     }
 
     static void adaptive_settle_follows_arrival_lag() throws Exception {
@@ -450,16 +469,29 @@ public final class TdsCoreTests {
 
     public static void main(String[] args) throws Exception {
         int failed = 0, run = 0;
+        String only = System.getenv("ONLY"); // name filter
+        int repeat = System.getenv("REPEAT") == null ? 1 : Integer.parseInt(System.getenv("REPEAT"));
+        if (System.getenv("BURN") != null) { // CPU-burning threads in this JVM: scheduling noise for the race tests
+            for (int k = 0; k < Integer.parseInt(System.getenv("BURN")); k++) {
+                Thread b = new Thread(() -> {
+                    long x = 1;
+                    while (true) x = x * 31 + System.nanoTime();
+                });
+                b.setDaemon(true);
+                b.start();
+            }
+        }
         Method[] ms = TdsCoreTests.class.getDeclaredMethods();
         Arrays.sort(ms, java.util.Comparator.comparing(Method::getName));
         for (Method m : ms) {
             if (m.getParameterCount() != 0 || !java.lang.reflect.Modifier.isStatic(m.getModifiers())
                     || m.getReturnType() != void.class || m.getName().equals("main")
                     || m.isSynthetic() || m.getName().startsWith("lambda$") || m.getName().equals("check") || m.getName().equals("eq")) continue;
+            if (only != null && !m.getName().contains(only)) continue;
             run++;
             try {
-                m.invoke(null);
-                System.out.println("PASS " + m.getName());
+                for (int rep = 0; rep < repeat; rep++) m.invoke(null);
+                System.out.println("PASS " + m.getName() + (repeat > 1 ? " x" + repeat : ""));
             } catch (java.lang.reflect.InvocationTargetException e) {
                 failed++;
                 System.out.println("FAIL " + m.getName() + ": " + e.getCause());

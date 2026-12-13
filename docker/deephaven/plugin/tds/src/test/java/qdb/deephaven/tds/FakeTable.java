@@ -11,7 +11,7 @@ final class FakeTable {
     final boolean dedup;
     final List<TestBatch.Row> rows = new ArrayList<>(); // dedup: keyed by id
     final Map<Long, TestBatch.Row> byId = new LinkedHashMap<>();
-    long txn;
+    volatile long txn;
     int queries;
     boolean reverseTies; // adversarial arrival order for rows equal on scalar columns
     final Object mu = new Object();

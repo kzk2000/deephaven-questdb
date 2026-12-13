@@ -511,6 +511,11 @@ public final class LiveIndex {
      * rows above / below the frozen counts (per segment read, so a page re-reading a segment counts it again).
      */
     public static Page execute(Plan plan, RangeFetcher fetcher, RowOrder order) throws IOException {
+        return assemble(plan, fetch(plan, fetcher, order), order);
+    }
+
+    /** The one range query of a plan (null when it needs none), rows in total order. */
+    public static RowBatch fetch(Plan plan, RangeFetcher fetcher, RowOrder order) throws IOException {
         CutItem first = null, lastCut = null;
         for (Item it : plan.items()) {
             if (it instanceof CutItem c) {
@@ -518,7 +523,32 @@ public final class LiveIndex {
                 lastCut = c;
             }
         }
-        RowBatch fetched = first == null ? null : TotalOrder.sorted(fetcher.fetch(first.lo(), lastCut.hi()), order);
+        return first == null ? null : TotalOrder.sorted(fetcher.fetch(first.lo(), lastCut.hi()), order);
+    }
+
+    /**
+     * The same plan with the exclusions of {@code newer} (a plan taken later) for every cold RANGE both contain.
+     * RANGEs that were evicted never change, only their exclusions grow, so rows fetched between the two plans
+     * can be fitted exactly (see {@link PageReader}).
+     */
+    public static Plan withExclusionsOf(Plan plan, Plan newer) {
+        Map<Long, Map<Object, Integer>> byLo = new HashMap<>();
+        for (Item it : newer.items()) {
+            if (it instanceof CutItem c && c.excl() != null) byLo.put(c.lo(), c.excl());
+        }
+        List<Item> out = new ArrayList<>(plan.items().size());
+        for (Item it : plan.items()) {
+            if (it instanceof CutItem c && byLo.containsKey(c.lo())) {
+                out.add(new CutItem(c.lo(), c.hi(), c.count(), byLo.get(c.lo()), c.a(), c.b()));
+            } else {
+                out.add(it);
+            }
+        }
+        return new Plan(out);
+    }
+
+    /** Pieces of a plan from the rows {@link #fetch} returned: cut to each RANGE, minus exclusions, fitted. */
+    public static Page assemble(Plan plan, RowBatch fetched, RowOrder order) {
         List<Piece> out = new ArrayList<>();
         long rows = 0, extraAll = 0, missingAll = 0;
         for (Item it : plan.items()) {
