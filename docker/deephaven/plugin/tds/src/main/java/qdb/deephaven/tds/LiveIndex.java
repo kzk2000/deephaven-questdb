@@ -52,6 +52,15 @@ import java.util.Set;
  * pushed): wait until {@link #maxSeq()} reaches QuestDB's applied transaction and read again, as
  * {@code LiveFeed.read} does in Python.
  *
+ * <p>Settle: a table whose designated timestamp is stamped by the client (e.g. {@code trades}, receipt time)
+ * needs {@code settle >= its lateness} (rows can commit up to a flush after their stamp; 0.3 s measured
+ * enough), otherwise rows arrive below the watermark as LATE rows. A table stamped by the writer in commit
+ * order (server timestamps, e.g. {@code orderbooks}, {@code bbo}) runs at settle 0.
+ *
+ * <p>Subscription order: start the SUBSCRIBE before taking the HISTOGRAM that counts history (a row committed
+ * between the two would otherwise be in neither); rows the stream re-sends below {@code w0} / {@code f0} are
+ * dropped as already counted.
+ *
  * <p>Ticks: all timestamps are in the table's ticks (ns for TIMESTAMP_NS); the config says how large a
  * microsecond-aligned boundary, a segment and the settle are in those ticks.
  */
@@ -71,7 +80,11 @@ public final class LiveIndex {
         public final RowOrder order;
         public final long w0, f0;
         public final HistoryIndex.Bounds history;
-        /** wait before rows below now are published; 0 = fold at once. Default 0. */
+        /**
+         * wait before rows below now are published; 0 = fold at once. Default 0. A client-stamped table needs
+         * at least its lateness (e.g. 0.3 s in ticks); a writer-stamped one runs at 0. SUBSCRIBE must start before
+         * the HISTOGRAM that supplies {@code history} / {@code f0}.
+         */
         public long settleTicks = 0;
         /** watermark alignment in ticks (default 1000 = 1 us in ns) */
         public long alignTicks = 1000;
@@ -404,7 +417,9 @@ public final class LiveIndex {
                         failed = new TableFailedException("more than " + maxLateRows + " late rows (rows that arrived "
                                 + "after their segment was published; they are kept in RAM and never evicted): "
                                 + (lateRows + nl) + " so far. The writer's timestamps are not in commit order, or "
-                                + "the settle is too small; raise maxLateRows or fix the stamping.");
+                                + "the settle is too small (a client-stamped table needs settle >= its lateness, e.g. "
+                                + "0.3 s; only a writer-stamped table runs at settle 0); raise the settle or "
+                                + "maxLateRows, or fix the stamping.");
                         throw failed;
                     }
                     grew = true;
@@ -624,8 +639,9 @@ public final class LiveIndex {
                 if (anTs[a] != null && anTs[i] != null) {
                     long[] t = anTs[a], p = anPos[a];
                     long lastPos = p[p.length - 1];
-                    boolean boundary = cnt[a] - lastPos >= anchorRows;
-                    int extra = boundary ? 1 : 0;
+                    // always anchor the boundary: the merged segment keeps sub-range fetches across it
+                    boolean boundary = true;
+                    int extra = 1;
                     long[] nt = Arrays.copyOf(t, t.length + extra + anTs[i].length);
                     long[] np = Arrays.copyOf(p, nt.length);
                     if (boundary) {
