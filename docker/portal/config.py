@@ -119,7 +119,7 @@ class Config:
         # QuestDB grants: the hand-written file (read-only here) and the generated one for apps
         # (`group:app-<name> select <table>`, read by QuestDB next to it)
         self.acl_file = _env("PORTAL_ACL_FILE", "/etc/qdb-acl/acl.conf")
-        self.apps_acl_file = _env("PORTAL_APPS_ACL_FILE", "/var/lib/portal/acl.apps.conf")
+        self.apps_acl_file = _env("PORTAL_APPS_ACL_FILE", "/var/lib/portal-acl/acl.apps.conf")
         # Traefik middlewares in front of every user's server (proxy mode: the forward-auth chain)
         self.server_middlewares = _env("PORTAL_TRAEFIK_MIDDLEWARES", "")
         if self.auth not in ("local", "proxy"):

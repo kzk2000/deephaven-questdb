@@ -41,7 +41,7 @@ services:
       - "127.0.0.1:9010:9010"
     volumes:
       - ./docker/portal/conf:/etc/qdb-acl:ro
-      - portal-state:/etc/qdb-acl-apps:ro
+      - portal-acl:/etc/qdb-acl-apps:ro
 
   cryptofeed:
     environment:
@@ -135,12 +135,13 @@ services:
       # MCP + OAuth token endpoints: bearer tokens, no single sign-on in front (Claude's servers call it)
       - traefik.http.routers.qdb-mcp.rule=Host(`mcp.${PORTAL_DOMAIN:-dh.localhost}`)
       - traefik.http.routers.qdb-mcp.entrypoints=${PORTAL_TRAEFIK_ENTRYPOINT:-web}
-      - traefik.http.routers.qdb-mcp.middlewares=qdb-strip@docker
+      - traefik.http.routers.qdb-mcp.middlewares=qdb-strip@docker,qdb-secret@docker
       - traefik.http.routers.qdb-mcp.service=qdb-mcp
       - traefik.http.services.qdb-mcp.loadbalancer.server.port=8081
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - portal-state:/var/lib/portal
+      - portal-acl:/var/lib/portal-acl
       - ./docker/portal/conf:/etc/qdb-acl:ro
     depends_on:
       questdb:
@@ -275,6 +276,7 @@ services:
 
 volumes:
   portal-state:
+  portal-acl:  # only the generated app grants file (portal rw, QuestDB ro)
   keycloak-db:
 
 networks:

@@ -1,5 +1,6 @@
 """The public MCP + OAuth HTTP endpoints (their own port, no single sign-on in front)."""
 
+import hmac
 import json
 import os
 import urllib.parse
@@ -52,9 +53,15 @@ class McpHandler(BaseHTTPRequestHandler):
 
     def _source(self):
         """The caller's address: the one Traefik appended to X-Forwarded-For (the last entry; earlier
-        ones are client-supplied), else the socket peer."""
-        xff = (self.headers.get("X-Forwarded-For") or "").split(",")[-1].strip()
-        return xff or self.client_address[0]
+        ones are client-supplied), trusted only when Traefik vouches for the request with the proxy
+        secret (other containers on the network can reach this port directly); else the socket peer."""
+        secret = self.app.cfg.proxy_secret
+        got = self.headers.get("X-Qdb-Proxy-Secret") or ""
+        if secret and hmac.compare_digest(got.encode(), secret.encode()):
+            xff = (self.headers.get("X-Forwarded-For") or "").split(",")[-1].strip()
+            if xff:
+                return xff
+        return self.client_address[0]
 
     def _path(self):
         return urllib.parse.urlparse(self.path).path.rstrip("/") or "/"

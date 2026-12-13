@@ -4,7 +4,7 @@ The app's token carries the single group `app-<name>`; the portal writes `group:
 lines into a generated grants file (QuestDB reads it next to `conf/acl.conf`, hot reload). The tables
 are the ones the publisher declared (or, without a declaration, the ones the notebook source names),
 intersected with what the owner may select: an app can never read more than its owner, and in
-practice reads only what it uses. Pure logic, tested in `test/test_app_scope.py`.
+practice reads only what it uses. Pure logic, tested in `test/test_security.py` (`AppScopeTest`).
 """
 
 import re
@@ -25,8 +25,10 @@ KNOWN_TABLES = (
 TABLE_RE = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 
 
-def app_group(name):
-    return f"app-{name}"
+def app_group(name, gen=0):
+    """The QuestDB group of an app. `gen` (the app's creation stamp) makes a re-published name a new
+    group, so a token of a deleted app never reads the new app's tables (0 = apps from before it)."""
+    return f"app-{name}.g{gen}" if gen else f"app-{name}"
 
 
 def parse(text):
@@ -69,10 +71,10 @@ def detect_tables(sources, everything, allowed):
     return sorted(words & (set(KNOWN_TABLES) if everything else set(allowed)))
 
 
-def app_lines(name, tables, everything, allowed):
+def app_lines(name, tables, everything, allowed, gen=0):
     """Grant lines for `app-<name>`: each table at most as wide as the owner's grant.
     Raises ValueError for a table the owner may not read."""
-    g = app_group(name)
+    g = app_group(name, gen)
     lines = []
     for t in sorted(set(tables)):
         if not TABLE_RE.fullmatch(t):

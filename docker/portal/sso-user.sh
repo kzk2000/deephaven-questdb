@@ -19,7 +19,6 @@ case "${1:-}" in
   add)
     U=${2:?usage: sso-user.sh add <user> <group,group> [email]}; G=${3:?groups}; E=${4:-}
     [[ $U =~ ^[a-z][a-z0-9_.-]{0,31}$ ]] || { echo "user name: lower case letters, digits, _ . - (max 32)"; exit 1; }
-    [[ "$U" =~ ^[a-z][a-z0-9_.-]{0,31}$ ]] || { echo "user names: lower case letters, digits, _ . -"; exit 1; }
     ID=$(uid "$U")
     if [ -z "$ID" ]; then
       # Keycloak's user profile requires email, first and last name (else users are asked at first sign-in)

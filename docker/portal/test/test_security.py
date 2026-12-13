@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -169,6 +170,8 @@ class AppScopeTest(unittest.TestCase):
         owner = SimpleNamespace(name="bob", groups=list(owner_groups))
         a.app = SimpleNamespace(users=SimpleNamespace(get=lambda n: owner if n == "bob" else None))
         a.db = {}
+        a._status_cache = {}
+        a.lock = threading.RLock()
         return a, owner
 
     def test_publish_scope_and_grants_file(self):
@@ -218,6 +221,105 @@ class AppScopeTest(unittest.TestCase):
         self.assertEqual(ident.groups, ["app-demo"])
         # users cannot be named app-*: no one can claim this identity
 
+    def test_legacy_versions_get_detected_tables(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, _ = self.make_apps(tmp)
+            a.lock = threading.RLock()
+            a.dir = tmp
+            a.path = os.path.join(tmp, "apps.json")
+            for nm, src in (("old", "t = qdb.get_trades()  # trades"), ("blank", "x = 1")):
+                vdir = os.path.join(tmp, nm, "v1")
+                os.makedirs(os.path.join(vdir, "lib"))
+                Path(vdir, "notebook.py").write_text(src)
+                a.db[nm] = {
+                    "name": nm,
+                    "owner": "bob",
+                    "desired": "running",
+                    "current": 1,
+                    "versions": [{"n": 1}],  # stored before `tables` existed
+                }
+            a.write_grants()
+            self.assertEqual(a.db["old"]["versions"][0]["tables"], ["trades"])
+            self.assertEqual(a.db["blank"]["versions"][0]["tables"], [])
+            self.assertTrue(a.db["blank"]["versions"][0]["legacy_no_tables"])
+            self.assertIn("group:app-old select trades", Path(a.cfg.apps_acl_file).read_text())
+            self.assertEqual(
+                json.loads(Path(a.path).read_text())["old"]["versions"][0]["tables"], ["trades"]
+            )
+
+    def test_generation_separates_a_republished_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, _ = self.make_apps(tmp)
+            a.lock = threading.RLock()
+            a.db["demo"] = {"name": "demo", "gen": 111}
+            self.assertEqual(a.app_identity("demo").groups, ["app-demo.g111"])
+            self.assertEqual(a.app_identity("demo").name, "app-demo")
+            a.db["demo"]["gen"] = 222  # deleted and published again
+            self.assertEqual(a.app_identity("demo").groups, ["app-demo.g222"])
+            self.assertEqual(
+                grants.app_lines("demo", ["trades"], True, {}, 222),
+                ["group:app-demo.g222 select trades"],
+            )
+
+    def test_concurrent_sweep_and_publish_never_raise(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, _ = self.make_apps(tmp)
+            a.lock = threading.RLock()
+            errors = []
+
+            def mutate():
+                try:
+                    for i in range(150):
+                        with a.lock:
+                            a.db[f"a{i}"] = {
+                                "name": f"a{i}",
+                                "owner": "bob",
+                                "desired": "running",
+                                "current": 1,
+                                "versions": [{"n": 1, "tables": ["trades"]}],
+                            }
+                        if i % 3 == 0:
+                            with a.lock:
+                                a.db.pop(f"a{i}", None)
+                except Exception as e:
+                    errors.append(e)
+
+            def sweep():
+                try:
+                    for _ in range(60):
+                        a.write_grants()
+                except Exception as e:
+                    errors.append(e)
+
+            ts = [threading.Thread(target=mutate)] + [
+                threading.Thread(target=sweep) for _ in range(3)
+            ]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join()
+            self.assertEqual(errors, [])
+            self.assertEqual(
+                [f for f in os.listdir(tmp) if f.startswith(".acl.apps.")], []
+            )  # no temp file left behind
+
+    def test_app_identity_views_what_its_owner_views(self):
+        a = apps.Apps.__new__(apps.Apps)
+        users = {
+            "bob": SimpleNamespace(name="bob", groups=["research"], is_admin=False),
+            "amy": SimpleNamespace(name="amy", groups=["quant"], is_admin=False),
+        }
+        a.app = SimpleNamespace(users=SimpleNamespace(get=users.get))
+        a.db = {
+            "mine": {"name": "mine", "owner": "bob", "viewers": []},
+            "shared": {"name": "shared", "owner": "amy", "viewers": ["group:research"]},
+            "private": {"name": "private", "owner": "amy", "viewers": []},
+        }
+        self.assertTrue(a.can_view("app-mine", "shared"))  # its owner bob sees `shared`
+        self.assertFalse(a.can_view("app-mine", "private"))
+        self.assertFalse(a.can_view("app-ghost", "shared"))
+        self.assertTrue(a.can_view("app-mine", "mine"))
+
 
 class PidsLimitTest(unittest.TestCase):
     def test_in_container_spec(self):
@@ -246,6 +348,23 @@ class PidsLimitTest(unittest.TestCase):
         self.assertEqual(body["HostConfig"]["PidsLimit"], 777)
         self.assertNotIn("PORTAL_PIDS_LIMIT_ABSENT", os.environ)
         del cfg
+
+
+class ForwardedForTest(unittest.TestCase):
+    def source(self, secret, sent, xff="9.9.9.9, 7.7.7.7"):
+        import mcp_http
+
+        h = mcp_http.McpHandler.__new__(mcp_http.McpHandler)
+        h.app = SimpleNamespace(cfg=SimpleNamespace(proxy_secret=secret))
+        h.headers = Headers({"X-Forwarded-For": xff, "X-Qdb-Proxy-Secret": sent})
+        h.client_address = ("10.0.0.5", 1)
+        return h._source()
+
+    def test_xff_only_with_the_proxy_secret(self):
+        self.assertEqual(self.source("s" * 16, "s" * 16), "7.7.7.7")
+        self.assertEqual(self.source("s" * 16, ""), "10.0.0.5")
+        self.assertEqual(self.source("s" * 16, "wrong"), "10.0.0.5")
+        self.assertEqual(self.source("", ""), "10.0.0.5")
 
 
 class RegisterRateTest(unittest.TestCase):

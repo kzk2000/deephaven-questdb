@@ -173,11 +173,11 @@ A user (or Claude, `app_publish`) publishes a notebook as an always-on app; view
   with `app-` are refused (host-name clash).
 - An app reads QuestDB under its own identity `app-<name>`, never with the owner's token (`grants.py`,
   `apps._scope_tables`): its JWT has the single group `app-<name>`, and the portal writes
-  `group:app-<name> select <table>` lines into `PORTAL_APPS_ACL_FILE` (default `/var/lib/portal/acl.apps.conf`;
+  `group:app-<name> select <table>` lines into `PORTAL_APPS_ACL_FILE` (default `/var/lib/portal-acl/acl.apps.conf`, its own `portal-acl` volume: rw in the portal, ro in QuestDB, so QuestDB never sees the rest of the portal state;
   QuestDB reads it next to `acl.conf`: `QDB_ACL_GRANTS_FILE` takes a comma separated list, the second file may
   be missing). The tables are `app_publish(tables=[...])` or, when omitted, the ones the notebook source names;
   a table the owner may not read refuses the publish, column grants carry over, and the sweep drops a table the
-  owner lost. An app has no insert and no admin grant. The token is refreshed by the sweep. The app stops when
+  owner lost. The app's group carries a generation (`app-<name>.g<stamp>`), so a re-published name never reuses the grants of a deleted app. Versions stored before this feature have no `tables`: the sweep detects them from the stored source once (log line `tables detected`); an app with none is flagged "republish with tables=" in the catalog. Tables used only inside shared libraries are not detected (the publish result lists what was, and warns when empty): pass `tables`. An app using another app (`qdb_apps.published`) is treated as its owner for viewing. An app has no insert and no admin grant. The token is refreshed by the sweep. The app stops when
   the owner loses access: no `qdb-*` group, `sso-user.sh disable`, or no portal sign-in for
   `PORTAL_APPS_STALE_DAYS` (30); it restarts at the owner's next sign-in. Remaining risk: a viewer holds the
   app's Deephaven key, and `console.disable` is not a complete sandbox, so a determined viewer may run code in

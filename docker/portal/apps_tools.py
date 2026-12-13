@@ -34,6 +34,13 @@ def _fmt_summary(s):
                 for f in st["fields"]
             )
         )
+    if s.get("tables"):
+        lines.append("  reads QuestDB tables: " + ", ".join(s["tables"]))
+    if s.get("needs_tables") or (s.get("tables") == [] and s.get("version")):
+        lines.append(
+            "  WARNING: no QuestDB tables detected, so the app has no QuestDB access. Tables used only "
+            "inside shared libraries are not detected: republish with tables=[...]."
+        )
     if st.get("reason"):
         lines.append(f"  stopped: {st['reason']}")
     if st.get("error"):
