@@ -1,0 +1,15 @@
+#!/bin/bash
+# Compile the pure-Java TDS core (JDK only) with its tests and run them in eclipse-temurin:25-jdk.
+#   ./test.sh            unit tests (TdsCoreTests)
+#   ./test.sh bench      TdsCoreBench
+set -euo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+MAIN=${1:-TdsCoreTests}; [ "$MAIN" = bench ] && MAIN=TdsCoreBench
+if command -v javac >/dev/null && javac -version 2>&1 | grep -q ' 25'; then
+  rm -rf "$HERE/target" && mkdir -p "$HERE/target"
+  javac --release 25 -Xlint:all -d "$HERE/target" $(find "$HERE/src" -name '*.java')
+  java -cp "$HERE/target" "qdb.deephaven.tds.$MAIN"
+else
+  nice -n 15 docker run --rm --cpus=2 --memory=2g -v "$HERE":/w -w /w eclipse-temurin:25-jdk bash -c \
+    "rm -rf /tmp/o && mkdir /tmp/o && javac --release 25 -Xlint:all -d /tmp/o \$(find src -name '*.java') && java -Xmx512m -cp /tmp/o qdb.deephaven.tds.$MAIN"
+fi
