@@ -45,5 +45,9 @@ updates:
       # the Java version follows the Deephaven / QuestDB images (runbook step 1)
       - dependency-name: eclipse-temurin
         update-types: ["version-update:semver-major"]
+      # Python stays on 3.13 (cryptofeed 3.x needs it; 3.15 has no questdb/pycares wheels):
+      # only 3.13.x patch releases
+      - dependency-name: python
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
     groups:
       base-images: {patterns: ["*"]}
