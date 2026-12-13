@@ -138,3 +138,35 @@ def test_feeds_yaml_parsed():
 def test_parse_ts_nanoseconds():
     assert abs(hc.parse_ts("1970-01-01T00:00:01.500000123Z") - 1.5) < 1e-6
     assert hc.parse_ts(None) is None
+
+
+def test_orderbooks_switch_drops_orderbooks_freshness():
+    feeds = [{"exchange": "kraken", "trades": True, "quotes": False, "books": True}]
+    on = hc.expected_ages(feeds, ["DERIBIT"])
+    off = hc.expected_ages(feeds, ["DERIBIT"], orderbooks=False)
+    assert ("orderbooks", "KRAKEN") in on and ("orderbooks", "DERIBIT") in on
+    assert not [k for k in off if k[0] == "orderbooks"]
+    assert ("trades", "KRAKEN") in off and ("perps_liquidity", "DERIBIT") in off
+    forced = hc.expected_ages(feeds, [], {"age.orderbooks.KRAKEN": "5"}, orderbooks=False)
+    assert forced[("orderbooks", "KRAKEN")] == 5.0
+
+
+def test_resolve_orderbooks():
+    for v in ("0", "false", "No", " OFF "):
+        assert not hc.orderbooks_enabled(v)
+    for v in ("1", "true", "", None):
+        assert hc.orderbooks_enabled(v)
+    assert not hc.resolve_orderbooks("off", env={})
+    assert hc.resolve_orderbooks("on", env={"INGEST_ORDERBOOKS": "0"})
+    assert not hc.resolve_orderbooks("auto", env={"INGEST_ORDERBOOKS": "0"})
+    assert not hc.resolve_orderbooks("auto", env={}, container_value="off")
+    assert hc.resolve_orderbooks("auto", env={}, container_value=None)
+    assert hc.resolve_orderbooks("auto", env={"INGEST_ORDERBOOKS": "1"}, container_value="0")
+
+
+def test_container_env_silent_without_docker(monkeypatch):
+    def boom(*a, **k):
+        raise FileNotFoundError("docker")
+
+    monkeypatch.setattr(hc.subprocess, "run", boom)
+    assert hc.container_orderbooks_env() is None

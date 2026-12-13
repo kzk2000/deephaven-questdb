@@ -85,7 +85,39 @@ def parse_feeds(text):
     return venues
 
 
-def expected_ages(feeds, perps, overrides=None):
+def orderbooks_enabled(value):
+    """Same parsing as docker/cryptofeed/src/ingest/config.py:orderbooks_enabled."""
+    return str("1" if value is None else value).strip().lower() not in ("0", "false", "no", "off")
+
+
+def container_orderbooks_env(container="cryptofeed"):
+    """INGEST_ORDERBOOKS of the running container, or None (docker absent, not running, unset)."""
+    try:
+        out = subprocess.run(
+            ["docker", "inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", container],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout
+    except Exception:  # noqa: BLE001 -- best effort, silent
+        return None
+    for line in out.splitlines():
+        if line.startswith("INGEST_ORDERBOOKS="):
+            return line.split("=", 1)[1]
+    return None
+
+
+def resolve_orderbooks(mode="auto", env=None, container_value=None):
+    """True when orderbooks must be flowing: --orderbooks on|off, else env, else the container."""
+    if mode in ("on", "off"):
+        return mode == "on"
+    env = os.environ if env is None else env
+    if env.get("INGEST_ORDERBOOKS") is not None:
+        return orderbooks_enabled(env["INGEST_ORDERBOOKS"])
+    return orderbooks_enabled(container_value)
+
+
+def expected_ages(feeds, perps, overrides=None, orderbooks=True):
     """{(table, venue): max age in s} for every feed that must be flowing."""
     ages = {}
 
@@ -101,6 +133,8 @@ def expected_ages(feeds, perps, overrides=None):
             add(table, v)
     if "HYPERLIQUID" in perps:
         add("bbo", "HYPERLIQUID")
+    if not orderbooks:
+        ages = {k: v for k, v in ages.items() if k[0] != "orderbooks"}
     for key, val in (overrides or {}).items():
         if key.startswith("age."):
             _, table, venue = key.split(".", 2)
@@ -332,13 +366,13 @@ def build_config(overrides):
     return cfg
 
 
-def run_check(base, overrides=None, pubsub_addr=None, perps=None):
+def run_check(base, overrides=None, pubsub_addr=None, perps=None, orderbooks=True):
     """-> (problems, snapshot). A QuestDB that cannot be queried is itself a problem."""
     overrides = overrides or {}
     cfg = build_config(overrides)
     feeds = parse_feeds(FEEDS_YAML.read_text()) if FEEDS_YAML.exists() else []
     perps = PERPS_VENUES if perps is None else perps
-    ages = expected_ages(feeds, perps, overrides)
+    ages = expected_ages(feeds, perps, overrides, orderbooks)
     try:
         snap = collect(base, cfg, pubsub_addr)
     except Exception as e:  # noqa: BLE001 -- unreachable server / bad reply
@@ -365,25 +399,37 @@ def main(argv=None):
     ap.add_argument(
         "--perps", default=",".join(PERPS_VENUES), help="perps venues expected (comma list)"
     )
+    ap.add_argument(
+        "--orderbooks",
+        choices=("on", "off", "auto"),
+        default="auto",
+        help="expect orderbooks rows (auto: INGEST_ORDERBOOKS in the environment, else the "
+        "cryptofeed container's)",
+    )
     ap.add_argument("--json", action="store_true", help="JSON output")
     ap.add_argument("--webhook", metavar="URL", help="POST the JSON result here when unhealthy")
     args = ap.parse_args(argv)
 
     perps = [v.strip().upper() for v in args.perps.split(",") if v.strip()]
-    problems, snap = run_check(args.url, parse_sets(args.set), args.pubsub, perps)
+    cont = container_orderbooks_env() if args.orderbooks == "auto" else None
+    books_on = resolve_orderbooks(args.orderbooks, container_value=cont)
+    problems, snap = run_check(args.url, parse_sets(args.set), args.pubsub, perps, books_on)
     result = {
         "ok": not problems,
         "time": datetime.now(timezone.utc).isoformat(),
         "problems": problems,
+        "info": [] if books_on else ["orderbooks ingest is switched off: freshness not checked"],
     }
     if args.json:
         result["snapshot"] = snap
         print(json.dumps(result, indent=2, default=str))
-    elif problems:
+    else:
+        for i in result["info"]:
+            print(f"INFO {i}")
         for p in problems:
             print(f"PROBLEM {p}")
-    else:
-        print("OK: all checks passed")
+        if not problems:
+            print("OK: all checks passed")
     if problems and args.webhook:
         req = urllib.request.Request(
             args.webhook,
