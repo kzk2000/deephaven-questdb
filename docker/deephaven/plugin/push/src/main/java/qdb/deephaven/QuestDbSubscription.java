@@ -96,6 +96,20 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
             }
 
             @Override
+            public void onTableRecreated() {
+                // the table we resumed from no longer exists: forget the resume position and take the
+                // original snapshot spec again. blink then shows the new table; ring / appendOnly keep
+                // the rows of the old one (a Deephaven table cannot be cleared from here).
+                synchronized (dedup) {
+                    dedup.reset();
+                }
+                log.warn().append("questdb table ").append(table).append(" was dropped or recreated: resubscribing with ")
+                        .append(initialQuery).endl();
+                lastProblem = "table recreated: resubscribed with the original snapshot (ring / appendOnly tables"
+                        + " still hold rows of the old table; close and recreate them)";
+            }
+
+            @Override
             public void onConnected() {
                 verifyShape = true; // every (re)subscribe checks the schema on its first batch
             }

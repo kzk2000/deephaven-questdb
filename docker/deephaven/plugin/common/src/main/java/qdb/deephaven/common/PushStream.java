@@ -35,6 +35,15 @@ public final class PushStream implements AutoCloseable {
         default void onProblem(String problem) {
         }
 
+        /**
+         * The server ended the stream because the table was dropped or recreated: what the owner
+         * holds (resume position, row counts) belongs to a table that no longer exists. Called on the
+         * stream thread before the next (re)subscribe; an owner that cannot continue closes the stream.
+         * A resumeQuery that then returns null resubscribes with the initial query.
+         */
+        default void onTableRecreated() {
+        }
+
         /** one pushed batch, on the stream thread; an exception ends the stream (and is retried) */
         void onBatch(QwpColumnBatch b);
     }
@@ -197,6 +206,7 @@ public final class PushStream implements AutoCloseable {
                 lastActivityNanos = System.nanoTime();
                 final String q = query;
                 final Throwable[] failure = new Throwable[1];
+                final boolean[] recreated = new boolean[1];
                 c.execute(q, new QwpColumnBatchHandler() {
                     @Override
                     public void onBatch(QwpColumnBatch b) {
@@ -220,6 +230,7 @@ public final class PushStream implements AutoCloseable {
                     @Override
                     public void onError(byte status, String message) {
                         failure[0] = new IllegalStateException("QuestDB: " + message);
+                        recreated[0] = StreamErrors.isTableRecreated(message);
                     }
                 });
                 if (failure[0] != null && !firstBatchDone) {
@@ -231,6 +242,9 @@ public final class PushStream implements AutoCloseable {
                     setProblem(failure[0] == null ? "stream closed" : String.valueOf(failure[0].getMessage()));
                     log.warn().append("questdb subscription ended for ").append(name).append(": ")
                             .append(lastProblem).endl();
+                }
+                if (recreated[0] && !closed) {
+                    handler.onTableRecreated();
                 }
             } catch (Throwable t) {
                 if (closed) {

@@ -168,6 +168,8 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
     // ---- start: subscribe, count history, install ---------------------------------------------
 
     private volatile boolean closed;
+    /** set when the table was dropped or recreated: every read and push fails with this */
+    private volatile LiveIndex.TableFailedException recreated;
 
     private void start() throws IOException, InterruptedException {
         long now = Clock.system().currentTimeNanos();
@@ -178,6 +180,17 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
                     @Override
                     public void onConnected() {
                         verifyShape = true;
+                    }
+
+                    @Override
+                    public void onTableRecreated() {
+                        // history counts, published positions and f0 belong to the old table
+                        recreated = new LiveIndex.TableFailedException("table " + tableName
+                                + " was dropped or recreated: re-create the live table");
+                        log.error().append("questdb tds ").append(tableName).append(": ")
+                                .append(recreated.getMessage()).endl();
+                        REGISTRY.remove(key, QuestDbTds.this);
+                        stream.close();
                     }
 
                     @Override
@@ -242,6 +255,9 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
     // ---- receiving thread ---------------------------------------------------------------------
 
     private void onPush(QwpColumnBatch b) {
+        if (recreated != null) {
+            throw recreated;
+        }
         final long recv = now();
         if (layout == null) {
             define(b);
@@ -448,6 +464,9 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
     }
 
     private Page loadPage(long first, int n) throws IOException, InterruptedException {
+        if (recreated != null) {
+            throw recreated;
+        }
         final long[] target = {Long.MIN_VALUE};
         Page p = PageReader.read(lock, index, first, n, this::fetch, layout.order, () -> {
             long a = appliedTxn();

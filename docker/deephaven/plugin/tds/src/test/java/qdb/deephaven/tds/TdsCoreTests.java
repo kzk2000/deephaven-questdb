@@ -631,6 +631,13 @@ public final class TdsCoreTests {
         }
     }
 
+    static void table_recreated_message_is_classified() {
+        check(qdb.deephaven.common.StreamErrors.isTableRecreated("table dropped or recreated: resubscribe"), "hub message");
+        check(qdb.deephaven.common.StreamErrors.isTableRecreated("QuestDB: table dropped or recreated: resubscribe"), "prefixed");
+        check(!qdb.deephaven.common.StreamErrors.isTableRecreated("subscriber too slow ... resnapshot and resubscribe"), "other");
+        check(!qdb.deephaven.common.StreamErrors.isTableRecreated(null), "null");
+    }
+
     static void sorting_is_stable_and_total() {
         Random rnd = new Random(3);
         int n = 5000;

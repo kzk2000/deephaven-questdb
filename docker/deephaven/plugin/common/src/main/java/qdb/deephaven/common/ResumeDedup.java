@@ -30,6 +30,14 @@ public final class ResumeDedup {
         return ticksPerMicro;
     }
 
+    /** forgets everything delivered (the table was recreated): the next resume starts from the initial query */
+    public void reset() {
+        maxTs = Long.MIN_VALUE;
+        recent.clear();
+        recentCount.clear();
+        active = false;
+    }
+
     /** true while the re-sent snapshot of a resume is being filtered */
     public boolean active() {
         return active;
