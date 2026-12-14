@@ -60,4 +60,9 @@ final class Guards {
     static long expiryMillis(long expSeconds) {
         return expSeconds < 0 || expSeconds > Long.MAX_VALUE / 1000L ? Long.MAX_VALUE : expSeconds * 1000L;
     }
+
+    /** True if reading {@code next} more rows after {@code scanned} would pass the cap (cap <= 0 = no cap). */
+    static boolean rowCapExceeded(long scanned, long next, long cap) {
+        return cap > 0 && (next > cap - scanned);
+    }
 }

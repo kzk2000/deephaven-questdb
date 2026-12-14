@@ -337,6 +337,136 @@ ok(
     "HISTOGRAM without WHERE unchanged (= SQL)",
 )
 
+print("--- HISTOGRAM ... WHERE: large range off the pub/sub thread, cap, column top, partitions")
+# QDB_HIST_CAP = the server's pubsub.histogram.max.rows (QDB_PUBSUB_HISTOGRAM_MAX_ROWS) when the
+# disposable container sets a small one; unset = the 50,000,000 default (the over-cap check is skipped)
+HIST_CAP = int(os.environ.get("QDB_HIST_CAP", "0"))
+HT, HT2 = "ps_hist", "ps_hist_top"
+for tbl in (HT, HT2):
+    sql(f"drop table if exists {tbl}")
+sql(
+    f"create table {HT} (ts timestamp, sym symbol, id long) timestamp(ts) partition by hour wal"
+)
+N, STEP = 4_000_000, 3_000  # 4M rows, one per 3 ms: 3.3 h = 4-5 hourly partitions
+base = (NOW // 1000 // 3_600_000_000) * 3_600_000_000 - 6 * 3_600_000_000
+sql(
+    f"insert into {HT} select cast({base} + (x - 1) * {STEP} as timestamp), "
+    "rnd_symbol('A', 'B', 'C', 'D'), x from long_sequence(" + str(N) + ")"
+)
+wait_applied(HT, 120)
+hlo, hhi, hw = base, base + N * STEP, 600_000_000
+parts = one(f"select count() from table_partitions('{HT}')")
+ok(parts >= 3, f"large table spans several partitions ({parts})")
+
+
+def hist_rows(table, lo_, hi_, w_, clause, timeout=60):
+    st = Stream(f"HISTOGRAM {table} FROM {lo_} TO {hi_} BUCKET {w_} {clause}")
+    got = st.read(quiet=3.0, timeout=timeout)
+    return got, st.wait_end(10)
+
+
+def sql_hist(table, lo_, hi_, w_, pred):
+    return {
+        int(k): v
+        for k, v in sql(
+            f"select cast(ts as long) / {w_} * {w_} b, count() from {table} "
+            f"where ts >= cast({lo_} as timestamp) and ts < cast({hi_} as timestamp) and {pred} "
+            f"group by b order by b"
+        )
+    }
+
+
+# bystander: a live subscriber on the small table T, fed 100 rows/s while the big histogram runs
+bys = Stream(f"SUBSCRIBE {T}")
+bys.read(n=1, timeout=3, quiet=0.3)
+arrivals, stop_feed = [], threading.Event()
+
+
+def feed():
+    i = 9_000_000
+    while not stop_feed.is_set():
+        ilp([f"{T},sym=Z id={i}i {time.time_ns()}\n"])
+        i += 1
+        time.sleep(0.01)
+
+
+def collect():
+    while not stop_feed.is_set():
+        try:
+            item = bys.q.get(timeout=0.05)
+        except queue.Empty:
+            continue
+        if isinstance(item, dict):
+            arrivals.append(time.time())
+
+
+threading.Thread(target=feed, daemon=True).start()
+threading.Thread(target=collect, daemon=True).start()
+time.sleep(1.0)
+span_hi = hhi if not HIST_CAP else hlo + (HIST_CAP // 2) * STEP  # under the cap when one is set
+t_start = time.time()
+got, end = hist_rows(HT, hlo, span_hi, hw, "WHERE sym IN ('A', 'C')")
+t_end = time.time()
+stop_feed.set()
+time.sleep(0.2)
+want = sql_hist(HT, hlo, span_hi, hw, "sym in ('A', 'C')")
+tot = [r for r in got if r["bucket"] is None]
+ok(
+    norm_buckets(got) == want and len(tot) == 1 and tot[0]["n"] == sum(want.values()),
+    f"large filtered HISTOGRAM = SQL ({len(want)} buckets, {sum(want.values())} rows, {t_end - t_start:.2f} s)",
+)
+ok(end == "ended", f"large filtered HISTOGRAM is finite ({end})")
+inside = [a for a in arrivals if t_start <= a <= t_end]
+gaps = [b - a for a, b in zip(inside, inside[1:])]
+mx = max(gaps) if gaps else 9.9
+ok(
+    len(inside) >= 5 and mx < 0.050,
+    f"bystander subscriber max gap {mx * 1000:.0f} ms < 50 ms during the query ({len(inside)} rows)",
+)
+bys_end = bys.ended
+ok(bys_end is None, f"bystander still subscribed ({bys_end})")
+
+if HIST_CAP:
+    got, end = hist_rows(HT, hlo, hhi, hw, "WHERE sym IN ('A')")
+    ok(
+        not got and end not in (None, "ended") and "pubsub.histogram.max.rows" in end,
+        f"filtered HISTOGRAM over the row cap rejected, error names the cap ({end})",
+    )
+    # the unfiltered query is not capped (it never reads rows)
+    got, end = hist_rows(HT, hlo, hhi, hw, "")
+    ok(sum(r["n"] for r in got if r["bucket"] is None) == N and end == "ended", "unfiltered HISTOGRAM unaffected by the cap")
+else:
+    print("SKIP  over-cap check (set QDB_HIST_CAP to the server's pubsub.histogram.max.rows)")
+
+# column added mid-partition (column top), then a symbol value that appears only after earlier data
+sql(f"create table {HT2} (ts timestamp, a symbol, id long) timestamp(ts) partition by hour wal")
+b2 = (NOW // 1000 // 3_600_000_000) * 3_600_000_000 - 3 * 3_600_000_000
+sql(
+    f"insert into {HT2} select cast({b2} + (x - 1) * 1000000 as timestamp), rnd_symbol('A', 'B'), x "
+    "from long_sequence(5000)"
+)
+wait_applied(HT2)
+sql(f"alter table {HT2} add column b symbol")
+sql(
+    f"insert into {HT2} select cast({b2} + 5000 * 1000000 + (x - 1) * 1000000 as timestamp), 'A', "
+    "5000 + x, rnd_symbol('X', 'Y') from long_sequence(5000)"
+)
+wait_applied(HT2)
+t2lo, t2hi, t2w = b2, b2 + 10_000 * 1_000_000, 900_000_000
+for col, vals in [("b", "('X')"), ("b", "('X', 'Y')"), ("a", "('A')")]:
+    got, end = hist_rows(HT2, t2lo, t2hi, t2w, f"WHERE {col} IN {vals}")
+    want = sql_hist(HT2, t2lo, t2hi, t2w, f"{col} in {vals}")
+    ok(norm_buckets(got) == want and end == "ended", f"column top: HISTOGRAM WHERE {col} IN {vals} = SQL ({sum(want.values())} rows)")
+# a symbol value added after the first query is found by the next one
+got, end = hist_rows(HT2, t2lo, t2hi, t2w, "WHERE b IN ('LATE')")
+ok(norm_buckets(got) == {} and end == "ended", "unknown symbol counts 0 before it exists")
+sql(f"insert into {HT2} values (cast({b2} + 9999 * 1000000 as timestamp), 'A', 99999, 'LATE')")
+wait_applied(HT2)
+got, end = hist_rows(HT2, t2lo, t2hi, t2w, "WHERE b IN ('LATE')")
+ok(sum(norm_buckets(got).values()) == 1 and end == "ended", "a symbol added after the data is counted by the next query")
+for tbl in (HT, HT2):
+    sql(f"drop table if exists {tbl}")
+
 print("--- events that end a stream")
 sql(
     f"create materialized view {MV} as (select ts, sym, count() c, sum(px) s from {T} sample by 1m) partition by hour"

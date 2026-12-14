@@ -27,7 +27,7 @@ final class Histogram {
      * @param width bucket width; bucket starts are epoch-aligned (like SAMPLE BY)
      */
     static Histogram compute(CairoEngine engine, TableToken token, long lo, long hi, long width) {
-        return compute(engine, token, lo, hi, width, null, null);
+        return compute(engine, token, lo, hi, width, null, null, 0, () -> false);
     }
 
     /**
@@ -36,13 +36,19 @@ final class Histogram {
      * symbol keys once, through the pinned reader's own symbol map (unknown values match nothing); each
      * bucket's rows are then counted by scanning that column's int keys between the bucket's row
      * boundaries (found by the same binary search). Buckets without a match are not listed.
+     * <p>
+     * The filtered scan touches one int per row of the range, so it is capped: once the rows it would
+     * read exceed {@code maxRows} (0 = no cap) it fails before reading the bucket that crosses the cap
+     * (see {@link Guards#rowCapExceeded}). {@code cancelled} is polled per bucket and ends the scan early.
      */
     static Histogram compute(CairoEngine engine, TableToken token, long lo, long hi, long width,
-                             String column, java.util.List<String> values) {
+                             String column, java.util.List<String> values, long maxRows,
+                             java.util.function.BooleanSupplier cancelled) {
         if (width <= 0 || hi < lo) {
             throw new IllegalArgumentException("need FROM <= TO and BUCKET > 0");
         }
         Histogram h = new Histogram();
+        long scanned = 0;
         try (TableReader r = engine.getReader(token)) {
             h.seqTxn = r.getSeqTxn();
             final int tsIndex = r.getMetadata().getTimestampIndex();
@@ -103,8 +109,19 @@ final class Histogram {
                     if (wanted == null) {
                         h.add(start, j - i);
                     } else {
+                        long from = Math.max(i, top);
+                        if (j > from) {
+                            if (Guards.rowCapExceeded(scanned, j - from, maxRows)) {
+                                throw new IllegalStateException("filtered HISTOGRAM would read more than " + maxRows
+                                        + " rows (pubsub.histogram.max.rows); narrow FROM/TO or use SQL");
+                            }
+                            scanned += j - from;
+                        }
+                        if (cancelled.getAsBoolean()) {
+                            throw new IllegalStateException("cancelled");
+                        }
                         long c = 0;
-                        for (long x = Math.max(i, top); x < j; x++) {
+                        for (long x = from; x < j; x++) {
                             int key = sym.getInt((x - top) << 2);
                             if (key >= 0 && key < wanted.length && wanted[key]) {
                                 c++;

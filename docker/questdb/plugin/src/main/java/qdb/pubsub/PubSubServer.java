@@ -35,6 +35,8 @@ public final class PubSubServer implements AutoCloseable {
     private final Map<String, TableHub> hubs = new HashMap<>();
     private final PinningContext sqlCtx;
     private final Thread thread;
+    /** filtered HISTOGRAM scans (off the pub/sub thread); a full queue rejects the query */
+    final java.util.concurrent.ThreadPoolExecutor histogramPool;
     private volatile boolean running = true;
 
     public PubSubServer(CairoEngine engine, PubSubConfig cfg) throws IOException {
@@ -50,6 +52,14 @@ public final class PubSubServer implements AutoCloseable {
         this.engine = engine;
         this.auth = new GatewayAuth(fp);
         this.cfg = cfg;
+        java.util.concurrent.atomic.AtomicInteger tid = new java.util.concurrent.atomic.AtomicInteger();
+        this.histogramPool = new java.util.concurrent.ThreadPoolExecutor(cfg.histogramThreads, cfg.histogramThreads,
+                0L, java.util.concurrent.TimeUnit.MILLISECONDS, new java.util.concurrent.ArrayBlockingQueue<>(16),
+                r -> {
+                    Thread t = new Thread(r, "questdb-pubsub-histogram-" + tid.incrementAndGet());
+                    t.setDaemon(true);
+                    return t;
+                });
         this.sqlCtx = new PinningContext(engine, 1);
         this.sqlCtx.with(AllowAllSecurityContext.INSTANCE);
         this.selector = Selector.open();
@@ -113,6 +123,7 @@ public final class PubSubServer implements AutoCloseable {
                 }
                 for (int i = 0; i < conns.size(); i++) {
                     QwpConn c = conns.get(i);
+                    c.pollHistogram();
                     work |= c.flush();
                     if (c.detachFromHub) {
                         detach(c);
@@ -391,6 +402,7 @@ public final class PubSubServer implements AutoCloseable {
             h.close();
         }
         hubs.clear();
+        histogramPool.shutdownNow();
         try {
             acceptor.close();
             selector.close();

@@ -75,6 +75,39 @@ public final class GuardsCheck {
             } catch (IllegalArgumentException expected) {
             }
         }
+        // filtered HISTOGRAM row cap: rowCapExceeded(scanned, next, cap)
+        eq("cap: under", false, Guards.rowCapExceeded(10, 5, 100));
+        eq("cap: exactly at", false, Guards.rowCapExceeded(95, 5, 100));
+        eq("cap: one over", true, Guards.rowCapExceeded(96, 5, 100));
+        eq("cap: single bucket over", true, Guards.rowCapExceeded(0, 101, 100));
+        eq("cap 0 = off", false, Guards.rowCapExceeded(Long.MAX_VALUE / 2, Long.MAX_VALUE / 4, 0));
+        eq("cap: no overflow near max", true, Guards.rowCapExceeded(Long.MAX_VALUE - 1, 5, Long.MAX_VALUE));
+        // filtered HISTOGRAM hand-off (worker -> connection)
+        HistogramJob j = new HistogramJob(7, 0);
+        eq("job: pending is not done", false, j.isDone());
+        eq("job: take before done", false, j.take());
+        Histogram hh = null; // the hand-off never looks inside (Histogram needs QuestDB classes at run time)
+        eq("job: complete", true, j.complete(hh));
+        eq("job: done", true, j.isDone());
+        eq("job: take once", true, j.take());
+        eq("job: take twice", false, j.take());
+        eq("job: cancel after take", false, j.cancel());
+        j = new HistogramJob(8, 0);
+        eq("job: cancel while pending", true, j.cancel());
+        eq("job: cancelled flag (worker polls)", true, j.isCancelled());
+        eq("job: late complete dropped", false, j.complete(hh));
+        eq("job: late fail dropped", false, j.fail("x"));
+        eq("job: never done after cancel", false, j.isDone());
+        eq("job: nothing to take after cancel", false, j.take());
+        eq("job: result released", true, j.result() == null);
+        j = new HistogramJob(9, 0);
+        j.complete(hh);
+        eq("job: cancel after done discards", true, j.cancel());
+        eq("job: take after cancel", false, j.take());
+        j = new HistogramJob(10, 0);
+        eq("job: fail", true, j.fail("boom"));
+        eq("job: fail taken", true, j.take());
+        eq("job: error text", "boom", j.error());
         if (failures > 0) {
             System.out.println(failures + " failure(s)");
             System.exit(1);

@@ -223,6 +223,14 @@ k, v = Stream("HISTOGRAM acl_a FROM 0 TO 4000000000000000 BUCKET 86400000000", q
     "ROWS", 10
 )
 ok(k == "ROWS", f"quant: HISTOGRAM needs select on any column ({k} {v})")
+k, v = Stream(
+    "HISTOGRAM acl_a FROM 0 TO 4000000000000000 BUCKET 86400000000 WHERE sym IN ('A')", quant
+).wait("ROWS", 10)
+ok(k == "ROWS", f"quant: HISTOGRAM WHERE on a granted column allowed ({k} {v})")
+k, v = Stream(
+    "HISTOGRAM acl_a FROM 0 TO 4000000000000000 BUCKET 86400000000 WHERE secret IN ('1')", quant
+).wait("ROWS", 10)
+ok(k == "END" and v != "ended", f"quant: HISTOGRAM WHERE on an ungranted column denied ({v})")
 s = Stream("SUBSCRIBE acl_a SNAPSHOT ALL", alice)
 k, v = s.wait("ROWS", 10)
 ok(k == "ROWS", f"alice: SUBSCRIBE acl_a streams ({k} {v})")

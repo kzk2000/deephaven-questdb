@@ -39,11 +39,18 @@ final class HistogramQuery {
         return sql.length() >= KEYWORD.length() && sql.subSequence(0, KEYWORD.length()).toString().equalsIgnoreCase(KEYWORD);
     }
 
-    static void run(CairoEngine engine, SecurityContext security, String sql, long rid, long initialCredit, Sink sink) {
+    /**
+     * Parses and authorizes on the calling (pub/sub) thread. An unfiltered query is O(buckets x log n) and
+     * is answered right here. A filtered one scans a column, so it goes to {@code pool} and the result
+     * comes back through the returned job ({@link #deliver}); null = already answered (or failed).
+     */
+    static HistogramJob run(CairoEngine engine, SecurityContext security, String sql, long rid, long initialCredit,
+                            Sink sink, java.util.concurrent.Executor pool, long maxRows) {
         String text = sql.trim().replaceAll(";$", "").trim();
-        Histogram h;
+        TableToken token;
+        Subscribe filter = null;
+        long lo, hi, width;
         try {
-            Subscribe filter = null;
             int where = Subscribe.findWhere(text);
             if (where >= 0) {
                 filter = Subscribe.parseFilterClause(text.substring(where + 5));
@@ -53,7 +60,7 @@ final class HistogramQuery {
             if (t.length != 8 || !t[2].equalsIgnoreCase("FROM") || !t[4].equalsIgnoreCase("TO") || !t[6].equalsIgnoreCase("BUCKET")) {
                 throw new IllegalArgumentException("usage: HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width> [WHERE <symbol column> IN ('a', ...)]");
             }
-            TableToken token = engine.getTableTokenIfExists(t[1].replace("\"", "").replace("'", ""));
+            token = engine.getTableTokenIfExists(t[1].replace("\"", "").replace("'", ""));
             if (token == null) {
                 throw new IllegalArgumentException("table does not exist: " + t[1]);
             }
@@ -64,14 +71,60 @@ final class HistogramQuery {
             if (denied != null) {
                 throw new IllegalArgumentException(denied);
             }
-            long lo = Long.parseLong(t[3]), hi = Long.parseLong(t[5]), width = Long.parseLong(t[7]);
-            h = filter == null
-                    ? Histogram.compute(engine, token, lo, hi, width)
-                    : Histogram.compute(engine, token, lo, hi, width, filter.filterColumn, filter.filterValues);
+            lo = Long.parseLong(t[3]);
+            hi = Long.parseLong(t[5]);
+            width = Long.parseLong(t[7]);
+            if (width <= 0 || hi < lo) {
+                throw new IllegalArgumentException("need FROM <= TO and BUCKET > 0");
+            }
         } catch (Throwable e) {
             sink.error(rid, QwpConstants.STATUS_PARSE_ERROR, "HISTOGRAM failed: " + e.getMessage());
+            return null;
+        }
+        if (filter == null) {
+            Histogram h;
+            try {
+                h = Histogram.compute(engine, token, lo, hi, width);
+            } catch (Throwable e) {
+                sink.error(rid, QwpConstants.STATUS_PARSE_ERROR, "HISTOGRAM failed: " + e.getMessage());
+                return null;
+            }
+            emit(h, rid, initialCredit, sink);
+            return null;
+        }
+        final HistogramJob job = new HistogramJob(rid, initialCredit);
+        final String column = filter.filterColumn;
+        final java.util.List<String> values = filter.filterValues;
+        final TableToken tok = token;
+        final long l = lo, u = hi, w = width;
+        try {
+            pool.execute(() -> {
+                try {
+                    job.complete(Histogram.compute(engine, tok, l, u, w, column, values, maxRows, job::isCancelled));
+                } catch (Throwable e) {
+                    job.fail("HISTOGRAM failed: " + e.getMessage());
+                }
+            });
+        } catch (java.util.concurrent.RejectedExecutionException e) {
+            sink.error(rid, QwpConstants.STATUS_PARSE_ERROR, "HISTOGRAM failed: too many filtered HISTOGRAMs running; retry shortly");
+            return null;
+        }
+        return job;
+    }
+
+    /** Pub/sub thread: hands a finished job's outcome to the connection (once). */
+    static void deliver(HistogramJob job, Sink sink) {
+        if (!job.take()) {
             return;
         }
+        if (job.error() != null) {
+            sink.error(job.requestId, QwpConstants.STATUS_PARSE_ERROR, job.error());
+        } else {
+            emit(job.result(), job.requestId, job.initialCredit, sink);
+        }
+    }
+
+    private static void emit(Histogram h, long rid, long initialCredit, Sink sink) {
         ObjList<QwpEgressColumnDef> d = new ObjList<>();
         for (String name : new String[]{"bucket", "n", "seq_txn"}) {
             QwpEgressColumnDef def = new QwpEgressColumnDef();

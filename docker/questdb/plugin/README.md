@@ -97,7 +97,20 @@ each bucket's rows, located by the same binary search, are counted by scanning t
 (O(rows in range), unlike the unfiltered O(buckets x log rows)). Same columns and `seq_txn`; buckets
 with no matching row are left out, like `GROUP BY`. A non-SYMBOL or unknown column is rejected, and
 the filter column must be granted (`select t(cols)` must include it; the unfiltered form still needs
-any column). The unfiltered path is unchanged.
+any column). The unfiltered path is unchanged and still runs on the pub/sub thread.
+
+Cost of the filtered form: one int read per row of the range (about 0.1-1 s per 10-50 million rows,
+more when the partitions are cold), and anyone with `select` on the column can ask for any range, so
+it is bounded two ways. It runs on a small worker pool (`pubsub.histogram.threads`, default 1; 16
+queued queries at most, then "too many filtered HISTOGRAMs running") that holds the pinned reader
+and releases it itself; the finished result is picked up by the connection's pub/sub thread
+(`HistogramJob`: a connection that closed meanwhile cancels the job, the worker stops at its next
+bucket and drops the result). A subscriber's latency therefore does not depend on it. And a row cap,
+`pubsub.histogram.max.rows` (default 50,000,000, 0 = off) fails the query before the bucket that
+would cross it is read ("filtered HISTOGRAM would read more than N rows (pubsub.histogram.max.rows);
+narrow FROM/TO or use SQL"). A bitmap index on the symbol column would answer without touching other
+rows, but the tables here do not index their symbols and it was not built; a client that needs a
+multi-day count per symbol should use a `BUCKET` that keeps each request under the cap.
 
 `SINCE` is how a client that pages older history itself, or reconnects, attaches the stream at a
 fixed watermark. Each `SUBSCRIBE` may end with the optional symbol filter below. Keywords are
@@ -256,6 +269,8 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
 | `pubsub.port` | 9010 | QWP subscription port |
 | `pubsub.dedup.window.seconds` | 600 | dedup memory horizon (row-timestamp seconds) |
 | `pubsub.max.pending.rows` | 2,000,000 | per subscriber; beyond it the subscriber is cut off |
+| `pubsub.histogram.threads` | 1 | worker threads for filtered `HISTOGRAM` scans (off the pub/sub thread) |
+| `pubsub.histogram.max.rows` | 50,000,000 | rows one filtered `HISTOGRAM` may read; over it the query fails naming this setting (0 = no cap) |
 | `pubsub.max.snapshot.rows` | 5,000,000 | cap per SNAPSHOT; in practice `pubsub.max.pending.rows` (2,000,000) bites first, because the whole snapshot is buffered for the subscriber before the first frame is sent (the scan stops there) |
 | `pubsub.max.batch.rows` | 65,536 | rows per RESULT_BATCH frame |
 | `pubsub.send.buffer.bytes` | 4 MiB | per connection; one frame must fit |

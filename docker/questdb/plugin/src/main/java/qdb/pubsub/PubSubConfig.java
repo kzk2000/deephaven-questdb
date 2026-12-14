@@ -14,6 +14,10 @@ public final class PubSubConfig {
     public final long maxPendingRows = num("pubsub.max.pending.rows", 2_000_000);
     /** cap on rows a single SNAPSHOT may return */
     public final long maxSnapshotRows = num("pubsub.max.snapshot.rows", 5_000_000);
+    /** worker threads for filtered HISTOGRAM scans (they run off the pub/sub thread) */
+    public final int histogramThreads = (int) Math.max(1, num("pubsub.histogram.threads", 1));
+    /** cap on rows one filtered HISTOGRAM may read; over it the query fails (0 = no cap) */
+    public final long histogramMaxRows = num("pubsub.histogram.max.rows", 50_000_000);
     /** per-connection send buffer; one RESULT_BATCH frame must fit */
     public final int sendBufferBytes = (int) num("pubsub.send.buffer.bytes", 4L << 20);
     /** max rows per RESULT_BATCH frame (client may ask for fewer) */
@@ -65,6 +69,8 @@ public final class PubSubConfig {
                 + ", dedupWindowSeconds=" + dedupWindowSeconds
                 + ", maxPendingRows=" + maxPendingRows
                 + ", maxSnapshotRows=" + maxSnapshotRows
+                + ", histogramThreads=" + histogramThreads
+                + ", histogramMaxRows=" + histogramMaxRows
                 + ", sendBufferBytes=" + sendBufferBytes
                 + ", maxBatchRows=" + maxBatchRows
                 + ", progressIdleMillis=" + progressIdleMillis

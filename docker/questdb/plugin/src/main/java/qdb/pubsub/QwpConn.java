@@ -73,6 +73,7 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
     private long startSeq = Long.MAX_VALUE;
     private ObjList<QwpEgressColumnDef> defs;
     private boolean firstBatchPending;
+    private HistogramJob histogramJob; // a filtered HISTOGRAM running on a worker thread
     private boolean finite;          // a finite result (HISTOGRAM): RESULT_END once drained
     private long finiteRows;
     private boolean cacheResetPending;
@@ -300,7 +301,7 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
 
     private void onQuery(long payload, int len) {
         long rid = len >= 9 ? Unsafe.getLong(payload + 1) : 0;
-        if (streaming || errMessage != null) {
+        if (streaming || errMessage != null || histogramJob != null) {
             queueError(rid, QwpConstants.STATUS_PARSE_ERROR, "one subscription per connection; open another connection");
             return;
         }
@@ -318,7 +319,8 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
         }
         if (HistogramQuery.matches(decoder.sql)) {
             requestId = rid;
-            HistogramQuery.run(server.engine, securityContext, decoder.sql.toString(), rid, decoder.initialCredit, finiteSink);
+            histogramJob = HistogramQuery.run(server.engine, securityContext, decoder.sql.toString(), rid,
+                    decoder.initialCredit, finiteSink, server.histogramPool, cfg.histogramMaxRows);
             return;
         }
         Subscribe req;
@@ -553,6 +555,15 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
         return false;
     }
 
+    /** Pub/sub thread, once per loop turn: takes the result of a filtered HISTOGRAM a worker finished. */
+    void pollHistogram() {
+        HistogramJob j = histogramJob;
+        if (j != null && !closed && j.isDone()) {
+            histogramJob = null;
+            HistogramQuery.deliver(j, finiteSink);
+        }
+    }
+
     boolean hasPendingOutput() {
         return outStart < outEnd;
     }
@@ -695,6 +706,10 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
         closed = true;
         streaming = false;
         detachFromHub = true;
+        if (histogramJob != null) {
+            histogramJob.cancel(); // the worker stops at its next bucket and drops the result
+            histogramJob = null;
+        }
         LOG.info().$("pubsub client disconnected [remote=").$(remote()).$(", reason=").$(why).I$();
         try {
             key.cancel();
