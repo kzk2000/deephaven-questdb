@@ -69,7 +69,9 @@ def close_all():
 # create, or env QDB_WRITER_STAMPED (comma separated, replaces the default set).
 WRITER_STAMPED = set(
     t.strip()
-    for t in os.environ.get("QDB_WRITER_STAMPED", "orderbooks,bbo,trades,perps_liquidity").split(",")
+    for t in os.environ.get("QDB_WRITER_STAMPED", "orderbooks,bbo,trades,perps_liquidity").split(
+        ","
+    )
     if t.strip()
 )
 CLIENT_STAMPED_SETTLE_MS = (
@@ -137,4 +139,3 @@ def tds_table(
         host, http_port, port, table_name, opts
     )
     return TdsTable(j_tds)
-

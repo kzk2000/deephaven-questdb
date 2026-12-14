@@ -13,10 +13,8 @@ and checks that no position ever changes. At the end the table view must equal Q
 Requires questdb and pyarrow (the same pinned versions as make pytest).
 """
 
-import json
 import os
 import random
-import socket
 import sys
 import threading
 import time
@@ -29,13 +27,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "data/deephaven/not
 import questdb
 import pyarrow as pa
 import pyarrow.compute as pc
-import qdb_prefix  # noqa: E402
+from _qdb import HTTP, ilp, sql  # noqa: E402
 from qdb_hybrid_core import OP_SNAPSHOT, OP_UPDATE, LiveFeed, LiveIndex, history_from_buckets, start_live  # noqa: E402
 
 SECONDS = float(sys.argv[1])
 T = "live_e2e"
 SETTLE = 150_000  # 0.15 s in micros
-HTTP = os.environ.get("QDB_HTTP", "http://localhost:9000")
 PUBSUB = os.environ.get("QDB_PUBSUB", "localhost:9010")
 URL = HTTP + "/exp?query="
 
@@ -47,7 +44,7 @@ def sql_rows(q):
 
 
 def exec_sql(q):
-    urllib.request.urlopen(HTTP + "/exec?query=" + urllib.parse.quote(q), timeout=30).read()
+    sql(q)
 
 
 class Ops:
@@ -110,8 +107,7 @@ LATE_FRACTION = float(sys.argv[2]) if len(sys.argv) > 2 else 0.01
 
 
 def post(body):
-    req = urllib.request.Request(HTTP + "/write", data=body.encode(), method="POST")
-    urllib.request.urlopen(req, timeout=30).read()
+    ilp([body])
 
 
 def ingest():

@@ -86,7 +86,7 @@ def test_auto_flush_interval_comes_from_the_environment(mock_connect, mock_sende
 def test_default_protocol_is_qwp_with_short_auto_flush(mock_connect, mock_sender):
     writer = QuestDBWriter(host="questdb", verbose=False, flush_mode="interval")
     assert writer.protocol == "ws"
-    assert writer.conf == "ws::addr=questdb:9000;auto_flush_interval=25;"
+    assert writer.conf == "ws::addr=questdb:9000;auto_flush_interval=50;"
     mock_connect.assert_called_once()
     assert mock_connect.call_args.args[0] == writer.conf
     assert mock_connect.call_args.kwargs["error_handler"] is writer._error_handler
@@ -740,7 +740,7 @@ def test_adaptive_disables_the_sdk_interval_and_interval_mode_keeps_it(mock_conn
     assert w.conf == "ws::addr=questdb:9000;auto_flush_interval=off;"
     w.close()
     w = QuestDBWriter(host="questdb", verbose=False, flush_mode="interval")
-    assert w.conf == "ws::addr=questdb:9000;auto_flush_interval=25;"
+    assert w.conf == "ws::addr=questdb:9000;auto_flush_interval=50;"
     w.close()
 
 

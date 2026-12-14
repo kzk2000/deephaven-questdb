@@ -9,19 +9,16 @@ arrives once as an update), WHERE symbol IN, HISTOGRAM vs SQL, and the events th
 Never point it at a production server. Requires questdb (the SDK) and pyarrow.
 """
 
-import json
 import os
 import queue
 import sys
 import threading
 import time
-import urllib.parse
-import urllib.request
 
 import pyarrow as pa
 import questdb
+from _qdb import HTTP, ilp, sql  # noqa: F401
 
-HTTP = os.environ.get("QDB_HTTP", "http://localhost:9000")
 PUBSUB = os.environ.get("QDB_PUBSUB", "localhost:9010")
 PASS = FAIL = 0
 
@@ -36,21 +33,8 @@ def ok(cond, what):
         print(f"FAIL  {what}")
 
 
-def sql(q):
-    with urllib.request.urlopen(HTTP + "/exec?query=" + urllib.parse.quote(q), timeout=30) as r:
-        d = json.loads(r.read())
-    if "error" in d:
-        raise RuntimeError(f"{q}: {d['error']}")
-    return d.get("dataset", [])
-
-
 def one(q):
     return sql(q)[0][0]
-
-
-def ilp(lines):
-    req = urllib.request.Request(HTTP + "/write", data="".join(lines).encode(), method="POST")
-    urllib.request.urlopen(req, timeout=30).read()
 
 
 def wait_applied(table, timeout=20):

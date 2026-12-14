@@ -25,7 +25,6 @@ Usage:
 import asyncio
 import collections
 import itertools
-import json
 import os
 import time
 

@@ -15,21 +15,29 @@ H3  The hub must not keep a TableReader checked out between polls (it pinned the
 Never point it at a production server. Requires questdb (the SDK) and pyarrow.
 """
 
-import json
 import os
 import sys
 import threading
 import time
-import urllib.parse
-import urllib.request
 
 import numpy as np
 import questdb
+from _qdb import HTTP  # noqa: F401
+from _qdb import ilp as _ilp
+from _qdb import sql as _sql
 
-HTTP = os.environ.get("QDB_HTTP", "http://localhost:9000")
 PUBSUB = os.environ.get("QDB_PUBSUB", "localhost:9010")
 PRELOAD = int(sys.argv[1]) if len(sys.argv) > 1 else 300_000
 T = "test_snap_race"
+
+
+def sql(q):
+    return _sql(q, timeout=60)
+
+
+def ilp(lines):
+    _ilp(lines, timeout=60)
+
 PASS = FAIL = 0
 
 
@@ -38,19 +46,6 @@ def ok(cond, what):
     PASS += cond
     FAIL += not cond
     print(("PASS  " if cond else "FAIL  ") + what)
-
-
-def sql(q):
-    with urllib.request.urlopen(HTTP + "/exec?query=" + urllib.parse.quote(q), timeout=60) as r:
-        d = json.loads(r.read())
-    if "error" in d:
-        raise RuntimeError(f"{q}: {d['error']}")
-    return d.get("dataset", [])
-
-
-def ilp(lines):
-    req = urllib.request.Request(HTTP + "/write", data="".join(lines).encode(), method="POST")
-    urllib.request.urlopen(req, timeout=60).read()
 
 
 def wait_applied(timeout=60):

@@ -20,22 +20,19 @@ against disposable containers (Deephaven whose host `questdb` is the disposable 
 
 import os
 import socket
+import sys
 import time
-import urllib.parse
-import urllib.request
+from pathlib import Path
 
 from pydeephaven import Session
 
+# shared REST helper of the QuestDB plugin tests (QDB_HTTP / QDB_HOST + QDB_HTTP_PORT)
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "questdb/plugin/test"))
+from _qdb import sql  # noqa: E402
+
 T = "test_dh_resume"
 DH_PORT = int(os.environ.get("DH_PORT", "10000"))
-HTTP_PORT = os.environ.get("QDB_HTTP_PORT", "9000")
 ILP_PORT = int(os.environ.get("QDB_ILP_PORT", "9009"))
-
-
-def sql(q):
-    return urllib.request.urlopen(
-        f"http://localhost:{HTTP_PORT}/exec?query=" + urllib.parse.quote(q), timeout=30
-    ).read()
 
 
 def send(sock, lo, hi):
