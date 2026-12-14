@@ -144,7 +144,7 @@ backup:
 	rc=0; tar -C data/questdb -cf "$$out.part" . || rc=$$?; \
 	release; \
 	if [ $$rc -gt 1 ]; then echo "tar failed ($$rc)"; exit $$rc; fi; \
-	if [ $$rc = 1 ]; then echo "note: tar saw files change while reading (QuestDB's own non-WAL sys.* tables; WAL tables are covered by the checkpoint)"; fi; \
+	if [ $$rc = 1 ]; then echo "note: tar saw files change while reading (expected: WAL apply keeps appending during the checkpoint; a restore (_restore) truncates every table to its checkpointed state)"; fi; \
 	mv "$$out.part" "$$out"; \
 	tar -tf "$$out" >/dev/null; \
 	echo "✓ $$out ($$(du -h "$$out" | cut -f1))"; \
