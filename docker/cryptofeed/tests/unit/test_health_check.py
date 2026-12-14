@@ -205,3 +205,21 @@ def test_container_env_silent_without_docker(monkeypatch):
 
     monkeypatch.setattr(hc.subprocess, "run", boom)
     assert hc.container_orderbooks_env() is None
+
+
+def test_cryptofeed_container_flag(monkeypatch):
+    seen = []
+
+    def fake_env(container="cryptofeed"):
+        seen.append(container)
+        return "0"
+
+    monkeypatch.setattr(hc, "container_orderbooks_env", fake_env)
+    monkeypatch.setattr(hc, "run_check", lambda *a, **k: ([], {}))
+    monkeypatch.delenv("CRYPTOFEED_CONTAINER", raising=False)
+    assert hc.main(["--url", "http://127.0.0.1:1"]) == 0
+    assert hc.main(["--url", "http://127.0.0.1:1", "--cryptofeed-container", "e2e-cryptofeed"]) == 0
+    monkeypatch.setenv("CRYPTOFEED_CONTAINER", "side-cryptofeed")
+    assert hc.main(["--url", "http://127.0.0.1:1"]) == 0
+    assert hc.main(["--url", "http://127.0.0.1:1", "--orderbooks", "on"]) == 0  # not inspected
+    assert seen == ["cryptofeed", "e2e-cryptofeed", "side-cryptofeed"]

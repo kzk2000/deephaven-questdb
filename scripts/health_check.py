@@ -432,12 +432,21 @@ def main(argv=None):
         help="expect orderbooks rows (auto: INGEST_ORDERBOOKS of the running cryptofeed "
         "container, else the host environment, else on)",
     )
+    ap.add_argument(
+        "--cryptofeed-container",
+        default=os.environ.get("CRYPTOFEED_CONTAINER", "cryptofeed"),
+        metavar="NAME",
+        help="container --orderbooks auto inspects (env CRYPTOFEED_CONTAINER; default cryptofeed): "
+        "name a side stack's, e.g. e2e-cryptofeed, so it does not read the live one",
+    )
     ap.add_argument("--json", action="store_true", help="JSON output")
     ap.add_argument("--webhook", metavar="URL", help="POST the JSON result here when unhealthy")
     args = ap.parse_args(argv)
 
     perps = [v.strip().upper() for v in args.perps.split(",") if v.strip()]
-    cont = container_orderbooks_env() if args.orderbooks == "auto" else None
+    cont = (
+        container_orderbooks_env(args.cryptofeed_container) if args.orderbooks == "auto" else None
+    )
     books_on = resolve_orderbooks(args.orderbooks, container_value=cont)
     problems, snap = run_check(args.url, parse_sets(args.set), args.pubsub, perps, books_on)
     result = {
