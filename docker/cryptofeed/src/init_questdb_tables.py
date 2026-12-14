@@ -10,6 +10,7 @@ import sys
 import time
 
 import liquidity
+from rest_sql import rest_sql
 
 # Retention: every table and materialized view without a policy of its own keeps 3 days (QuestDB
 # drops older hourly partitions). Own policies: orderbooks 1 HOURS (orderbooks_1s keeps the
@@ -22,6 +23,11 @@ RETENTION = os.environ.get("QUESTDB_RETENTION", "3 DAYS")
 # would collapse distinct trades, so the writer always sends one (see questdb_writer.py).
 TRADES_DEDUP_KEYS = ("timestamp", "exchange", "symbol", "trade_id")
 TRADES_DEDUP_SQL = f"ALTER TABLE trades DEDUP ENABLE UPSERT KEYS({', '.join(TRADES_DEDUP_KEYS)})"
+# orderbooks / bbo: a QWP frame sent twice (the client's reconnect replay after a QuestDB
+# restart, the store-and-forward replay after a writer crash) repeats the same bytes, i.e. the
+# same writer stamp, and collapses. receipt_timestamp is in the key so rows sharing a stamp
+# (opt-in server stamps: one per frame) are never merged.
+BOOKS_DEDUP_KEYS = ("timestamp", "exchange", "symbol", "receipt_timestamp")
 
 # Columns that make spot and derivatives comparable. `size` is always base coin; these keep what
 # the venue sent and how to convert it (see perps.py). Spot rows: contract_size 1, size_unit BASE,
@@ -32,8 +38,19 @@ TRADES_EXTRA_COLUMNS = (
     ("contract_size", "DOUBLE"),
     ("contract_type", "SYMBOL CAPACITY 16 CACHE"),
     ("notional_usd", "DOUBLE"),
-    # the designated `timestamp` is when we received the row; this is the venue's own time
+    # the designated `timestamp` is the shared writer's stamp (commit order); these are the
+    # venue's own time and the time cryptofeed received the row (see INGEST.md, "which timestamp")
     ("exchange_timestamp", "TIMESTAMP_NS"),
+    ("receipt_timestamp", "TIMESTAMP_NS"),
+)
+
+
+# perps_liquidity: designated timestamp = the shared writer's stamp like trades / orderbooks /
+# bbo (it was the venue's book time); receipt of the newest book update the row was computed
+# from, and the venue's time, as separate columns (added to existing tables by init)
+LIQUIDITY_EXTRA_COLUMNS = (
+    ("exchange_timestamp", "TIMESTAMP_NS"),
+    ("receipt_timestamp", "TIMESTAMP_NS"),
 )
 
 
@@ -47,6 +64,7 @@ def _liquidity_ddl():
     ]
     columns += [f"{name} LONG" for name in liquidity.LIQUIDITY_LONG_COLUMNS]
     columns += [f"{name} DOUBLE" for name in liquidity.LIQUIDITY_DOUBLE_COLUMNS]
+    columns += [f"{name} {typ}" for name, typ in LIQUIDITY_EXTRA_COLUMNS]
     body = ",\n        ".join(columns)
     return (
         f"CREATE TABLE IF NOT EXISTS perps_liquidity (\n        {body}\n"
@@ -257,7 +275,8 @@ def ensure_trades_table(host, http_port, table="trades"):
             contract_size DOUBLE,
             contract_type SYMBOL CAPACITY 16 CACHE,
             notional_usd DOUBLE,
-            exchange_timestamp TIMESTAMP_NS
+            exchange_timestamp TIMESTAMP_NS,
+            receipt_timestamp TIMESTAMP_NS
         ) TIMESTAMP(timestamp) PARTITION BY HOUR TTL {RETENTION} WAL
     """
     result = execute_sql(host, http_port, ddl)
@@ -287,9 +306,9 @@ def ensure_trades_table(host, http_port, table="trades"):
         )
 
 
-# orderbooks and bbo: the designated `timestamp` is assigned by QuestDB when the row arrives
-# (QWP at=ServerTimestamp), so every writer appends in time order and a commit rarely needs an
-# out-of-order merge. The cryptofeed process's own receipt time is kept in `receipt_timestamp`.
+# trades, orderbooks and bbo: the designated `timestamp` is the shared writer's strictly
+# increasing stamp (QuestDBWriter._stamp), so one sender appends in time order and a commit rarely
+# needs an out-of-order merge. The cryptofeed process's receipt time is `receipt_timestamp`.
 ORDERBOOKS_EXTRA_COLUMNS = (
     ("exchange_timestamp", "TIMESTAMP_NS"),
     ("receipt_timestamp", "TIMESTAMP_NS"),
@@ -331,6 +350,20 @@ def ensure_columns(host, http_port, table, wanted):
     return added
 
 
+def ensure_dedup(host, http_port, table, keys):
+    """DEDUP UPSERT KEYS(keys) on `table`, only when its key set differs (every ALTER ends the
+    push subscriptions on the table). Returns True when it altered."""
+    wait_applied(host, http_port, table)
+    rows = _rows(host, http_port, f"SELECT \"column\", upsertKey FROM table_columns('{table}')")
+    if not rows or not dedup_differs([(r[0], r[-1]) for r in rows], keys):
+        return False
+    sql = f"ALTER TABLE {table} DEDUP ENABLE UPSERT KEYS({', '.join(keys)})"
+    r = execute_sql(host, http_port, sql)
+    ok = bool(r and r.get("ddl") == "OK")
+    print(f"    {'✅ DEDUP UPSERT KEYS set for ' + table if ok else '⚠️  DEDUP warning: ' + str(r)}")
+    return ok
+
+
 def ensure_bbo_table(host, http_port, table="bbo"):
     """Create the 1-level top-of-book table (idempotent, never drops). `table` is a parameter so
     tests can use a throwaway test_* table."""
@@ -339,6 +372,7 @@ def ensure_bbo_table(host, http_port, table="bbo"):
         print(f"    ⚠️  {table}: {'no response' if result is None else result.get('error', result)}")
     if table == "bbo":
         ensure_ttl(host, http_port, f"ALTER TABLE bbo SET TTL {BBO_TTL}")
+    ensure_dedup(host, http_port, table, BOOKS_DEDUP_KEYS)
 
 
 def init_perps_liquidity(host, http_port):
@@ -368,6 +402,8 @@ def init_perps_liquidity(host, http_port):
         else:
             error = "no response" if result is None else result.get("error", result)
             print(f"    ⚠️  {label}: {error}")
+    ensure_columns(host, http_port, "perps_liquidity", LIQUIDITY_EXTRA_COLUMNS)
+    ensure_dedup(host, http_port, "perps_liquidity", BOOKS_DEDUP_KEYS)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -440,8 +476,8 @@ def init_scale_tables(host, http_port):
             print(f"    ✅ {name}")
         else:
             print(f"    ⚠️  {name}: {result}")
-    # discarded: rows a producer discarded because the shared books writer was down too long
-    # resent: frames a producer sent again after a lost books-writer connection (possible
+    # discarded: rows a producer discarded because the shared shared writer was down too long
+    # resent: frames a producer sent again after a lost shared-writer connection (possible
     # duplicates in orderbooks / bbo)
     ensure_columns(host, http_port, "ingest_stats", (("discarded", "LONG"), ("resent", "LONG")))
     for table in ("trades", "orderbooks", "bbo"):
@@ -467,32 +503,8 @@ def refresh_invalid_views(host, http_port):
 
 
 def execute_sql(host, port, sql):
-    """Execute SQL via QuestDB HTTP REST API"""
-    import json
-    import urllib.parse
-    import urllib.request
-
-    url = f"http://{host}:{port}/exec"
-    params = urllib.parse.urlencode({"query": sql})
-    full_url = f"{url}?{params}"
-
-    # QUESTDB_TOKEN: bearer token when QuestDB runs with access control (multi-tenant mode)
-    headers = (
-        {"Authorization": f"Bearer {os.environ['QUESTDB_TOKEN']}"}
-        if os.environ.get("QUESTDB_TOKEN")
-        else {}
-    )
-    try:
-        with urllib.request.urlopen(urllib.request.Request(full_url, headers=headers)) as response:
-            result_text = response.read().decode()
-            if result_text.strip() == "":
-                # Empty response likely means successful DDL with no result
-                return {"ddl": "OK"}
-            result = json.loads(result_text)
-            return result
-    except Exception as e:
-        print(f"Error executing SQL: {e}")
-        return None
+    """Execute SQL via QuestDB HTTP REST API (QUESTDB_TOKEN: bearer token in multi-tenant mode)"""
+    return rest_sql(f"http://{host}:{port}/exec", sql, os.environ.get("QUESTDB_TOKEN") or None)
 
 
 def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=30):
@@ -574,6 +586,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
     print("    Configuring TTL: orderbooks (1 HOURS)")
     ensure_ttl(host, http_port, "ALTER TABLE orderbooks SET TTL 1 HOURS")
     ensure_columns(host, http_port, "orderbooks", ORDERBOOKS_EXTRA_COLUMNS)
+    ensure_dedup(host, http_port, "orderbooks", BOOKS_DEDUP_KEYS)
 
     print("  Creating table: bbo")
     ensure_bbo_table(host, http_port)
@@ -653,7 +666,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
     print()
     print("📊 Ready for crypto data ingestion!")
     print("   - trades: individual trade events (DEDUP on timestamp, exchange, symbol, trade_id)")
-    print("   - orderbooks: DOUBLE[][] bid/ask levels, server-assigned timestamps")
+    print("   - orderbooks: DOUBLE[][] bid/ask levels, stamped by the shared writer (DEDUP)")
     print("   - orderbooks_1s: 1-second sampled orderbook snapshots")
     print()
 

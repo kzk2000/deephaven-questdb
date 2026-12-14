@@ -11,6 +11,10 @@ from pathlib import Path
 
 import pytest
 
+# Never write __pycache__ next to imported sources: the notebook libs live in the folder the
+# Deephaven IDE shows, so cached bytecode there would appear in its file explorer.
+sys.dont_write_bytecode = True
+
 # Add src directory to path
 src_path = Path(__file__).parent.parent / "src"
 sys.path.insert(0, str(src_path))

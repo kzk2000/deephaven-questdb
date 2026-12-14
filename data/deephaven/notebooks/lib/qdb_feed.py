@@ -1,9 +1,8 @@
 """
 Append-only ticking Deephaven tables fed from QuestDB.
 
-How it differs from the TableDataService live table (qdb_backend): that one addresses rows by
-position, so it can only show a settled prefix of the table (rows older than `settle_seconds`,
-0.3 s by default, see qdb_prefix) to keep positions from moving. This module needs no positions: a background thread
+How it differs from the Java TableDataService live table (qdb_live.tds_table): that one addresses
+rows by position over a settled, exact prefix. This module needs no positions: a background thread
 polls QuestDB for rows at or after a rolling watermark, de-duplicates them, and publishes each
 new row exactly once through a Deephaven table publisher. Rows are owned by the engine and never
 move, so rows appear within a poll (0.25 s) of becoming visible. A row that shows up late

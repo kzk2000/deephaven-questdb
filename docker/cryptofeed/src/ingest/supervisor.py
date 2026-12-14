@@ -2,10 +2,10 @@
 
     FEEDS_CONFIG=/cryptofeed/feeds.yaml python -m src.ingest.supervisor
 
-Each worker (src/ingest/worker.py) and each legacy feed (feeds.yaml `legacy:`) is a child
+Each worker (src/ingest/worker.py) and each extra process (feeds.yaml `processes:`) is a child
 process; a child that exits is restarted after a backoff (1 s doubling to 60 s, reset after a
-minute of uptime). SIGTERM stops everything: producers get 10 s to flush, then the books writer
-its own 10 s to read what they sent and flush (it drains for BOOKS_DRAIN_SECONDS, default 8).
+minute of uptime). SIGTERM stops everything: producers get 10 s to flush, then the shared writer
+its own 10 s to read what they sent and flush (it drains for WRITER_DRAIN_SECONDS, default 8).
 """
 
 import os
@@ -14,8 +14,8 @@ import subprocess
 import sys
 import time
 
-from src.ingest.books_channel import DEFAULT_SOCKET
-from src.ingest.config import BOOKS_WRITER_MODES, LEGACY_SCRIPTS, build_plan, load
+from src.ingest.config import PROCESSES, build_plan, load
+from src.ingest.writer_channel import DEFAULT_SOCKET
 from src.questdb_writer import default_host
 
 PLAN_PATH = os.environ.get("INGEST_PLAN", "/tmp/ingest-plan.json")
@@ -51,8 +51,8 @@ class Child:
         self.next_start = now + delay
 
 
-def books_writer_env(settings):
-    """The books writer's environment: it takes the plan's `flush_ms` and `stats_seconds`
+def shared_writer_env(settings):
+    """The shared writer's environment: it takes the plan's `flush_ms` and `stats_seconds`
     (feeds.yaml `defaults`), like the workers, not just whatever the container env says."""
     env = dict(os.environ)
     if settings.get("flush_ms") is not None:
@@ -75,24 +75,20 @@ def main():
     print(f"[supervisor] {cfg_path}: {len(plan.workers)} workers\n{plan.summary()}", flush=True)
     if os.environ.get("INGEST_SKIP_INIT") != "1":
         init_tables()
-    mode = (os.environ.get("BOOKS_WRITER") or plan.settings.get("books_writer", "shared")).lower()
-    if mode not in BOOKS_WRITER_MODES:
-        sys.exit(f"BOOKS_WRITER must be one of {BOOKS_WRITER_MODES}, got {mode!r}")
-    shared = []
-    if mode == "shared":
-        # children inherit the socket path: workers and the perps feed route orderbooks / bbo
-        # rows to the books writer; it is started first and stopped last
-        os.environ["BOOKS_SOCKET"] = os.environ.get("BOOKS_SOCKET") or DEFAULT_SOCKET
-        shared = [
-            Child(
-                "books-writer",
-                [sys.executable, "-m", "src.ingest.books_writer"],
-                env=books_writer_env(plan.settings),
-            )
-        ]
-    else:
-        os.environ.pop("BOOKS_SOCKET", None)
-    print(f"[supervisor] books_writer: {mode}", flush=True)
+    # every child (workers, shared writer, perps) inherits the flush mode; the env var wins
+    os.environ["QUESTDB_FLUSH_MODE"] = os.environ.get("QUESTDB_FLUSH_MODE") or plan.settings.get(
+        "flush_mode", "adaptive"
+    )
+    # children inherit the socket path: workers and the perps feed route trades, orderbooks, bbo
+    # and perps_liquidity rows to the shared writer; it is started first and stopped last
+    os.environ["WRITER_SOCKET"] = os.environ.get("WRITER_SOCKET") or DEFAULT_SOCKET
+    shared = [
+        Child(
+            "shared-writer",
+            [sys.executable, "-m", "src.ingest.shared_writer"],
+            env=shared_writer_env(plan.settings),
+        )
+    ]
     children = (
         shared
         + [
@@ -110,7 +106,7 @@ def main():
             )
             for i in range(len(plan.workers))
         ]
-        + [Child(f"legacy {x}", [sys.executable, LEGACY_SCRIPTS[x]]) for x in plan.legacy]
+        + [Child(x, [sys.executable, "-m", PROCESSES[x]]) for x in plan.processes]
     )
 
     stopping = []
@@ -126,8 +122,8 @@ def main():
             c.poll(now)
         time.sleep(0.5)
     print("[supervisor] stopping", flush=True)
-    # producers first (they hand their last rows to the books writer and close their side),
-    # then the books writer, which reads those connections to EOF and flushes: its own deadline
+    # producers first (they hand their last rows to the shared writer and close their side),
+    # then the shared writer, which reads those connections to EOF and flushes: its own deadline
     for group in ([c for c in children if c not in shared], shared):
         deadline = time.time() + 10
         for c in group:

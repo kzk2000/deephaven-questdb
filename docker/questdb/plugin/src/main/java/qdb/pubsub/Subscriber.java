@@ -15,6 +15,13 @@ interface Subscriber {
         return true;
     }
 
+    /**
+     * Called by the hub after every poll, with the seqTxn it has fully processed: the subscriber may queue a
+     * progress marker ("you have every matching row up to this txn"). Default: not interested.
+     */
+    default void onProgress(long publishedSeqTxn, long nowMillis) {
+    }
+
     /** The hub cannot continue this stream; the subscriber must end it with this message. */
     void onFailure(byte status, String message);
 }

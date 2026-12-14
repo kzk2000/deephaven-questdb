@@ -15,42 +15,37 @@ H3  The hub must not keep a TableReader checked out between polls (it pinned the
 Never point it at a production server. Requires questdb (the SDK) and pyarrow.
 """
 
-import json
 import os
 import sys
 import threading
 import time
-import urllib.parse
-import urllib.request
 
 import numpy as np
 import questdb
+from _qdb import HTTP, PUBSUB  # noqa: F401
+from _qdb import ilp as _ilp
+from _qdb import sql as _sql
 
-HTTP = os.environ.get("QDB_HTTP", "http://localhost:9000")
-PUBSUB = os.environ.get("QDB_PUBSUB", "localhost:9010")
 PRELOAD = int(sys.argv[1]) if len(sys.argv) > 1 else 300_000
 T = "test_snap_race"
+
+
+def sql(q):
+    return _sql(q, timeout=60)
+
+
+def ilp(lines):
+    _ilp(lines, timeout=60)
+
 PASS = FAIL = 0
 
 
 def ok(cond, what):
     global PASS, FAIL
+    cond = bool(cond)
     PASS += cond
     FAIL += not cond
     print(("PASS  " if cond else "FAIL  ") + what)
-
-
-def sql(q):
-    with urllib.request.urlopen(HTTP + "/exec?query=" + urllib.parse.quote(q), timeout=60) as r:
-        d = json.loads(r.read())
-    if "error" in d:
-        raise RuntimeError(f"{q}: {d['error']}")
-    return d.get("dataset", [])
-
-
-def ilp(lines):
-    req = urllib.request.Request(HTTP + "/write", data="".join(lines).encode(), method="POST")
-    urllib.request.urlopen(req, timeout=60).read()
 
 
 def wait_applied(timeout=60):
@@ -171,10 +166,14 @@ if os.environ.get(
     lines = [
         x for x in (log.stdout + log.stderr).splitlines() if f"pubsub snapshot [table={T}" in x
     ]
-    ok(
-        lines and all("pinned=true" in x and "scans=1" in x for x in lines),
-        f"hub log: one pinned scan per snapshot ({lines[-1:] or 'no line'})",
-    )
+    if not lines and " I q.p." not in log.stdout + log.stderr:
+        # QDB_LOG_W_STDOUT_LEVEL=ERROR (the compose default) hides the hub's INFO lines
+        print("SKIP  hub log: no pub/sub INFO line in the container log (log level above INFO)")
+    else:
+        ok(
+            lines and all("pinned=true" in x and "scans=1" in x for x in lines),
+            f"hub log: one pinned scan per snapshot ({lines[-1:] or 'no line'})",
+        )
 gap = bystander.max_gap(t0, t1)
 ok(gap < 2.0, f"bystander max gap during snapshot {gap:.3f} s < 2 s")
 

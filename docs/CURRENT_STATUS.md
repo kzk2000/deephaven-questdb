@@ -9,7 +9,7 @@ the review logs record what was tested. Neither is a continuous health guarantee
 |---|---|---|
 | QuestDB | `questdb-pubsub:10.2.0` | Custom source build plus storage-policy patch and pubsub/ACL/tier plugin |
 | Deephaven | `deephaven-qdb:43.1` | `ghcr.io/deephaven/server-ui:43.1` plus the Java push plugin and notebook dependencies |
-| Ingest | cryptofeed 3.0.1; Python 3.13.16 | Supervised market-data workers |
+| Ingest | cryptofeed 3.0.1; Python 3.13.18 (`docker/cryptofeed/Dockerfile`) | Supervised market-data workers |
 | Python QuestDB SDK | 6.1.0 | Ingest and Arrow query client |
 | Java QuestDB client | 1.3.12 | Deephaven plugin QWP client |
 | Portal | repository Python service; pydeephaven 43.1.0 | User/container lifecycle, notebook tools, apps, chat/MCP |
@@ -34,7 +34,7 @@ Exchange WebSocket adapter.
 
 Trades and top-of-book rows are written through the QuestDB SDK. The default configuration
 uses QWP on port 9000 with a **50 ms flush interval**. `QUESTDB_PROTOCOL=http`
-selects ILP/HTTP. Unacknowledged rows use the `cryptofeed-spool` volume. Top-of-book rows (channel `quotes`, table `bbo`) skip
+selects ILP/HTTP. Unacknowledged rows use the `cryptofeed-spool` volume. Top-of-book rows (channel `bbo`, table `bbo`) skip
 unchanged values; spot book snapshots default to 20 levels and a 50 ms conflation
 interval. Worker metrics are emitted every 10 seconds. See the
 [ingestion guide](../docker/cryptofeed/INGEST.md) for controls and scaling.
@@ -44,7 +44,7 @@ Schema creation lives in `docker/cryptofeed/src/init_questdb_tables.py`:
 | Object | Contents | Partition / retention defaults |
 |---|---|---|
 | `trades` | Spot/perps trades, normalized size and notional | HOUR, WAL; 3 DAYS (`QUESTDB_RETENTION`); dedup on timestamp/exchange/symbol/trade_id |
-| `bbo` | Top of book (spot Coinbase/Kraken, Hyperliquid perps): bid/ask prices and sizes; server timestamp + `receipt_timestamp` | HOUR, WAL; 1 DAYS (`QUESTDB_BBO_TTL`) |
+| `bbo` | Top of book (spot Coinbase/Kraken, Hyperliquid perps): bid/ask prices and sizes; writer `timestamp` + `receipt_timestamp` + `exchange_timestamp` | HOUR, WAL; 1 DAYS (`QUESTDB_BBO_TTL`) |
 | `orderbooks` | `bids` and `asks` as `DOUBLE[][]` | HOUR, WAL; 1 HOURS |
 | `perps_liquidity` | Spread, depth, slippage and book coverage | HOUR, WAL; 3 DAYS |
 | `ingest_stats` | Worker/channel counters and lag | DAY, WAL; 30 DAYS |
@@ -53,11 +53,19 @@ Schema creation lives in `docker/cryptofeed/src/init_questdb_tables.py`:
 | `perps_trades_10s` | Price/volume/flow aggregates (closed 10 s buckets) | HOUR materialized view, `REFRESH IMMEDIATE PERIOD` (10 s + 2 s delay); 2 DAYS |
 | `ingest_health` | Latest metric row per worker/channel | SQL view over `ingest_stats` |
 
-The designated timestamp of `trades` is cryptofeed's receipt time; `orderbooks` and `bbo` are
-stamped by QuestDB on arrival and keep the client receipt time in `receipt_timestamp`.
-`exchange_timestamp` keeps venue time. Perps liquidity is computed from the in-memory book, not just the
-stored depth. Existing tables can differ from these creation defaults: inspect
-`SHOW CREATE TABLE` and `table_partitions()` before changing retention or schema.
+**Which timestamp for what** (the same on `trades`, `orderbooks`, `bbo` and `perps_liquidity`): ONE
+shared writer process stamps every row with `timestamp = max(now_ns, previous + 1)` (strictly
+increasing, commit order); `receipt_timestamp` is the time cryptofeed (or the perps process)
+received the information; `exchange_timestamp` is the venue's own time. Use `timestamp` for
+freshness and ordering, `receipt_timestamp` for as-of joins and latency, `exchange_timestamp` for
+venue time (details: [INGEST.md](../docker/cryptofeed/INGEST.md)). `trades` is deduplicated on
+`(timestamp, exchange, symbol, trade_id)`, `orderbooks` / `bbo` / `perps_liquidity` on
+`(timestamp, exchange, symbol, receipt_timestamp)`. The shared writer is the only ingest mode (the
+former `per_worker` mode and the server-stamp option `QUESTDB_SERVER_TS` are retired). `INGEST_ORDERBOOKS=0` turns the books
+channel off (no `orderbooks` rows; perps liquidity metrics are still computed). Perps liquidity is
+computed from the in-memory book, not just the stored depth. Existing tables can differ from these
+creation defaults: inspect `SHOW CREATE TABLE` and `table_partitions()` before changing retention
+or schema.
 
 Retention: everything without a shorter policy of its own keeps 3 days (`trades`, `orderbooks_1s`,
 `perps_liquidity_1m`; `QUESTDB_RETENTION`, default `3 DAYS`); `init_questdb_tables.py` ALTERs a live table
@@ -69,31 +77,26 @@ Containers: every compose service restarts `unless-stopped` and rotates its Dock
 ## How Deephaven reads the data
 
 The library files are in `data/deephaven/notebooks/lib/`. Their module names are
-unchanged and that directory is added to Python's import path.
+unchanged and that directory is added to Python's import path. Static reads are QWP only.
 
 | Module / API | Data path and intended use |
 |---|---|
-| `qdb.get_trades`, `qdb.run_query` | Static Arrow results over QWP; optional PostgreSQL/ConnectorX fallback |
-| `qdb_java.push_table` | Applied-WAL push on :9010 decoded into Java chunks; bounded ring by default |
-| `qdb_push_table.push_table` | Python push into a Deephaven streaming table |
-| `qdb_pubsub.create_pubsub_table` | Append-only in-memory push log exposed through TableDataService |
-| `qdb_hybrid.create_hybrid_table` | History pages from QuestDB plus an in-memory pushed tail and late rows |
-| `qdb_backend.create_live_table` | Polls a settled prefix of QuestDB storage and reads pages on demand |
+| `qdb.get_trades`, `qdb.run_query` | Static Arrow results over QWP |
+| `qdb_live.push_table` | Applied-WAL push on :9010 decoded into Java chunks; bounded ring by default, `capacity=None` append-only, `0` blink |
+| `qdb_live.tds_table` | Java TableDataService: history counted once (pinned to one QuestDB transaction) and paged from QuestDB, new rows pushed; default live table for a whole table |
 | `qdb_feed.feed_table`, `feed_query` | Polling feeds/state tables, used by dashboards over materialized views |
 | `qdb_apps.published` | Subscribe to a published app's table after portal authorization |
 
-The Java gateway distinguishes snapshots, inserts, updates and upserts. Snapshot
-windows, capacities and dedup behavior depend on the chosen API. The polling
-backend counts and omits rows that arrive behind its settled watermark; use the
-hybrid/push variants when those late rows must remain visible. An in-memory log
-with no capacity is not bounded storage. Reconnect behavior has the limitations
-listed under validation below.
+Snapshot windows, capacities and dedup behavior depend on the chosen API; the Java TDS keeps
+late rows (below its watermark) in RAM up to `max_late_rows` and then fails the table, and
+needs the current `qdb.pubsub` plugin (`HISTOGRAM ... WHERE`, `PROGRESS`). An in-memory log with
+no capacity is not bounded storage. Reconnect behavior has the limitations listed under
+validation below. More: [notebooks guide](notebooks.md), [Deephaven plugin](../docker/deephaven/plugin/README.md).
 
 Six scripts remain at the notebook root: `perps_dashboard.py`,
-`ingest_dashboard.py`, `trades_live_java.py`,
-`orderbooks_live_via_questdb_wal.py`, `trades_chart_live.py` and
-`crossarb_dashboard.py`. Seven alternative scripts are in `examples/`
-(including `portal_publish_demo.py`); fifteen support modules are in `lib/`. See the
+`ingest_dashboard.py`, `trades_live_push.py`, `orderbooks_live.py`,
+`trades_chart_live.py` and `crossarb_dashboard.py`. The alternative scripts are in `examples/`
+(including `portal_publish_demo.py` and `trades_live_paged_history.py`); the support modules are in `lib/`. See the
 [notebook guide](../data/deephaven/notebooks/README.txt).
 
 ## Base and tenant modes
@@ -219,8 +222,8 @@ Recorded October 26, 2026 (QuestDB 10.1.0, Deephaven 42.7):
 Reproduce the base checks with `make test` and `make pytest`; run portal unit tests
 with `python -m unittest discover -s docker/portal/test`. The storage-policy harness is
 `docker/questdb/questdb-patches/test/storage_policy.sh`; it requires the short
-check/retry intervals documented in its header. The opt-in ACL/cold regressions
-in `tests/stack/test_runtime.py` need dedicated configured endpoints. Cold-tier
+check/retry intervals documented in its header. The ACL regressions are in
+`docker/questdb/plugin/test/acl_checks.py` (CI). Cold-tier
 failure/recovery tests are under `docker/questdb/plugin/test/tier/` and must use
 disposable data. These harnesses are not read-only production health checks.
 
@@ -231,10 +234,9 @@ propagation, portal origin/metadata-fetch hardening and hostname collisions need
 further review. App key rotation and external Claude/MCP need fuller runtime
 coverage. Live venue data was observed, but every venue/instrument was not audited.
 
-The [review report](review-2026-10-26/report.txt),
-[consolidation report](review-2026-10-26/consolidation.txt) retain
-the evidence and limitations. Historical timing numbers elsewhere are not fresh
-benchmarks or throughput guarantees.
+The review report and consolidation report are retired into git history
+([history/README.md](history/README.md)). Historical timing numbers elsewhere are not fresh
+benchmarks or throughput guarantees; dated measurements are in [performance.md](performance.md).
 
 ## IDE publishing and portal relocation (2026-10-26)
 
@@ -247,7 +249,7 @@ notebook execution records source provenance so notebook and app name can be
 filled automatically. Preview runs in a separate private app server; promotion
 uses the exact previewed source and briefly restarts the published app.
 
-Validation: 27 Python tests, 8 frontend browser tests, frontend production build,
+Validation (2026-10-26): 27 Python tests, 8 frontend browser tests, frontend production build,
 and patched upstream TypeScript checks passed. The live native IDE flow opened
 `portal_publish_demo.py` from File Explorer, ran it, automatically selected the
 existing app, rendered the fresh preview, and published `synthetic-market-demo`
@@ -284,17 +286,20 @@ these recorded results:
   interval 100 ms. `init_questdb_tables.py` only ALTERs when state differs, because every ALTER
   ends all push subscriptions.
 - **New:** cross-exchange arbitrage dashboard (`crossarb_dashboard.py`).
-- **Server timestamps:** `orderbooks` and `bbo` write amplification p50/p90 fell from 3,184 / 24,320
-  to 1.0 / 1.0; `trades` (client stamps, DEDUP) still shows p90 ~20-30k. QuestDB CPU is ~4.4-5.8
-  cores, mostly per-commit overhead (~62 WAL commits/s); an A/B on the live stack gave 567-576%
-  with client stamps vs 507-512% with server stamps. Push latency from receipt: 43 / 58 / 91 ms
-  p50 / p90 / p99 at a host subscriber, 44 / 58 / 87 ms at the Deephaven listener.
+- **Timestamps (one writer clock):** the shared writer stamps `trades`, `orderbooks`, `bbo` and
+  `perps_liquidity` from one strictly increasing clock; `receipt_timestamp` is cryptofeed's
+  receipt time on all four. Hard kills of the writer, the container or QuestDB end with no
+  duplicate and no lost acknowledged row (DEDUP on all four tables + resend guards seeded after
+  the spool is confirmed; [INGEST.md](../docker/cryptofeed/INGEST.md)). Measurements (out-of-order rows, write amp, commits/s, CPU, latency) are in
+  [performance.md](performance.md), and nowhere else. The earlier server-stamp A/B (orderbooks write amp
+  3,184 / 24,320 -> 1.0) is history there too.
 - **Cleanup:** `quotes` / `quotes_1s` dropped (spot top of book is in `bbo`); QuestDB usage
-  telemetry off (`QDB_TELEMETRY_ENABLED=false`; the local `sys.telemetry_wal` table remains); log
+  telemetry off (`QDB_TELEMETRY_ENABLED=false` plus `QDB_TELEMETRY_DISABLE_COMPLETELY=true`: the local
+  `sys.telemetry_wal` table is never created); log
   rotation and `restart: unless-stopped` on all services; ACL admin gates need the `admin` grant;
   pub/sub snapshots are one pinned scan (a live subscriber's max gap during a ~235k-row snapshot
   0.24-0.46 s, was 0.97-1.41 s); `qdb-deephaven` `blink` shares one subscription per key.
-- **Tests:** `make pytest` 239 passed, 5 skipped; portal unit tests 37. The tenant stack is not
+- **Tests:** at that date `make pytest` 239 passed, 5 skipped and 37 portal unit tests (current counts: run the suites; at 2026-12-13 the portal suite has 79 test methods in 6 files). The tenant stack is not
   deployed on the development host (its containers and volumes were removed).
 
 The October 26 results above (10.1.0 / 42.7) were not re-run in full; this entry lists

@@ -13,6 +13,11 @@ returned unchanged.
 import os
 
 
+def host():
+    """QuestDB host: QDB_HOST (the portal sets it in user containers), else the compose name."""
+    return os.environ.get("QDB_HOST") or "questdb"
+
+
 def token():
     path = os.environ.get("QDB_TOKEN_FILE")
     if path:
@@ -43,8 +48,8 @@ def symbol_filter(values, column="symbol"):
     """`WHERE` clause for push subscriptions: only rows whose SYMBOL column is one of `values`
     (QuestDB filters before sending). None/empty -> "" (all rows).
 
-    The Python subscribers (qdb_pubsub, qdb_push_table) build the statement text
-    here; the Java path (qdb_java) passes the symbols to the plugin's `QuestDb.symbolFilter`,
+    Python subscribers build the statement text
+    here; the Java path (qdb_live) passes the symbols to the plugin's `QuestDb.symbolFilter`,
     which builds the same clause in Java because the plugin writes the statement itself and
     re-issues it on every resubscribe. Keep the two in step when the clause changes."""
     if not values:

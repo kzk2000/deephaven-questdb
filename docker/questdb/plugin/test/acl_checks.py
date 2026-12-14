@@ -15,6 +15,7 @@ then
       ACL_SECRET=acl-test-secret-0123456789abcdef python3 acl_checks.py
 
 Admin password for REST/ILP checks: QDB_ADMIN_PASSWORD (default `quest`, as QDB_HTTP_PASSWORD above).
+Optional QDB_ILP_PORT (the host port mapped to 9009) adds the anonymous ILP/TCP write check.
 Never point it at a production server (it rewrites the grants file). Requires questdb and pyarrow.
 """
 
@@ -24,6 +25,7 @@ import hmac
 import json
 import os
 import queue
+import socket
 import sys
 import threading
 import time
@@ -187,6 +189,22 @@ for fn in ("files('/')", "glob('/*')", "reload_config()"):
 ok(allowed("select * from files('/')", ops), "admin: files() allowed")
 ok(allowed("select * from query_activity()", ops), "admin: query_activity() allowed")
 ok(allowed("select * from tables()", quant), "group quant: catalogue query still allowed")
+# a token whose subject is literally "admin" is not the superuser: only the `admin` grant is
+imposter = jwt("admin", ["research"])
+ok(not allowed("select * from acl_a", imposter), "token sub=admin without a grant: select denied")
+ok(not allowed("drop table acl_a", imposter), "token sub=admin without a grant: DDL denied")
+ok(sql("select count() from acl_a", basic=ADMIN)[0] == 200, "HTTP basic admin still works")
+# anonymous ILP over TCP (when the port is published) must not write
+ilp = os.environ.get("QDB_ILP_PORT")
+if ilp:
+    try:
+        with socket.create_connection(("127.0.0.1", int(ilp)), timeout=2) as s:
+            s.sendall(f"acl_b v=42i {time.time_ns()}\n".encode())
+    except OSError:
+        pass
+    time.sleep(2)
+    code, d = sql("select count() from acl_b where v = 42", basic=ADMIN)
+    ok(code == 200 and d.get("dataset") == [[0]], f"anonymous ILP/TCP write rejected ({code} {d})")
 
 print("--- QWP queries on the HTTP port (/read/v1)")
 QWP = HTTP.split("://", 1)[1]
@@ -223,6 +241,14 @@ k, v = Stream("HISTOGRAM acl_a FROM 0 TO 4000000000000000 BUCKET 86400000000", q
     "ROWS", 10
 )
 ok(k == "ROWS", f"quant: HISTOGRAM needs select on any column ({k} {v})")
+k, v = Stream(
+    "HISTOGRAM acl_a FROM 0 TO 4000000000000000 BUCKET 86400000000 WHERE sym IN ('A')", quant
+).wait("ROWS", 10)
+ok(k == "ROWS", f"quant: HISTOGRAM WHERE on a granted column allowed ({k} {v})")
+k, v = Stream(
+    "HISTOGRAM acl_a FROM 0 TO 4000000000000000 BUCKET 86400000000 WHERE secret IN ('1')", quant
+).wait("ROWS", 10)
+ok(k == "END" and v != "ended", f"quant: HISTOGRAM WHERE on an ungranted column denied ({v})")
 s = Stream("SUBSCRIBE acl_a SNAPSHOT ALL", alice)
 k, v = s.wait("ROWS", 10)
 ok(k == "ROWS", f"alice: SUBSCRIBE acl_a streams ({k} {v})")

@@ -17,7 +17,7 @@ Rejections > 0: QuestDB refused rows (schema mismatch); see the cryptofeed logs.
 
 from deephaven import agg
 from deephaven.plot.figure import Figure
-from qdb_java import push_table
+from qdb_live import push_table
 
 LAG_WARN_MS = 50
 DELAY_WARN_MS = 1000

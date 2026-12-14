@@ -1,5 +1,5 @@
 """
-QuestDB writer using the official py-questdb-client SDK
+QuestDBWriter: appends trades, orderbooks, bbo, liquidity and stats rows to QuestDB (official SDK).
 
 One writer for trades, orderbooks, bbo and derived rows, using the official QuestDB Python client
 (pinned in constraints.txt; QWP needs QuestDB >= 10). Rows are sent one tick at a time; numpy
@@ -25,20 +25,19 @@ Usage:
 import asyncio
 import collections
 import itertools
-import json
 import os
 import time
-import urllib.parse
-import urllib.request
 
 import numpy as np
 import questdb
-from questdb import Sender, ServerTimestamp, TimestampNanos
+from questdb import Sender, TimestampNanos
 
 try:  # run as a script (src/ on the path) or as src.questdb_writer from the ingest
-    from trade_seed import report_seed_window, seed_query
+    from replay_guard_seed import report_seed_window, seed_query
+    from rest_sql import rest_sql
 except ImportError:
-    from .trade_seed import report_seed_window, seed_query
+    from .replay_guard_seed import report_seed_window, seed_query
+    from .rest_sql import rest_sql
 
 
 def default_host():
@@ -48,13 +47,53 @@ def default_host():
     )
 
 
+def ns_int(seconds):
+    """Epoch seconds -> integer nanoseconds, exactly as stored (shared_writer's resend guard
+    compares receipt times read back from QuestDB with this)."""
+    return int(seconds * 1_000_000_000)
+
+
 def _ns(seconds):
     """Epoch seconds -> TimestampNanos."""
-    return TimestampNanos(int(seconds * 1_000_000_000))
+    return TimestampNanos(ns_int(seconds))
+
+
+def batch_too_large(exc):
+    """Classify an SDK exception from row(): None (not BatchTooLarge), "row" (this row alone
+    does not fit in a QWP frame; the rows buffered before it were kept or published) or
+    "discarded" (the rows buffered before it did not fit either and the SDK DROPPED them, e.g.
+    after the frame cap shrank on reconnect)."""
+    code = getattr(exc, "code", None)
+    if code is None or getattr(code, "name", str(code)).split(".")[-1] != "BatchTooLarge":
+        return None
+    return "discarded" if "discarded" in str(exc) else "row"
+
+
+def iso_to_ns(value):
+    """A timestamp from QuestDB's REST JSON ('2026-12-13T10:00:00.123456789Z', micro or nano
+    digits) -> epoch nanoseconds; None for None."""
+    if not value:
+        return None
+    import datetime
+
+    text = str(value).rstrip("Z")
+    base, _, frac = text.partition(".")
+    dt = datetime.datetime.fromisoformat(base).replace(tzinfo=datetime.timezone.utc)
+    return int(dt.timestamp()) * 1_000_000_000 + int((frac + "000000000")[:9])
+
+
+def is_terminal(error):
+    """True for a QWP diagnostic (or an SDK exception carrying one, `.sender_error`) whose
+    applied policy is Terminal, e.g. a schema mismatch: the SDK then fails every later row()
+    and flush() of that connection, for every table, even after the cause is fixed."""
+    error = getattr(error, "sender_error", error)
+    policy = getattr(error, "applied_policy", None)
+    return policy is not None and getattr(policy, "name", str(policy)).split(".")[-1] == "Terminal"
 
 
 def _rejection_handler(counter):
     """Build a QWP error handler that holds only a counter, never the writer.
+    counter = [rejections, first terminal diagnostic or None].
 
     A bound method (writer -> connection -> handler -> writer) creates a reference cycle that
     the SDK's background threads trip over when the interpreter shuts down.
@@ -62,17 +101,21 @@ def _rejection_handler(counter):
 
     def handler(error):
         counter[0] += 1
+        if counter[1] is None and is_terminal(error):
+            counter[1] = str(getattr(error, "message", error))
         print(f"QuestDB rejected data: {error}")
 
     return handler
 
 
 DEFAULT_PROTOCOL = "ws"
-FALSE_VALUES = ("0", "false", "no", "off", "")
 # Short enough for near-real-time rows, long enough that a server outage of several seconds is
 # buffered and replayed instead of back-pressuring row() (10 ms stalled ~2.4 s in a 5 s outage,
-# 25 ms did not). The ingest sets 50 through QUESTDB_AUTO_FLUSH_MS / feeds.yaml.
-DEFAULT_AUTO_FLUSH_INTERVAL_MS = 25
+# 25 ms did not; 25 measured worse than 50 under host load). Compose and feeds.yaml set the same
+# 50 through QUESTDB_AUTO_FLUSH_MS.
+DEFAULT_AUTO_FLUSH_INTERVAL_MS = 50
+FLUSH_MODES = ("adaptive", "interval")
+DEFAULT_FLUSH_MODE = "adaptive"
 # Recently written trade ids kept to drop replays (see QuestDBWriter.write_trade)
 SEEN_TRADES_CAPACITY = 500_000
 # newest ids loaded per (exchange, symbol) at start; 20 keys x 20,000 ~ the capacity
@@ -91,16 +134,16 @@ class QuestDBWriter:
     def __init__(
         self,
         host=None,
-        ilp_port=9000,
+        ilp_port=None,
         protocol=None,
         verbose=True,
-        http_port=9000,
+        http_port=None,
         trades_table="trades",
         orderbooks_table="orderbooks",
         auto_flush_interval_ms=None,
         sender_id=None,
         bbo_table="bbo",
-        server_timestamps=None,
+        flush_mode=None,
     ):
         """
         Initialize QuestDB writer with official SDK
@@ -114,18 +157,26 @@ class QuestDBWriter:
                 Every flush is one WAL commit, so a larger value means fewer, bigger commits
                 and less QuestDB CPU at the price of freshness. Defaults to the
                 QUESTDB_AUTO_FLUSH_MS environment variable, then 25 (compose sets 50)
+            flush_mode: 'adaptive' (default) or 'interval' (ws only). interval: the SDK
+                publishes a row once the buffer is `auto_flush_interval_ms` old (checked when
+                the next row is appended) plus a timer for the last row of a quiet feed.
+                adaptive: a row arriving at least one interval after the last flush is sent
+                at once (next loop iteration, so rows of one tick share a frame); otherwise a
+                flush is armed for last flush + interval. Under load that is the same one
+                flush per interval (same WAL commits/s), after a quiet gap the first row
+                skips the wait. Without a running event loop (sync callers) adaptive applies
+                the SDK's interval rule itself (see _arm_flush). Defaults to the
+                QUESTDB_FLUSH_MODE environment variable.
             verbose: Print initialization messages (default: True)
             http_port: HTTP port for SQL queries via REST (default: 9000)
             trades_table: Destination table for trades (default: 'trades')
             orderbooks_table: Destination table for orderbooks (default: 'orderbooks')
             bbo_table: Destination table for 1-level top-of-book rows (default: 'bbo')
-            server_timestamps: let QuestDB assign the designated timestamp of orderbooks and bbo
-                rows when they arrive (QWP ``at=ServerTimestamp``; the client's receipt time is
-                kept in ``receipt_timestamp``). Several writers then append in (nearly) time
-                order instead of each committing its own, interleaved client clock, which
-                avoids an out-of-order merge per commit. Defaults to the QUESTDB_SERVER_TS
-                environment variable, then True. Not used for trades: their DEDUP keys include
-                the timestamp.
+            (Rows of trades, orderbooks, bbo and perps_liquidity are stamped by this writer from
+            one strictly increasing clock, ``_stamp``: max(now_ns, previous + 1), so a single
+            sender appends in timestamp order. The client's receipt time is kept in
+            ``receipt_timestamp``. Only the rows of ONE process are ordered, which is why the
+            shared writer process is the only ingest sender.)
         """
         host = host or default_host()
         protocol = protocol or os.environ.get("QUESTDB_PROTOCOL") or DEFAULT_PROTOCOL
@@ -133,6 +184,14 @@ class QuestDBWriter:
             auto_flush_interval_ms = float(
                 os.environ.get("QUESTDB_AUTO_FLUSH_MS") or DEFAULT_AUTO_FLUSH_INTERVAL_MS
             )
+        flush_mode = flush_mode or os.environ.get("QUESTDB_FLUSH_MODE") or DEFAULT_FLUSH_MODE
+        flush_mode = flush_mode.lower()
+        if flush_mode not in FLUSH_MODES:
+            raise ValueError(f"flush_mode must be one of {FLUSH_MODES}, got {flush_mode!r}")
+        self.flush_mode = flush_mode
+        # QUESTDB_PORT: QuestDB's REST / QWP port (default 9000), for a QuestDB on other ports
+        ilp_port = int(ilp_port or os.environ.get("QUESTDB_PORT") or 9000)
+        http_port = int(http_port or os.environ.get("QUESTDB_PORT") or 9000)
         self.host = host
         self.ilp_port = ilp_port
         self.protocol = protocol
@@ -140,9 +199,8 @@ class QuestDBWriter:
         self.trades_table = trades_table
         self.orderbooks_table = orderbooks_table
         self.bbo_table = bbo_table
-        if server_timestamps is None:
-            server_timestamps = os.environ.get("QUESTDB_SERVER_TS", "1").lower() not in FALSE_VALUES
-        self.server_timestamps = bool(server_timestamps)
+        self._time_ns = time.time_ns  # replaced in tests
+        self._last_stamp = 0
         # unique suffix for trades that arrive without an id (see write_trade)
         self._synthetic_ids = itertools.count(1)
         # (exchange, symbol, trade_id) of recent trades: a replay gets a fresh receipt
@@ -151,7 +209,7 @@ class QuestDBWriter:
         self._seen_capacity = int(os.environ.get("QUESTDB_SEEN_TRADES", SEEN_TRADES_CAPACITY))
         self.replays_skipped = 0
         # rows/frames the server rejected (QWP reports these asynchronously)
-        self._rejections = [0]
+        self._rejections = [0, None]
         self._error_handler = _rejection_handler(self._rejections)
 
         # The SDK checks auto_flush_interval only when the next row is appended, so the last
@@ -159,14 +217,24 @@ class QuestDBWriter:
         # armed on the event loop whenever a row is written (see _arm_flush).
         self._flush_interval_s = float(auto_flush_interval_ms) / 1000.0
         self._flush_armed = False
-        # called (no arguments) after an explicit flush: the books writer acknowledges to its
+        self._clock = time.monotonic  # replaced in tests
+        self._last_flush = float("-inf")
+        # called (no arguments) after an explicit flush: the shared writer acknowledges to its
         # producers the rows that are now in the sender
         self.after_flush = None
+
+        self._pending_since = None  # adaptive without a loop: when the buffer got its first row
 
         # Build configuration string for the SDK
         self.conf = f"{protocol}::addr={host}:{ilp_port};"
         if protocol in ("ws", "wss"):
-            self.conf += f"auto_flush_interval={int(auto_flush_interval_ms)};"
+            # adaptive drives the time-based flush itself: the SDK's interval would add flushes
+            # (the row-count trigger, 600 rows, stays as a safety valve). Outside an event loop
+            # (sync callers) _arm_flush applies the SDK's interval rule itself.
+            if self.flush_mode == "adaptive":
+                self.conf += "auto_flush_interval=off;"
+            else:
+                self.conf += f"auto_flush_interval={int(auto_flush_interval_ms)};"
         # QuestDB with access control (multi-tenant mode): this service's bearer token
         self._token = os.environ.get("QUESTDB_TOKEN") or None
         if self._token and protocol in ("ws", "wss", "http", "https"):
@@ -174,6 +242,11 @@ class QuestDBWriter:
         # Store-and-forward (QWP only): unacknowledged rows are spooled to disk and replayed after a
         # QuestDB outage or a restart of this process. sender_id must be stable per process.
         spool = os.environ.get("QUESTDB_SF_DIR")
+        # True: a flushed row is in the on-disk spool, i.e. survives a crash of this process
+        self.spooled = bool(spool and protocol in ("ws", "wss"))
+        # QWP frame sequence number of the newest flush (None: nothing published yet); the
+        # shared writer acknowledges producer frames against it when there is no spool
+        self.last_fsn = None
         if spool and protocol in ("ws", "wss"):
             sid = sender_id or os.environ.get("QUESTDB_SENDER_ID") or "writer"
             os.makedirs(spool, exist_ok=True)
@@ -204,73 +277,226 @@ class QuestDBWriter:
         not as exceptions from row())."""
         return self._rejections[0]
 
+    @property
+    def terminal_error(self):
+        """The first Terminal QWP diagnostic of this connection (None while healthy): after it
+        the connection writes nothing more; the owner has to replace the writer (the shared
+        writer exits and is restarted by the supervisor)."""
+        return self._rejections[1]
+
+    def note_error(self, exc):
+        """Record an exception from row() / flush(); True if it is a Terminal rejection."""
+        if is_terminal(exc):
+            if self._rejections[1] is None:
+                self._rejections[1] = str(
+                    getattr(getattr(exc, "sender_error", exc), "message", exc)
+                )
+            return True
+        return False
+
+    def _stamp(self):
+        """The designated timestamp of the next row: max(now_ns, previous + 1), one counter for
+        every table, so rows of this writer are strictly increasing in append order."""
+        ns = self._time_ns()
+        if ns <= self._last_stamp:
+            ns = self._last_stamp + 1
+        self._last_stamp = ns
+        return ns
+
     def _arm_flush(self):
         """Publish buffered rows within the flush interval even if no further row arrives.
 
         Called from the feed callbacks, i.e. on the event loop thread, so the SDK sender is
-        only ever touched from one thread. Outside a running loop (sync callers, tests) it is
-        a no-op and the SDK's own triggers apply.
+        only ever touched from one thread. Outside a running loop (sync callers such as
+        tests/utils/synthetic_feed.py and tests/conftest.py): in interval mode the SDK's own
+        interval applies; in adaptive mode (SDK interval off) the same rule is applied here,
+        i.e. the buffer is published when a row is appended and the buffer's first row is at
+        least one interval old (the last rows of a burst wait for the next row or an explicit
+        flush / close, as with the SDK interval).
         """
         if self._flush_armed or self.protocol not in ("ws", "wss"):
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
+            if self.flush_mode == "adaptive":
+                now = self._clock()
+                if self._pending_since is None:
+                    self._pending_since = now
+                elif now - self._pending_since >= self._flush_interval_s:
+                    try:
+                        self.flush()
+                    except Exception as e:
+                        print(f"Error flushing QuestDB writer: {e}")
             return
         self._flush_armed = True
+        if self.flush_mode == "adaptive":
+            wait = self._last_flush + self._flush_interval_s - self._clock()
+            if wait <= 0:
+                # quiet for a whole interval: publish now (next iteration, so the rows of
+                # this tick share one frame)
+                loop.call_soon(self._timed_flush)
+                return
+            loop.call_later(wait, self._timed_flush)
+            return
         loop.call_later(self._flush_interval_s, self._timed_flush)
 
     def _timed_flush(self):
         self._flush_armed = False
         try:
             if self._sender is not None:
-                self._sender.flush()
+                self._last_flush = self._clock()
+                self._publish()
                 if self.after_flush is not None:
                     self.after_flush()
         except Exception as e:  # never let a flush error escape into the loop
             print(f"Error flushing QuestDB writer: {e}")
+
+    def _publish(self, wait=False):
+        """Publish the buffer; on QWP also record the newest published frame sequence number
+        (last_fsn: it covers this flush and whatever the SDK auto-flushed before it)."""
+        self._pending_since = None
+        if self._db is None:
+            self._sender.flush()
+            return
+        self._sender.flush(wait=wait)
+        fsn = self._sender.published_fsn()
+        if fsn is not None:
+            self.last_fsn = fsn
+
+    def buffered_rows(self):
+        """Rows in the SDK buffer (not yet published), None if the sender cannot tell."""
+        try:
+            return len(self._sender)
+        except Exception:
+            return None
+
+    def forget_trade(self, key):
+        """Drop (exchange, symbol, trade_id) from the replay guard: its row never reached the
+        spool or QuestDB (a discarded SDK buffer), so a resend of it must be written."""
+        self._seen_trades.pop(key, None)
+
+    def seed_stamp(self, tables):
+        """Start the stamp clock above the newest designated timestamp already stored in
+        `tables` (a host clock behind the previous writer's newest stamp would otherwise put
+        new rows below max(timestamp): late rows for readers, O3 commits). Returns that newest
+        stamp in ns (None if nothing was read). Best effort."""
+        newest = None
+        for t in tables:
+            try:
+                res = self.execute_sql(f"SELECT max(timestamp) FROM {t}") or {}
+                ns = iso_to_ns((res.get("dataset") or [[None]])[0][0])
+            except Exception as e:
+                print(f"Could not read max(timestamp) of {t}: {e}")
+                continue
+            if ns is not None and (newest is None or ns > newest):
+                newest = ns
+        if newest is not None and newest > self._last_stamp:
+            self._last_stamp = newest  # _stamp() gives at least newest + 1
+        return newest
+
+    def acked_fsn(self):
+        """Highest frame sequence number QuestDB has confirmed (committed to its WAL, or
+        rejected and dropped), None before the first one. QWP only."""
+        return self._sender.acked_fsn() if self._db is not None else None
+
+    def wait_confirmed(self, timeout=None, poll_s=0.02, log_every_s=10.0, label="writer"):
+        """Block until QuestDB has confirmed every frame published so far, including what
+        store-and-forward recovered from the spool of a previous run of this sender (replayed
+        in the background after the sender opened). Returns True when confirmed, False when
+        `timeout` (seconds, None = no limit) passed first. QWP only (else True at once)."""
+        if self._db is None:
+            return True
+        start = time.monotonic()
+        next_log = start + log_every_s
+        while True:
+            pub, acked = self._sender.published_fsn(), self._sender.acked_fsn()
+            if pub is None or (acked is not None and acked >= pub):
+                return True
+            now = time.monotonic()
+            if timeout is not None and now - start >= timeout:
+                return False
+            if now >= next_log:
+                print(
+                    f"[{label}] waiting for QuestDB to confirm the spool: frame {acked} of {pub}",
+                    flush=True,
+                )
+                next_log = now + log_every_s
+            time.sleep(poll_s)
 
     # =========================================================================
     # Row writers (for both trades and orderbooks)
     # =========================================================================
 
     def _claim_trade_id(self, exchange, symbol, trade_id):
-        """The id to store for a trade, or None for a replay (counted in replays_skipped).
+        """The id to store for a trade, or None for a replay (counted in replays_skipped); the
+        id is marked seen at once. Writers that can fail after the claim use `_peek_trade_id`
+        and `_mark_seen` instead (the id is only remembered once the row is in the sender)."""
+        tid, key = self._peek_trade_id(exchange, symbol, trade_id)
+        if tid is not None:
+            self._mark_seen(key)
+        return tid
+
+    def _peek_trade_id(self, exchange, symbol, trade_id):
+        """(id to store, seen-key) or (None, None) for a replay (counted in replays_skipped).
 
         trades is deduplicated on (timestamp, exchange, symbol, trade_id) and a NULL id would
         collapse distinct trades that share a timestamp, so a trade without an id gets a unique
-        `rx-` one (not idempotent on replay, but nothing is lost). Otherwise: the exchange
-        re-sends its last trade on (re)subscribe and the client may redeliver after a reconnect;
-        the designated timestamp is the receipt time, so a replay would be a new row to the
-        table's DEDUP and is recognised here by (exchange, symbol, id) instead."""
+        `rx-` one (key None: not idempotent on replay, but nothing is lost). Otherwise: the
+        exchange re-sends its last trade on (re)subscribe and a producer may redeliver after a
+        lost connection; every row gets a fresh designated timestamp, so a replay would be a
+        new row to the table's DEDUP and is recognised here by (exchange, symbol, id)."""
         if trade_id is None or trade_id == "":
-            return f"rx-{time.time_ns()}-{next(self._synthetic_ids)}"
+            # the shared writer's producers assign this id themselves (writer_channel.encode_trade),
+            # so a resend of such a trade carries the same id and is recognised
+            return f"rx-{self._time_ns()}-{next(self._synthetic_ids)}", None
         trade_id = str(trade_id)
         key = (exchange, symbol, trade_id)
-        seen = self._seen_trades
-        if key in seen:
+        if key in self._seen_trades:
             self.replays_skipped += 1
-            return None
+            return None, None
+        return trade_id, key
+
+    def _mark_seen(self, key):
+        if key is None:
+            return
+        seen = self._seen_trades
         seen[key] = None
         if len(seen) > self._seen_capacity:
             seen.popitem(last=False)
-        return trade_id
 
-    def write_trade_fields(
-        self, exchange, symbol, side, price, size, trade_id, timestamp, receipt_timestamp
+    def write_trade_row(
+        self,
+        exchange,
+        symbol,
+        side,
+        price,
+        size,
+        trade_id,
+        timestamp,
+        receipt_timestamp,
+        size_native=None,
+        contract_size=None,
+        notional_usd=None,
+        size_unit=None,
+        contract_type=None,
     ):
-        """Hot path for plain spot/perp trades (no dict, no contract extras). price/size: floats;
-        timestamp/receipt_timestamp: epoch seconds (exchange time may be None). False = skipped."""
-        trade_id = self._claim_trade_id(exchange, symbol, trade_id)
+        """The one trade row writer. price/size/...: floats; timestamp (exchange time, may be
+        None) and receipt_timestamp: epoch seconds. Defaults give a plain spot trade. Returns
+        False for a replay (dropped). Raises when the sender rejects the row; the id is then NOT
+        remembered (it was only claimed, not stored)."""
+        trade_id, key = self._peek_trade_id(exchange, symbol, trade_id)
         if trade_id is None:
             return False
+        receipt = receipt_timestamp or timestamp or time.time()
         columns = {
             "price": price,
             "size": size,
             "trade_id": trade_id,
-            "size_native": size,
-            "contract_size": 1.0,
-            "notional_usd": price * size,
+            "size_native": float(size if size_native is None else size_native),
+            "contract_size": float(contract_size or 1.0),
+            "notional_usd": float(price * size if notional_usd is None else notional_usd),
+            "receipt_timestamp": _ns(receipt),
         }
         if timestamp:
             columns["exchange_timestamp"] = _ns(timestamp)
@@ -280,30 +506,23 @@ class QuestDBWriter:
                 "exchange": exchange,
                 "symbol": symbol,
                 "side": side,
-                "size_unit": "BASE",
-                "contract_type": "spot",
+                "size_unit": size_unit or "BASE",
+                "contract_type": contract_type or "spot",
             },
             columns=columns,
-            at=_ns(receipt_timestamp or timestamp or time.time()),
+            at=TimestampNanos(self._stamp()),
         )
+        self._mark_seen(key)
         self._arm_flush()
         return True
 
-    def write_quote(
-        self,
-        exchange,
-        symbol,
-        bid_price,
-        bid_size,
-        ask_price,
-        ask_size,
-        timestamp,
-        receipt_timestamp,
+    def write_trade_fields(
+        self, exchange, symbol, side, price, size, trade_id, timestamp, receipt_timestamp
     ):
-        """Spot top of book (the ingest `quotes` channel) into the bbo table: same as write_bbo.
-        Sizes may be None (a ticker without sizes)."""
-        self.write_bbo(
-            exchange, symbol, bid_price, bid_size, ask_price, ask_size, timestamp, receipt_timestamp
+        """Hot path for plain spot/perp trades (no dict, no contract extras). price/size: floats;
+        timestamp/receipt_timestamp: epoch seconds (exchange time may be None). False = skipped."""
+        return self.write_trade_row(
+            exchange, symbol, side, price, size, trade_id, timestamp, receipt_timestamp
         )
 
     def write_trade(self, data):
@@ -311,73 +530,34 @@ class QuestDBWriter:
         Write trade data to QuestDB via the SDK sender (QWP by default)
 
         Args:
-            data: Trade data dict with keys: exchange, symbol, side, price, size, timestamp, etc.
+            data: Trade data dict with keys: exchange, symbol, side, price, amount, id,
+                timestamp, receipt_timestamp and optionally the contract columns (perps.py:
+                `amount` is already base coin and size_native / contract_size / notional_usd /
+                size_unit / contract_type describe the venue's number).
         """
         try:
-            # Extract data
-            exchange = data["exchange"]
-            symbol = data["symbol"]
-            side = data["side"]
-            price = data["price"]
-            size = data["amount"]
-            trade_id = self._claim_trade_id(exchange, symbol, data.get("id"))
-            if trade_id is None:
-                return
-            timestamp = data.get("timestamp")
-            receipt_timestamp = data.get("receipt_timestamp") or timestamp
-            if not receipt_timestamp:
-                receipt_timestamp = time.time()
-
-            # The designated timestamp is when we received the trade: rows then commit in
-            # (nearly) timestamp order, so a reader can publish a prefix of the table
-            # almost immediately. The exchange's own time is kept as exchange_timestamp.
-            ts_nanos = _ns(receipt_timestamp)
-
-            symbols = {
-                "exchange": exchange,
-                "symbol": symbol,
-                "side": side,
-            }
-            columns = {
-                "price": price,
-                "size": size,
-                "trade_id": trade_id,
-            }
-            if timestamp:
-                columns["exchange_timestamp"] = _ns(timestamp)
-            # Contract columns. Derivative feeds pass their own (see perps.py: `size` is already
-            # base coin and size_native / contract_size / notional_usd describe the venue's
-            # number). Spot rows get the identity values so notional and volume queries work
-            # across every row without special cases.
-            size_native = data.get("size_native")
-            columns["size_native"] = float(size if size_native is None else size_native)
-            columns["contract_size"] = float(data.get("contract_size") or 1.0)
-            notional = data.get("notional_usd")
-            columns["notional_usd"] = float(price * size if notional is None else notional)
-            symbols["size_unit"] = data.get("size_unit") or "BASE"
-            symbols["contract_type"] = data.get("contract_type") or "spot"
-
-            # Send via SDK (sender always exists from __init__)
-            self._sender.row(
-                self.trades_table,
-                symbols=symbols,
-                columns=columns,
-                at=ts_nanos,
+            return self.write_trade_row(
+                data["exchange"],
+                data["symbol"],
+                data["side"],
+                data["price"],
+                data["amount"],
+                data.get("id"),
+                data.get("timestamp"),
+                data.get("receipt_timestamp") or data.get("timestamp"),
+                size_native=data.get("size_native"),
+                contract_size=data.get("contract_size"),
+                notional_usd=data.get("notional_usd"),
+                size_unit=data.get("size_unit"),
+                contract_type=data.get("contract_type"),
             )
-            self._arm_flush()
-
         except Exception as e:
             print(f"Error writing trade to QuestDB: {e}")
+            return False
 
     # =========================================================================
     # Orderbook Method (using SDK with 2D numpy arrays)
     # =========================================================================
-
-    def _book_timestamp(self, receipt):
-        """`at` for an orderbooks / bbo row: the server's arrival time, or the receipt time."""
-        if self.server_timestamps:
-            return ServerTimestamp
-        return _ns(receipt)
 
     def write_bbo(
         self,
@@ -390,9 +570,9 @@ class QuestDBWriter:
         timestamp,
         receipt_timestamp,
     ):
-        """One 1-level top-of-book row into the bbo table (spot `quotes` channel and venues whose
-        full book updates rarely, e.g. Hyperliquid). Designated timestamp: server-assigned unless
-        server_timestamps is off; the receipt time goes to receipt_timestamp. Sizes in base coin,
+        """One 1-level top-of-book row into the bbo table (spot `bbo` channel and venues whose
+        full book updates rarely, e.g. Hyperliquid). Designated timestamp: this writer's stamp; the
+        receipt time goes to receipt_timestamp. Sizes in base coin,
         None = NULL; timestamps are epoch seconds."""
         receipt = receipt_timestamp or timestamp or time.time()
         columns = {
@@ -410,7 +590,7 @@ class QuestDBWriter:
             self.bbo_table,
             symbols={"exchange": exchange, "symbol": symbol},
             columns=columns,
-            at=self._book_timestamp(receipt),
+            at=TimestampNanos(self._stamp()),
         )
         self._arm_flush()
 
@@ -459,7 +639,7 @@ class QuestDBWriter:
             self.orderbooks_table,
             symbols={"exchange": exchange, "symbol": symbol},
             columns=columns,
-            at=self._book_timestamp(receipt),
+            at=TimestampNanos(self._stamp()),
         )
         self._arm_flush()
         return True
@@ -499,13 +679,13 @@ class QuestDBWriter:
             traceback.print_exc()
             return False
 
-    def seed_seen_trades(self, hours=6, limit=None, exchanges=None, per_key=SEEN_PER_KEY):
+    def seed_seen_trades(self, hours=6, limit=None, per_key=SEEN_PER_KEY):
         """Load the ids of recent trades from QuestDB so replays after a restart are dropped
-        (query and logging in trade_seed.py). Best effort: a failure only means a replay may be
-        stored twice. Returns the number of ids loaded."""
+        (query and logging in replay_guard_seed.py). Best effort: a failure only means a replay
+        may be stored twice. Returns the number of ids loaded."""
         try:
             limit = int(limit or self._seen_capacity)
-            result = self.execute_sql(seed_query(hours, limit, exchanges, per_key))
+            result = self.execute_sql(seed_query(hours, limit, per_key))
             rows = (result or {}).get("dataset") or []
             for row in reversed(rows):  # oldest first: eviction drops the oldest
                 self._seen_trades[(row[0], row[1], str(row[2]))] = None
@@ -529,23 +709,7 @@ class QuestDBWriter:
         Returns:
             dict: Query result with 'dataset', 'columns', etc., or {'ddl': 'OK'} for DDL
         """
-        try:
-            params = urllib.parse.urlencode({"query": sql})
-            full_url = f"{self.base_url}?{params}"
-            headers = {"Authorization": f"Bearer {self._token}"} if self._token else {}
-
-            with urllib.request.urlopen(
-                urllib.request.Request(full_url, headers=headers)
-            ) as response:
-                result_text = response.read().decode()
-                if result_text.strip() == "":
-                    return {"ddl": "OK"}
-
-                result = json.loads(result_text)
-                return result
-        except Exception as e:
-            print(f"Error executing SQL: {e}")
-            return None
+        return rest_sql(self.base_url, sql, self._token)
 
     # =========================================================================
     # Common Methods
@@ -575,14 +739,39 @@ class QuestDBWriter:
             print(f"Error writing row to {table}: {e}")
             return False
 
+    def write_liquidity(
+        self, table, symbols, columns, exchange_timestamp=None, receipt_timestamp=None
+    ):
+        """One perps_liquidity row: like write_row, but stamped from this writer's clock
+        (`_stamp`, as trades / orderbooks / bbo) with the receipt time in receipt_timestamp and
+        the venue's time in exchange_timestamp. Columns that are None are NULL. True on
+        success."""
+        try:
+            return self.write_liquidity_row(
+                table, symbols, columns, exchange_timestamp, receipt_timestamp
+            )
+        except Exception as e:
+            print(f"Error writing row to {table}: {e}")
+            return False
+
+    def write_liquidity_row(self, table, symbols, columns, exchange_timestamp, receipt_timestamp):
+        """write_liquidity without the catch (the shared writer handles sender errors)."""
+        cols = {
+            k: (v.item() if hasattr(v, "item") else v) for k, v in columns.items() if v is not None
+        }
+        cols["receipt_timestamp"] = _ns(receipt_timestamp or exchange_timestamp or time.time())
+        if exchange_timestamp:
+            cols["exchange_timestamp"] = _ns(exchange_timestamp)
+        self._sender.row(table, symbols=symbols, columns=cols, at=TimestampNanos(self._stamp()))
+        self._arm_flush()
+        return True
+
     def flush(self, wait=False):
         """Publish buffered rows. wait=True (ws only) also blocks until the server has
         acknowledged them, about 10 ms per call: use it at shutdown or in tests, not per tick."""
         if self._sender:
-            if self._db is not None:
-                self._sender.flush(wait=wait)
-            else:
-                self._sender.flush()
+            self._last_flush = self._clock()
+            self._publish(wait=wait)
             if self.after_flush is not None:
                 self.after_flush()
 

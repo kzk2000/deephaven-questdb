@@ -75,6 +75,7 @@ def test_writer_close_is_safe():
 
 def test_auto_flush_interval_comes_from_the_environment(mock_connect, mock_sender, monkeypatch):
     monkeypatch.setenv("QUESTDB_AUTO_FLUSH_MS", "250")
+    monkeypatch.setenv("QUESTDB_FLUSH_MODE", "interval")
     writer = QuestDBWriter(host="questdb", verbose=False)
     assert writer.conf == "ws::addr=questdb:9000;auto_flush_interval=250;"
     # an explicit argument wins over the environment
@@ -83,9 +84,9 @@ def test_auto_flush_interval_comes_from_the_environment(mock_connect, mock_sende
 
 
 def test_default_protocol_is_qwp_with_short_auto_flush(mock_connect, mock_sender):
-    writer = QuestDBWriter(host="questdb", verbose=False)
+    writer = QuestDBWriter(host="questdb", verbose=False, flush_mode="interval")
     assert writer.protocol == "ws"
-    assert writer.conf == "ws::addr=questdb:9000;auto_flush_interval=25;"
+    assert writer.conf == "ws::addr=questdb:9000;auto_flush_interval=50;"
     mock_connect.assert_called_once()
     assert mock_connect.call_args.args[0] == writer.conf
     assert mock_connect.call_args.kwargs["error_handler"] is writer._error_handler
@@ -106,7 +107,13 @@ def test_env_var_selects_ilp_http(monkeypatch, mock_connect, mock_sender):
 
 def test_explicit_protocol_beats_env(monkeypatch, mock_connect):
     monkeypatch.setenv("QUESTDB_PROTOCOL", "http")
-    writer = QuestDBWriter(host="questdb", protocol="ws", auto_flush_interval_ms=10, verbose=False)
+    writer = QuestDBWriter(
+        host="questdb",
+        protocol="ws",
+        auto_flush_interval_ms=10,
+        verbose=False,
+        flush_mode="interval",
+    )
     assert writer.conf == "ws::addr=questdb:9000;auto_flush_interval=10;"
     writer.close()
 
@@ -261,6 +268,30 @@ def test_rejections_are_counted(mock_connect, capsys):
     writer.close()
 
 
+def test_terminal_rejection_is_recorded(mock_connect, capsys):
+    from types import SimpleNamespace as NS
+
+    from questdb_writer import is_terminal
+
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    assert writer.terminal_error is None
+    retriable = NS(applied_policy=NS(name="Retriable"), message="busy")
+    writer._error_handler(retriable)
+    assert writer.rejections == 1 and writer.terminal_error is None
+    terminal = NS(applied_policy=NS(name="Terminal"), message="cannot write DOUBLE to column")
+    writer._error_handler(terminal)
+    assert writer.rejections == 2
+    assert writer.terminal_error == "cannot write DOUBLE to column"
+    err = Exception("The row was not added.")
+    err.sender_error = terminal
+    assert is_terminal(err) and not is_terminal(ValueError("x")) and not is_terminal(retriable)
+    fresh = QuestDBWriter(host="questdb", verbose=False)
+    assert fresh.note_error(err) and fresh.terminal_error == "cannot write DOUBLE to column"
+    assert not fresh.note_error(ValueError("x"))
+    writer.close()
+    fresh.close()
+
+
 if __name__ == "__main__":
     import pytest
 
@@ -284,18 +315,20 @@ def test_orderbook_symbol_override(mock_connect):
     writer.close()
 
 
-def test_trade_is_stamped_with_receipt_time_and_keeps_exchange_time(mock_connect):
+def test_trade_is_stamped_by_the_writer_and_keeps_receipt_and_exchange_time(mock_connect):
     writer = QuestDBWriter(host="questdb", verbose=False)
     writer.write_trade(
         _trade(id="t1", timestamp=1_700_000_000.5, receipt_timestamp=1_700_000_000.75)
     )
     row = _last_row(mock_connect)
-    assert row["at"].value // 1000 == 1_700_000_000_750_000  # designated: receipt time
+    # designated: the writer's stamp (now), the receipt time is its own column
+    assert abs(row["at"].value - time.time_ns()) < 5_000_000_000
+    assert row["columns"]["receipt_timestamp"].value // 1000 == 1_700_000_000_750_000
     assert row["columns"]["exchange_timestamp"].value // 1000 == 1_700_000_000_500_000
-    # a feed without its own time still gets a row, stamped with the receipt time
+    # a feed without its own time still gets a row
     writer.write_trade(_trade(id="t2", timestamp=None, receipt_timestamp=1_700_000_001.0))
     row = _last_row(mock_connect)
-    assert row["at"].value // 1000 == 1_700_000_001_000_000
+    assert row["columns"]["receipt_timestamp"].value // 1000 == 1_700_000_001_000_000
     assert "exchange_timestamp" not in row["columns"]
     writer.close()
 
@@ -325,12 +358,11 @@ def test_seed_seen_trades_loads_recent_ids(mock_connect):
     writer.close()
 
 
-def test_seed_query_is_limited_to_the_given_exchanges_and_newest_ids_per_symbol(mock_connect):
+def test_seed_query_takes_the_newest_ids_per_symbol(mock_connect):
     writer = QuestDBWriter(host="questdb", verbose=False)
     sql = []
     writer.execute_sql = lambda q: sql.append(q) or {"dataset": []}
-    writer.seed_seen_trades(exchanges=["DERIBIT", "O'KX"], per_key=123)
-    assert "exchange IN ('DERIBIT','O''KX')" in sql[0]
+    writer.seed_seen_trades(per_key=123)
     assert "PARTITION BY exchange, symbol" in sql[0] and "rn <= 123" in sql[0]
     assert "-6, now()" in sql[0] and "LIMIT 500000" in sql[0]
     writer.close()
@@ -400,29 +432,20 @@ def _book():
     )
 
 
-def test_orderbook_gets_a_server_timestamp_and_keeps_receipt_and_exchange_time(mock_connect):
+def test_orderbook_gets_a_writer_stamp_and_keeps_receipt_and_exchange_time(mock_connect):
     from questdb import ServerTimestamp
 
     writer = QuestDBWriter(host="questdb", verbose=False)
     assert writer.write_orderbook(_book(), 1_700_000_000.9, depth=5)
     row = _last_row(mock_connect)
-    assert row["at"] is ServerTimestamp  # QuestDB stamps the row on arrival
+    assert row["at"] is not ServerTimestamp  # the writer stamps
+    assert abs(row["at"].value - time.time_ns()) < 5_000_000_000
     assert row["columns"]["receipt_timestamp"].value // 1000 == 1_700_000_000_900_000
     assert row["columns"]["exchange_timestamp"].value // 1000 == 1_700_000_000_500_000
     writer.close()
 
 
-def test_orderbook_client_timestamp_when_server_timestamps_are_off(mock_connect, monkeypatch):
-    writer = QuestDBWriter(host="questdb", verbose=False, server_timestamps=False)
-    assert writer.write_orderbook(_book(), 1_700_000_000.9, depth=5)
-    row = _last_row(mock_connect)
-    assert row["at"].value // 1000 == 1_700_000_000_900_000
-    writer.close()
-    monkeypatch.setenv("QUESTDB_SERVER_TS", "0")
-    assert QuestDBWriter(host="questdb", verbose=False).server_timestamps is False
-
-
-def test_trades_keep_client_receipt_timestamps(mock_connect):
+def test_trades_never_use_the_server_timestamp(mock_connect):
     from questdb import ServerTimestamp
 
     writer = QuestDBWriter(host="questdb", verbose=False)
@@ -431,7 +454,36 @@ def test_trades_keep_client_receipt_timestamps(mock_connect):
     writer.close()
 
 
-def test_bbo_row_goes_to_the_bbo_table_with_a_server_timestamp(mock_connect):
+def test_stamps_are_strictly_increasing_across_all_three_tables(mock_connect):
+    """One counter: even with a frozen (or backwards) clock, every row gets a larger stamp."""
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    times = iter([1000, 1000, 1000, 900, 5000, 5000])
+    writer._time_ns = lambda: next(times)
+    writer.write_trade_fields("KRAKEN", "BTC-USD", "buy", 1.0, 1.0, "a", None, 1.7e9)
+    writer.write_bbo("KRAKEN", "BTC-USD", 1.0, 1.0, 2.0, 1.0, None, 1.7e9)
+    writer.write_orderbook_arrays("KRAKEN", "BTC-USD", [[1.0], [1.0]], [[2.0], [1.0]], 1.7e9)
+    writer.write_trade_fields("KRAKEN", "BTC-USD", "buy", 1.0, 1.0, "b", None, 1.7e9)
+    writer.write_bbo("KRAKEN", "BTC-USD", 1.0, 1.0, 2.0, 1.0, None, 1.7e9)
+    rows = mock_connect.return_value.sender.return_value.row.call_args_list
+    stamps = [c.kwargs["at"].value for c in rows]
+    assert stamps == [1000, 1001, 1002, 1003, 5000]
+    writer.close()
+
+
+def test_a_failed_row_does_not_mark_the_trade_id_seen(mock_connect):
+    """Audit L1: the id is remembered only once the sender accepted the row."""
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    sender = mock_connect.return_value.sender.return_value
+    sender.row.side_effect = [RuntimeError("boom"), None]
+    assert writer.write_trade(_trade(id="f1")) is False  # logged, not raised
+    assert writer.write_trade(_trade(id="f1")) is True  # the retry is not taken for a replay
+    assert writer.replays_skipped == 0
+    assert writer.write_trade(_trade(id="f1")) is False  # now it is one
+    assert writer.replays_skipped == 1
+    writer.close()
+
+
+def test_bbo_row_goes_to_the_bbo_table_with_a_writer_stamp(mock_connect):
     from questdb import ServerTimestamp
 
     writer = QuestDBWriter(host="questdb", verbose=False)
@@ -441,7 +493,7 @@ def test_bbo_row_goes_to_the_bbo_table_with_a_server_timestamp(mock_connect):
     row = _last_row(mock_connect)
     call = mock_connect.return_value.sender.return_value.row.call_args
     assert call.args[0] == "bbo"
-    assert row["at"] is ServerTimestamp
+    assert row["at"] is not ServerTimestamp
     assert row["symbols"] == {"exchange": "HYPERLIQUID", "symbol": "BTC-USDC-PERP"}
     cols = row["columns"]
     assert (cols["bid"], cols["bid_size"], cols["ask"], cols["ask_size"]) == (
@@ -459,7 +511,9 @@ def test_last_row_is_flushed_by_timer_even_if_no_row_follows(mock_connect):
     """The SDK checks its auto-flush interval only when a row is appended."""
     import asyncio
 
-    writer = QuestDBWriter(host="questdb", verbose=False, auto_flush_interval_ms=20)
+    writer = QuestDBWriter(
+        host="questdb", verbose=False, auto_flush_interval_ms=20, flush_mode="interval"
+    )
     sender = mock_connect.return_value.sender.return_value
 
     async def run():
@@ -476,7 +530,9 @@ def test_last_row_is_flushed_by_timer_even_if_no_row_follows(mock_connect):
 def test_burst_arms_a_single_flush_and_sync_callers_arm_none(mock_connect):
     import asyncio
 
-    writer = QuestDBWriter(host="questdb", verbose=False, auto_flush_interval_ms=20)
+    writer = QuestDBWriter(
+        host="questdb", verbose=False, auto_flush_interval_ms=20, flush_mode="interval"
+    )
     sender = mock_connect.return_value.sender.return_value
     writer.write_trade(_trade(id="sync"))  # no running loop: nothing armed
     assert writer._flush_armed is False
@@ -491,31 +547,22 @@ def test_burst_arms_a_single_flush_and_sync_callers_arm_none(mock_connect):
     writer.close()
 
 
-def test_spot_quote_lands_in_bbo_with_server_and_receipt_timestamp(mock_connect):
+def test_spot_quote_lands_in_bbo_with_writer_stamp_and_receipt_timestamp(mock_connect):
     from questdb import ServerTimestamp
 
     writer = QuestDBWriter(host="questdb", verbose=False)
-    writer.write_quote(
+    writer.write_bbo(
         "COINBASE", "BTC-USD", 100.0, 0.5, 101.0, None, 1_700_000_000.5, 1_700_000_000.9
     )
     row = _last_row(mock_connect)
     call = mock_connect.return_value.sender.return_value.row.call_args
     assert call.args[0] == "bbo"
-    assert row["at"] is ServerTimestamp
+    assert row["at"] is not ServerTimestamp
     assert row["symbols"] == {"exchange": "COINBASE", "symbol": "BTC-USD"}
     cols = row["columns"]
     assert (cols["bid"], cols["bid_size"], cols["ask"]) == (100.0, 0.5, 101.0)
     assert "ask_size" not in cols  # a ticker without sizes leaves them NULL
     assert "receipt_timestamp" in cols and "exchange_timestamp" in cols
-    writer.close()
-
-
-def test_spot_quote_without_server_timestamps_uses_receipt_time(mock_connect):
-    from questdb import ServerTimestamp
-
-    writer = QuestDBWriter(host="questdb", verbose=False, server_timestamps=False)
-    writer.write_quote("KRAKEN", "BTC-USD", 1.0, 1.0, 2.0, 1.0, None, 1_700_000_000.9)
-    assert _last_row(mock_connect)["at"] is not ServerTimestamp
     writer.close()
 
 
@@ -541,7 +588,8 @@ def test_trade_fast_path_and_dict_path_write_the_same_row(mock_connect):
     )
     b = _last_row(mock_connect)
     assert repr(sorted(a["columns"].items())) == repr(sorted(b["columns"].items()))
-    assert a["symbols"] == b["symbols"] and repr(a["at"]) == repr(b["at"])
+    assert a["symbols"] == b["symbols"]
+    assert b["at"].value > a["at"].value  # each row gets the next stamp
     assert a["columns"]["notional_usd"] == 3000.0 == a["columns"]["price"] * a["columns"]["size"]
     assert a["columns"]["trade_id"] == "42"
     assert a["symbols"]["size_unit"] == "BASE" and a["symbols"]["contract_type"] == "spot"
@@ -589,7 +637,7 @@ def test_derivative_trade_keeps_the_venues_own_size_and_notional(mock_connect):
     writer.close()
 
 
-def test_orderbook_arrays_row_has_server_stamp_and_receipt(mock_connect):
+def test_orderbook_arrays_row_has_writer_stamp_and_receipt(mock_connect):
     import numpy as np
     from questdb import ServerTimestamp
 
@@ -597,7 +645,7 @@ def test_orderbook_arrays_row_has_server_stamp_and_receipt(mock_connect):
     bids = np.array([[1.0, 0.5], [2.0, 3.0]])
     writer.write_orderbook_arrays("KRAKEN", "BTC-USD", bids, bids, 1.7e9, 1.7e9 - 1)
     row = _last_row(mock_connect)
-    assert row["at"] is ServerTimestamp
+    assert row["at"] is not ServerTimestamp
     assert set(row["columns"]) == {"bids", "asks", "receipt_timestamp", "exchange_timestamp"}
     assert row["symbols"] == {"exchange": "KRAKEN", "symbol": "BTC-USD"}
     writer.write_orderbook_arrays("KRAKEN", "BTC-USD", bids, bids, 1.7e9)
@@ -632,10 +680,161 @@ def test_default_host_follows_env(monkeypatch):
     assert default_host() == "qdb.example"
 
 
-def test_seed_query_filters_venues_and_quotes():
-    from trade_seed import seed_query
+def test_seed_query_covers_every_exchange():
+    from replay_guard_seed import seed_query
 
-    q = seed_query(6, 500, ["DERIBIT", "O'KX"], 20)
-    assert "exchange IN ('DERIBIT','O''KX')" in q
+    q = seed_query(6, 500, 20)
     assert "rn <= 20" in q and "LIMIT 500" in q and "dateadd('h', -6, now())" in q
-    assert "exchange IN" not in seed_query(6, 500, None, 20)
+    assert "exchange IN" not in q
+
+
+# ---------------------------------------------------------------------------
+# adaptive flush: leading edge after a quiet gap, then at most one flush per interval
+# ---------------------------------------------------------------------------
+
+
+class _FakeLoop:
+    """call_soon / call_later recorder driven by a fake clock."""
+
+    def __init__(self):
+        self.now = 1000.0
+        self.pending = []  # (due, seq, fn)
+        self._seq = 0
+
+    def call_soon(self, fn):
+        self.call_later(0, fn)
+
+    def call_later(self, delay, fn):
+        self._seq += 1
+        self.pending.append((self.now + delay, self._seq, fn))
+
+    def advance(self, to):
+        """Run due callbacks in order up to time `to`."""
+        while True:
+            due = sorted(p for p in self.pending if p[0] <= to)
+            if not due:
+                break
+            item = due[0]
+            self.pending.remove(item)
+            self.now = max(self.now, item[0])
+            item[2]()
+        self.now = to
+
+
+def _adaptive(mock_connect, monkeypatch, mode="adaptive", interval_ms=50):
+    import asyncio
+
+    writer = QuestDBWriter(
+        host="questdb", verbose=False, auto_flush_interval_ms=interval_ms, flush_mode=mode
+    )
+    loop = _FakeLoop()
+    writer._clock = lambda: loop.now
+    monkeypatch.setattr(asyncio, "get_running_loop", lambda: loop)
+    sender = mock_connect.return_value.sender.return_value
+    flushes = []
+    sender.flush.side_effect = lambda *a, **k: flushes.append(round(loop.now - 1000.0, 6))
+    return writer, loop, flushes
+
+
+def test_adaptive_disables_the_sdk_interval_and_interval_mode_keeps_it(mock_connect):
+    w = QuestDBWriter(host="questdb", verbose=False, flush_mode="adaptive")
+    assert w.conf == "ws::addr=questdb:9000;auto_flush_interval=off;"
+    w.close()
+    w = QuestDBWriter(host="questdb", verbose=False, flush_mode="interval")
+    assert w.conf == "ws::addr=questdb:9000;auto_flush_interval=50;"
+    w.close()
+
+
+def test_flush_mode_default_env_and_validation(mock_connect, monkeypatch):
+    monkeypatch.delenv("QUESTDB_FLUSH_MODE", raising=False)
+    assert QuestDBWriter(host="questdb", verbose=False).flush_mode == "adaptive"
+    monkeypatch.setenv("QUESTDB_FLUSH_MODE", "Interval")
+    assert QuestDBWriter(host="questdb", verbose=False).flush_mode == "interval"
+    monkeypatch.setenv("QUESTDB_FLUSH_MODE", "")
+    assert QuestDBWriter(host="questdb", verbose=False).flush_mode == "adaptive"
+    import pytest
+
+    with pytest.raises(ValueError):
+        QuestDBWriter(host="questdb", verbose=False, flush_mode="eager")
+
+
+def test_adaptive_isolated_row_is_flushed_immediately(mock_connect, monkeypatch):
+    w, loop, flushes = _adaptive(mock_connect, monkeypatch)
+    w.write_trade(_trade(id="a"))
+    loop.advance(loop.now + 0.0001)  # the next loop iteration, not the 50 ms interval
+    assert flushes == [0.0]
+    # a second isolated row after a quiet gap again goes at once
+    loop.advance(loop.now + 1.0)
+    w.write_trade(_trade(id="b"))
+    loop.advance(loop.now + 0.0001)
+    assert len(flushes) == 2
+    w.close()
+
+
+def test_adaptive_rows_of_one_tick_share_one_flush(mock_connect, monkeypatch):
+    w, loop, flushes = _adaptive(mock_connect, monkeypatch)
+    for i in range(5):
+        w.write_trade(_trade(id=f"t{i}"))
+    loop.advance(loop.now + 0.2)
+    assert flushes == [0.0]
+    w.close()
+
+
+def test_adaptive_burst_is_one_immediate_flush_then_one_per_interval(mock_connect, monkeypatch):
+    w, loop, flushes = _adaptive(mock_connect, monkeypatch)
+    t0 = loop.now
+    # a row every 5 ms for 300 ms
+    for k in range(60):
+        loop.advance(t0 + k * 0.005)
+        w.write_trade(_trade(id=f"r{k}"))
+    loop.advance(t0 + 1.0)
+    assert flushes[0] == 0.0
+    gaps = [b - a for a, b in zip(flushes, flushes[1:])]
+    assert all(g >= 0.05 - 1e-9 for g in gaps), gaps  # never faster than one per interval
+    assert all(g <= 0.05 + 0.005 + 1e-9 for g in gaps[:-1]), gaps  # and no longer wait than it
+    assert len(flushes) <= 1 + 300 // 50 + 1
+    w.close()
+
+
+def test_adaptive_trailing_row_is_flushed_at_last_flush_plus_interval(mock_connect, monkeypatch):
+    w, loop, flushes = _adaptive(mock_connect, monkeypatch)
+    w.write_trade(_trade(id="lead"))
+    loop.advance(loop.now + 0.01)  # leading flush at t=0
+    w.write_trade(_trade(id="trail"))  # 10 ms later: must wait until 50 ms after the last flush
+    loop.advance(loop.now + 0.039)
+    assert flushes == [0.0]
+    loop.advance(loop.now + 0.002)
+    assert flushes == [0.0, 0.05]
+    w.close()
+
+
+def test_adaptive_explicit_flush_counts_as_the_last_flush(mock_connect, monkeypatch):
+    w, loop, flushes = _adaptive(mock_connect, monkeypatch)
+    w.write_trade(_trade(id="x"))
+    w.flush()
+    loop.advance(loop.now + 0.001)
+    w.write_trade(_trade(id="y"))  # 1 ms after an explicit flush: not a leading edge
+    loop.advance(loop.now + 0.01)
+    assert len(flushes) == 2  # explicit + the timed one that was already armed for x
+    w.close()
+
+
+def test_interval_mode_waits_a_full_interval_even_after_a_quiet_gap(mock_connect, monkeypatch):
+    w, loop, flushes = _adaptive(mock_connect, monkeypatch, mode="interval")
+    loop.advance(loop.now + 10)
+    w.write_trade(_trade(id="a"))
+    loop.advance(loop.now + 0.049)
+    assert flushes == []
+    loop.advance(loop.now + 0.002)
+    assert flushes == [10.05]
+    w.close()
+
+
+def test_adaptive_calls_the_after_flush_hook(mock_connect, monkeypatch):
+    w, loop, flushes = _adaptive(mock_connect, monkeypatch)
+    acks = []
+    w.after_flush = lambda: acks.append(1)
+    w.write_trade(_trade(id="a"))
+    loop.advance(loop.now + 0.001)
+    assert acks == [1]
+    w.close()

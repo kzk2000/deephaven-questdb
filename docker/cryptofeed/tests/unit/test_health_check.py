@@ -65,7 +65,7 @@ def test_counters_and_lag():
 
 
 def test_missing_resent_and_null_counters_tolerated():
-    c = {"worker": "books", "rejections": None, "discarded": None, "lag_p99_ms": None, "last": NOW}
+    c = {"worker": "writer", "rejections": None, "discarded": None, "lag_p99_ms": None, "last": NOW}
     assert hc.evaluate(snap(counters=[c]), cfg(), AGES) == []
 
 
@@ -125,10 +125,14 @@ def test_write_amp_p99_needs_samples():
 
 
 def test_write_amp_only_watched_tables():
-    s = snap(
-        tables=[{"table_name": "trades", "table_write_amp_p99": 3e5, "table_suspended": False}]
-    )
-    assert hc.evaluate(s, cfg(), AGES) == []
+    def amp(name):
+        return snap(
+            tables=[{"table_name": name, "table_write_amp_p99": 3e5, "table_suspended": False}]
+        )
+
+    assert hc.evaluate(amp("ingest_stats"), cfg(), AGES) == []
+    for name in ("trades", "perps_liquidity"):  # stamped by the shared writer: append-only
+        assert any("write amp" in x for x in hc.evaluate(amp(name), cfg(), AGES)), name
 
 
 def test_disk_and_pubsub():
@@ -156,8 +160,8 @@ def test_thresholds_configurable():
 def test_feeds_yaml_parsed():
     text = (hc.FEEDS_YAML).read_text()
     feeds = {f["exchange"]: f for f in hc.parse_feeds(text)}
-    assert feeds["COINBASE"]["quotes"] and feeds["COINBASE"]["books"]
-    assert feeds["BITSTAMP"]["trades"] and not feeds["BITSTAMP"]["quotes"]
+    assert feeds["COINBASE"]["bbo"] and feeds["COINBASE"]["books"]
+    assert feeds["BITSTAMP"]["trades"] and not feeds["BITSTAMP"]["bbo"]
     ages = hc.expected_ages(list(feeds.values()), hc.PERPS_VENUES)
     assert ("bbo", "KRAKEN") in ages and ("bbo", "BITSTAMP") not in ages
     assert ("orderbooks", "OKX") in ages and ages[("orderbooks", "HYPERLIQUID")] == 90
@@ -169,7 +173,7 @@ def test_parse_ts_nanoseconds():
 
 
 def test_orderbooks_switch_drops_orderbooks_freshness():
-    feeds = [{"exchange": "kraken", "trades": True, "quotes": False, "books": True}]
+    feeds = [{"exchange": "kraken", "trades": True, "bbo": False, "books": True}]
     on = hc.expected_ages(feeds, ["DERIBIT"])
     off = hc.expected_ages(feeds, ["DERIBIT"], orderbooks=False)
     assert ("orderbooks", "KRAKEN") in on and ("orderbooks", "DERIBIT") in on
@@ -201,3 +205,21 @@ def test_container_env_silent_without_docker(monkeypatch):
 
     monkeypatch.setattr(hc.subprocess, "run", boom)
     assert hc.container_orderbooks_env() is None
+
+
+def test_cryptofeed_container_flag(monkeypatch):
+    seen = []
+
+    def fake_env(container="cryptofeed"):
+        seen.append(container)
+        return "0"
+
+    monkeypatch.setattr(hc, "container_orderbooks_env", fake_env)
+    monkeypatch.setattr(hc, "run_check", lambda *a, **k: ([], {}))
+    monkeypatch.delenv("CRYPTOFEED_CONTAINER", raising=False)
+    assert hc.main(["--url", "http://127.0.0.1:1"]) == 0
+    assert hc.main(["--url", "http://127.0.0.1:1", "--cryptofeed-container", "e2e-cryptofeed"]) == 0
+    monkeypatch.setenv("CRYPTOFEED_CONTAINER", "side-cryptofeed")
+    assert hc.main(["--url", "http://127.0.0.1:1"]) == 0
+    assert hc.main(["--url", "http://127.0.0.1:1", "--orderbooks", "on"]) == 0  # not inspected
+    assert seen == ["cryptofeed", "e2e-cryptofeed", "side-cryptofeed"]

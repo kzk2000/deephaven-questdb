@@ -46,8 +46,13 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
     final SelectionKey key;
     private final PubSubServer server;
     private final PubSubConfig cfg;
-    private final NativeBuf in = new NativeBuf(IN_CAP);
-    private final NativeBuf out;
+    // Before the upgrade (unauthenticated) only small buffers are held; the full ones are allocated
+    // once the upgrade and authentication succeeded.
+    private static final int HANDSHAKE_CAP = 16 << 10;
+    private NativeBuf in = new NativeBuf(HANDSHAKE_CAP);
+    private NativeBuf out = new NativeBuf(2 << 10);
+    final long acceptedMillis = System.currentTimeMillis();
+    final String host;
     private final WebSocketFrameParser parser = new WebSocketFrameParser();
     private final QwpEgressRequestDecoder decoder = new QwpEgressRequestDecoder();
     private final BindVariableServiceImpl binds;
@@ -68,6 +73,7 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
     private long startSeq = Long.MAX_VALUE;
     private ObjList<QwpEgressColumnDef> defs;
     private boolean firstBatchPending;
+    private HistogramJob histogramJob; // a filtered HISTOGRAM running on a worker thread
     private boolean finite;          // a finite result (HISTOGRAM): RESULT_END once drained
     private long finiteRows;
     private boolean cacheResetPending;
@@ -77,6 +83,13 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
     private String errMessage;
     private long errRequestId;
     boolean detachFromHub;
+    // PROGRESS option (see Guards.progressDue): markers are ordinary rows with qdb_op = OP_PROGRESS
+    private boolean progress;
+    private long progressIdleMs;
+    private long queuedTxn;           // seqTxn of the newest row or marker queued
+    private long lastRowMs, lastProgressMs;
+    private boolean lastQueuedProgress; // the newest queued row is a marker (cleared when a batch is sent)
+    private final MappedRecord progressRow = new MappedRecord();
     // per-subscriber row filter (SUBSCRIBE ... WHERE sym IN (...)): SYMBOL column index, values
     private int filterCol = -1;
     private final io.questdb.std.CharSequenceHashSet filterValues = new io.questdb.std.CharSequenceHashSet();
@@ -90,7 +103,7 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
         this.cfg = cfg;
         this.ch = ch;
         this.key = key;
-        this.out = new NativeBuf(cfg.sendBufferBytes + (64 << 10));
+        this.host = hostOf(ch);
         this.binds = new BindVariableServiceImpl(engine.getConfiguration());
         this.maxBatchRows = cfg.maxBatchRows;
     }
@@ -158,6 +171,11 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
             LOG.info().$("pubsub client rejected: authentication failed [remote=").$(remote()).I$();
             return;
         }
+        // authenticated: now the full buffers (the handshake left nothing in `out`, `in` keeps its tail)
+        NativeBuf bigIn = new NativeBuf(IN_CAP);
+        Unsafe.copyMemory(in.addr, bigIn.addr, inLen);
+        in = bigIn;
+        out = new NativeBuf(cfg.sendBufferBytes + (64 << 10));
         int clientMax = req.intHeader("x-qwp-max-version", 1);
         version = (byte) Math.max(1, Math.min(clientMax, QwpConstants.VERSION));
         int mbr = req.intHeader("x-qwp-max-batch-rows", 0);
@@ -283,7 +301,7 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
 
     private void onQuery(long payload, int len) {
         long rid = len >= 9 ? Unsafe.getLong(payload + 1) : 0;
-        if (streaming || errMessage != null) {
+        if (streaming || errMessage != null || histogramJob != null) {
             queueError(rid, QwpConstants.STATUS_PARSE_ERROR, "one subscription per connection; open another connection");
             return;
         }
@@ -301,7 +319,8 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
         }
         if (HistogramQuery.matches(decoder.sql)) {
             requestId = rid;
-            HistogramQuery.run(server.engine, securityContext, decoder.sql.toString(), rid, decoder.initialCredit, finiteSink);
+            histogramJob = HistogramQuery.run(server.engine, securityContext, decoder.sql.toString(), rid,
+                    decoder.initialCredit, finiteSink, server.histogramPool, cfg.histogramMaxRows);
             return;
         }
         Subscribe req;
@@ -377,6 +396,38 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
 
     void setStartSeq(long seq) {
         this.startSeq = seq;
+        this.queuedTxn = seq; // the snapshot (or the start position) already covers everything up to it
+        this.lastRowMs = this.lastProgressMs = System.currentTimeMillis();
+    }
+
+    /** Enables progress markers; {@code idleMs} <= 0 = the server default. Call before the snapshot rows arrive. */
+    void enableProgress(long idleMs) {
+        progress = true;
+        progressIdleMs = idleMs > 0 ? idleMs : cfg.progressIdleMillis;
+        int n = defs.size() - 2; // table columns; the last two are qdb_op and qdb_seq_txn
+        int[] nulls = new int[n];
+        java.util.Arrays.fill(nulls, -1);
+        progressRow.of(MappedRecord.NULL, nulls, n); // every data column absent = NULL
+    }
+
+    @Override
+    public void onProgress(long publishedSeqTxn, long nowMillis) {
+        if (!progress || !streaming || finite || startSeq == Long.MAX_VALUE) {
+            return;
+        }
+        final long covered = Math.max(publishedSeqTxn, startSeq);
+        if (!Guards.progressDue(covered, queuedTxn, lastQueuedProgress && batch.getRowCount() > 0, nowMillis,
+                lastRowMs, lastProgressMs, cfg.progressMinMillis, progressIdleMs)) {
+            return;
+        }
+        if (batch.getRowCount() == 0) {
+            batch.beginBatch(defs, null, dict);
+        }
+        progressRow.stream(TableHub.OP_PROGRESS, covered);
+        batch.appendRow(progressRow);
+        queuedTxn = covered;
+        lastRowMs = lastProgressMs = nowMillis;
+        lastQueuedProgress = true;
     }
 
     @Override
@@ -399,6 +450,12 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
             batch.beginBatch(defs, null, dict);
         }
         batch.appendRow(row);
+        if (progress) {
+            // rows of one transaction share its seqTxn; a snapshot row carries the snapshot's
+            queuedTxn = Math.max(queuedTxn, row.getLong(defs.size() - 1));
+            lastRowMs = System.currentTimeMillis();
+            lastQueuedProgress = false;
+        }
         if (batch.getRowCount() > cfg.maxPendingRows) {
             endWithError(QwpConstants.STATUS_LIMIT_EXCEEDED,
                     "subscriber too slow: more than " + cfg.maxPendingRows + " rows pending; resnapshot and resubscribe");
@@ -496,6 +553,15 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
             return true;
         }
         return false;
+    }
+
+    /** Pub/sub thread, once per loop turn: takes the result of a filtered HISTOGRAM a worker finished. */
+    void pollHistogram() {
+        HistogramJob j = histogramJob;
+        if (j != null && !closed && j.isDone()) {
+            histogramJob = null;
+            HistogramQuery.deliver(j, finiteSink);
+        }
     }
 
     boolean hasPendingOutput() {
@@ -607,12 +673,26 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
         return true;
     }
 
+    /** the remote IP without port ("?" when unknown): the key of the per-address handshake cap */
+    static String hostOf(SocketChannel ch) {
+        try {
+            return ch.getRemoteAddress() instanceof java.net.InetSocketAddress a && a.getAddress() != null
+                    ? a.getAddress().getHostAddress() : "?";
+        } catch (IOException e) {
+            return "?";
+        }
+    }
+
     String remote() {
         try {
             return String.valueOf(ch.getRemoteAddress());
         } catch (IOException e) {
             return "?";
         }
+    }
+
+    boolean isUpgraded() {
+        return upgraded;
     }
 
     boolean isClosed() {
@@ -626,6 +706,10 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
         closed = true;
         streaming = false;
         detachFromHub = true;
+        if (histogramJob != null) {
+            histogramJob.cancel(); // the worker stops at its next bucket and drops the result
+            histogramJob = null;
+        }
         LOG.info().$("pubsub client disconnected [remote=").$(remote()).$(", reason=").$(why).I$();
         try {
             key.cancel();

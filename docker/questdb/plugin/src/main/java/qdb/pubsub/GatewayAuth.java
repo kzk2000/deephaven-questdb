@@ -74,29 +74,6 @@ final class GatewayAuth {
         }
     }
 
-    /**
-     * The {@code exp} of a bearer JWT in epoch milliseconds, Long.MAX_VALUE when the credential
-     * is not a JWT or has none. Read after the server's authenticator accepted the token, so the
-     * signature was already verified: only the claim is extracted.
-     */
-    static long expiryMillis(String authorization) {
-        try {
-            String a = authorization.trim();
-            if (!a.regionMatches(true, 0, "Bearer ", 0, 7)) {
-                return Long.MAX_VALUE;
-            }
-            String[] parts = a.substring(7).trim().split("\\.");
-            if (parts.length != 3) {
-                return Long.MAX_VALUE;
-            }
-            String payload = new String(java.util.Base64.getUrlDecoder().decode(parts[1]), java.nio.charset.StandardCharsets.UTF_8);
-            java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"exp\"\\s*:\\s*(\\d+)").matcher(payload);
-            return m.find() ? Long.parseLong(m.group(1)) * 1000L : Long.MAX_VALUE;
-        } catch (Throwable t) {
-            return Long.MAX_VALUE;
-        }
-    }
-
     /** Has the token this identity connected with expired? (A stream must not outlive it.) */
     static boolean expired(Identity id, long nowMillis) {
         return id != null && nowMillis >= id.expiresAtMillis();
@@ -123,7 +100,9 @@ final class GatewayAuth {
                     groups.add(g.getQuick(i).toString());
                 }
             }
-            return new Identity(a.getPrincipal().toString(), groups, a.getAuthType(), expiryMillis(authorization));
+            return new Identity(a.getPrincipal().toString(), groups, a.getAuthType(),
+                    a.getAuthType() == SecurityContext.AUTH_TYPE_CREDENTIALS || !(a instanceof qdb.acl.AclHttpAuthenticator acl)
+                            ? Long.MAX_VALUE : Guards.expiryMillis(acl.getExpSeconds()));
         } catch (Throwable t) {
             return null;
         } finally {
@@ -156,6 +135,18 @@ final class GatewayAuth {
     static String authorizeCounts(SecurityContext sc, TableToken token, String asked) {
         try {
             sc.authorizeSelectOnAnyColumn(token);
+            return null;
+        } catch (Throwable t) {
+            return "permission denied: " + t.getMessage();
+        }
+    }
+
+    /** HISTOGRAM ... WHERE: counts filtered by a column disclose that column, so it must be granted. */
+    static String authorizeColumn(SecurityContext sc, TableToken token, String column) {
+        try {
+            ObjList<CharSequence> cols = new ObjList<>();
+            cols.add(column);
+            sc.authorizeSelect(token, cols);
             return null;
         } catch (Throwable t) {
             return "permission denied: " + t.getMessage();

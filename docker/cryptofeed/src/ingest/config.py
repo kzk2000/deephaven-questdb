@@ -2,23 +2,22 @@
 
     defaults:                       # all optional
       workers: auto                 # processes for the sharded feeds; auto = CPUs - 1 (min 1)
-      books_writer: shared          # orderbooks + bbo rows through ONE writer process, or per_worker
       max_symbols_per_connection: 100
-      quotes:  {conflate_ms: 0}     # 0 = every change (unchanged quotes are always skipped)
+      bbo:     {conflate_ms: 0}     # 0 = every change (unchanged quotes are always skipped)
       books:   {depth: 20, interval_ms: 250}
     venues:
       - exchange: COINBASE          # cryptofeed exchange id, or "module:Class" for a subclass
         symbols: [BTC-USD, ETH-USD]
         trades: true
-        quotes: true                # or {conflate_ms: 100, symbols: [...]}
+        bbo: true                   # or {conflate_ms: 100, symbols: [...]}
         books: {symbols: [BTC-USD], depth: 20, interval_ms: 100, options: {max_depth: 2000}}
         options: {}                 # keyword arguments for the feed class (every channel)
         max_symbols_per_connection: 50
-    legacy: [perps]                 # src/script/cryptofeed_3_perps.py, supervised as-is
+    processes: [perps]              # src/ingest/perps_process.py, supervised as-is
 
-Channels: trades -> trades table, quotes -> bbo table (top of book), books -> orderbooks table.
+Channels: trades -> trades table, bbo -> bbo table (top of book), books -> orderbooks table.
 A shard is one (venue, channel, symbol chunk): one websocket connection. Shards are packed onto
-workers by estimated message rate (`weight` per symbol: trades 1, quotes 4, books 6 by default;
+workers by estimated message rate (`weight` per symbol: trades 1, bbo 4, books 6 by default;
 override per venue channel with `weight:`), heaviest first onto the least loaded worker.
 """
 
@@ -26,20 +25,18 @@ import json
 import os
 from dataclasses import asdict, dataclass, field
 
-CHANNELS = ("trades", "quotes", "books")
-BOOKS_WRITER_MODES = ("shared", "per_worker")
-DEFAULT_WEIGHT = {"trades": 1.0, "quotes": 4.0, "books": 6.0}
-LEGACY_SCRIPTS = {
-    "perps": "src/script/cryptofeed_3_perps.py",
-    "trades": "src/script/cryptofeed_1_trades.py",
-    "orderbooks": "src/script/cryptofeed_2_orderbooks.py",
+CHANNELS = ("trades", "bbo", "books")
+FLUSH_MODES = ("adaptive", "interval")
+DEFAULT_WEIGHT = {"trades": 1.0, "bbo": 4.0, "books": 6.0}
+PROCESSES = {
+    "perps": "src.ingest.perps_process",  # module run with python -m
 }
 
 
 @dataclass
 class Shard:
     exchange: str  # cryptofeed id (COINBASE) or "module:Class"
-    channel: str  # trades | quotes | books
+    channel: str  # trades | bbo | books
     symbols: list
     options: dict = field(default_factory=dict)  # feed class kwargs
     params: dict = field(default_factory=dict)  # channel params (conflate_ms, depth, interval_ms)
@@ -53,14 +50,14 @@ class Shard:
 @dataclass
 class Plan:
     workers: list  # list of lists of Shard
-    legacy: list  # names from LEGACY_SCRIPTS
+    processes: list  # names from PROCESSES
     settings: dict
 
     def to_json(self):
         return json.dumps(
             {
                 "workers": [[asdict(s) for s in w] for w in self.workers],
-                "legacy": self.legacy,
+                "processes": self.processes,
                 "settings": self.settings,
             }
         )
@@ -68,7 +65,7 @@ class Plan:
     @staticmethod
     def from_json(text):
         d = json.loads(text)
-        return Plan([[Shard(**s) for s in w] for w in d["workers"]], d["legacy"], d["settings"])
+        return Plan([[Shard(**s) for s in w] for w in d["workers"]], d["processes"], d["settings"])
 
     def summary(self):
         lines = []
@@ -76,8 +73,8 @@ class Plan:
             load = sum(s.weight for s in w)
             parts = ", ".join(f"{s.name}x{len(s.symbols)}" for s in w)
             lines.append(f"  worker {i}: load {load:.0f}  [{parts}]")
-        if self.legacy:
-            lines.append(f"  legacy: {', '.join(self.legacy)}")
+        if self.processes:
+            lines.append(f"  processes: {', '.join(self.processes)}")
         return "\n".join(lines)
 
 
@@ -109,7 +106,33 @@ def orderbooks_enabled(env=None):
     return str(env.get("INGEST_ORDERBOOKS", "1")).strip().lower() not in ("0", "false", "no", "off")
 
 
+RETIRED_WRITER_MODE = "retired: the shared writer is the only ingest mode; remove the key"
+
+
+def _reject_renamed_keys(cfg, env=None):
+    """Keys of the earlier feeds.yaml: fail at start with the new name instead of ignoring them.
+    The retired writer switch (feeds.yaml `books_writer:`, env BOOKS_WRITER) fails unless it says
+    `shared`, the only mode left."""
+    env = os.environ if env is None else env
+    if "legacy" in cfg:
+        raise ValueError("feeds.yaml: `legacy:` was renamed to `processes:`")
+    defaults = cfg.get("defaults") or {}
+    mode = str(defaults.get("books_writer", "shared")).strip().lower()
+    if mode != "shared":
+        raise ValueError(f"feeds.yaml: books_writer: {mode} is {RETIRED_WRITER_MODE}")
+    mode = str(env.get("BOOKS_WRITER") or "shared").strip().lower()
+    if mode != "shared":
+        raise ValueError(f"BOOKS_WRITER={mode} is {RETIRED_WRITER_MODE} (unset BOOKS_WRITER)")
+    where = ["defaults"] if "quotes" in defaults else []
+    where += [str(v.get("exchange")) for v in cfg.get("venues") or [] if "quotes" in v]
+    if where:
+        raise ValueError(
+            f"feeds.yaml: the channel `quotes:` was renamed to `bbo:` (in {', '.join(where)})"
+        )
+
+
 def build_plan(cfg, cpu_count=None, env=None):
+    _reject_renamed_keys(cfg, env)
     books_on = orderbooks_enabled(env)
     defaults = cfg.get("defaults") or {}
     max_per_conn = int(defaults.get("max_symbols_per_connection", 100))
@@ -149,16 +172,16 @@ def build_plan(cfg, cpu_count=None, env=None):
         i = loads.index(min(loads))
         workers[i].append(s)
         loads[i] += s.weight
-    legacy = [x for x in (cfg.get("legacy") or []) if x]
-    for x in legacy:
-        if x not in LEGACY_SCRIPTS:
-            raise ValueError(f"unknown legacy feed {x!r} (known: {', '.join(LEGACY_SCRIPTS)})")
-    books_writer = str(defaults.get("books_writer", "shared")).lower()
-    if books_writer not in BOOKS_WRITER_MODES:
-        raise ValueError(f"books_writer must be one of {BOOKS_WRITER_MODES}, got {books_writer!r}")
+    processes = [x for x in (cfg.get("processes") or []) if x]
+    for x in processes:
+        if x not in PROCESSES:
+            raise ValueError(f"unknown process {x!r} (known: {', '.join(PROCESSES)})")
+    flush_mode = str(defaults.get("flush_mode", "adaptive")).lower()
+    if flush_mode not in FLUSH_MODES:
+        raise ValueError(f"flush_mode must be one of {FLUSH_MODES}, got {flush_mode!r}")
     settings = {
-        "books_writer": books_writer,
         "flush_ms": int(defaults.get("flush_ms", 50)),
+        "flush_mode": flush_mode,
         "stats_seconds": float(defaults.get("stats_seconds", 10)),
     }
-    return Plan(workers, legacy, settings)
+    return Plan(workers, processes, settings)

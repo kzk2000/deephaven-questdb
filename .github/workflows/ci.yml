@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
 # A newer push to the same ref supersedes the run in progress.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -44,6 +47,7 @@ jobs:
           pip install -r docker/cryptofeed/requirements.txt -c docker/cryptofeed/constraints.txt
           pip install pytest==9.1.1 pyarrow==26.0.0
       - run: python -m pytest docker/cryptofeed/tests/unit -q -rs
+      - run: python -m unittest discover -s tests/ops -v
 
   notebook-lib-py312:
     timeout-minutes: 15
@@ -55,17 +59,25 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install pytest==9.1.1 numpy==2.5.3 questdb==6.1.0 pyarrow==26.0.0
+      - run: pip install pytest==9.1.1 numpy==2.5.5 questdb==6.1.0 pyarrow==26.0.0
       - run: >
           python -m pytest -q
           docker/cryptofeed/tests/unit/test_crossarb_lib.py
           docker/cryptofeed/tests/unit/test_perps_dash_lib.py
-          docker/cryptofeed/tests/unit/test_hybrid_core.py
-          docker/cryptofeed/tests/unit/test_pagecache.py
-          docker/cryptofeed/tests/unit/test_prefix.py
           docker/cryptofeed/tests/unit/test_qdb_feed.py
           docker/cryptofeed/tests/unit/test_qwp_normalize.py
-          docker/cryptofeed/tests/unit/test_subscribe.py
+
+  tds:
+    timeout-minutes: 15
+    # The pure-Java TDS core (no Deephaven, no QuestDB): its tests incl. the thread tests.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
+      - run: bash docker/deephaven/plugin/tds/test.sh
 
   portal:
     timeout-minutes: 20
@@ -106,10 +118,10 @@ jobs:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - name: actionlint
-        run: uvx --from actionlint-py actionlint
+        run: uvx --from actionlint-py==1.7.12.25 actionlint
       - name: shellcheck (warnings and errors)
         # Info-level notes (unquoted variables in the test-bed scripts) are not enforced.
-        run: git ls-files -z '*.sh' | xargs -0 uvx --from shellcheck-py shellcheck -x -S warning
+        run: git ls-files -z '*.sh' | xargs -0 uvx --from shellcheck-py==0.11.0.1 shellcheck -x -S warning
       - name: hadolint
         # Ignored rules and why: .hadolint.yaml
         run: |
@@ -140,7 +152,7 @@ jobs:
           status=0
           for f in docker/cryptofeed/constraints.txt docker/deephaven/constraints.txt; do
             echo "== $f"
-            uvx pip-audit -r "$f" --no-deps --disable-pip || status=1
+            uvx pip-audit==2.10.1 -r "$f" --no-deps --disable-pip || status=1
           done
           exit $status
 
@@ -211,6 +223,10 @@ jobs:
       - run: |
           pip install -r docker/cryptofeed/requirements.txt -c docker/cryptofeed/constraints.txt
           pip install pytest==9.1.1 pyarrow==26.0.0
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "25"
       - name: Start QuestDB (plugin image) and create the tables
         run: |
           docker run -d --name qdb -p 9000:9000 -p 9009:9009 -p 9010:9010 \
@@ -225,6 +241,7 @@ jobs:
         env:
           QDB_HTTP: http://127.0.0.1:9000
           QDB_PUBSUB: 127.0.0.1:9010
+          QDB_TEST_ALLOW_DEFAULT_PORTS: "1"  # CI's throwaway QuestDB on the default ports
         run: python docker/questdb/plugin/test/pubsub_checks.py
       - name: qdb.acl checks (second container with access control)
         env:
@@ -232,14 +249,19 @@ jobs:
           QDB_PUBSUB: 127.0.0.1:19010
           ACL_FILE: ${{ runner.temp }}/acl/acl.conf
           ACL_SECRET: acl-test-secret-0123456789abcdef
+          QDB_ILP_PORT: "19009"
         run: |
           mkdir -p "${{ runner.temp }}/acl" && : > "$ACL_FILE" && chmod 666 "$ACL_FILE"
           docker run -d --name qdb-acl -p 127.0.0.1:19000:9000 -p 127.0.0.1:19010:9010 \
-            -v "${{ runner.temp }}/acl:/acl" -e QDB_ACL_JWT_HS256_SECRET="$ACL_SECRET" \
+            -p 127.0.0.1:19009:9009 -v "${{ runner.temp }}/acl:/acl" -e QDB_ACL_JWT_HS256_SECRET="$ACL_SECRET" \
             -e QDB_ACL_GRANTS_FILE=/acl/acl.conf -e QDB_HTTP_USER=admin -e QDB_HTTP_PASSWORD=quest \
             -e QDB_TELEMETRY_ENABLED=false "$QDB_IMAGE"
           for _ in $(seq 60); do curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19000/ | grep -qE '^(200|401)$' && break; sleep 1; done
           python docker/questdb/plugin/test/acl_checks.py
+      - name: Plugin unit checks (GuardsCheck, against the image's QuestDB runtime)
+        run: |
+          docker cp qdb:/app "${{ runner.temp }}/qdb-rt"
+          bash docker/questdb/plugin/test/unit/run.sh "${{ runner.temp }}/qdb-rt"
       - name: QuestDB logs on failure
         if: failure()
         run: |

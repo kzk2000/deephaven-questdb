@@ -11,10 +11,10 @@ import os
 import socket
 import sys
 
-from src.ingest.books_channel import route_books
 from src.ingest.config import Plan
-from src.ingest.handlers import BookConflator, QuoteHandler, TradeHandler
+from src.ingest.handlers import BboHandler, BookConflator, TradeHandler
 from src.ingest.stats import Stats
+from src.ingest.writer_channel import route_rows
 
 
 def resolve_exchange(name):
@@ -30,7 +30,7 @@ def resolve_exchange(name):
         raise ValueError(f"unknown exchange {name!r}") from None
 
 
-def quote_channel(cls):
+def bbo_channel(cls):
     """L1_BOOK (bid/ask with sizes) where the venue has it, else TICKER."""
     from cryptofeed.defines import L1_BOOK, TICKER
 
@@ -50,11 +50,11 @@ def build_feeds(shards, writer, stats):
         if s.channel == "trades":
             trade_handler = trade_handler or TradeHandler(writer, stats)
             ch, cb = TRADES, trade_handler
-        elif s.channel == "quotes":
-            h = QuoteHandler(writer, stats, conflate_ms=s.params.get("conflate_ms", 0))
+        elif s.channel == "bbo":
+            h = BboHandler(writer, stats, conflate_ms=s.params.get("conflate_ms", 0))
             if h.interval:
                 tickers.append(h.tick)
-            ch, cb = quote_channel(cls), h
+            ch, cb = bbo_channel(cls), h
         elif s.channel == "books":
             h = BookConflator(
                 writer,
@@ -81,15 +81,7 @@ async def amain(plan, index):
         auto_flush_interval_ms=plan.settings.get("flush_ms"),
         sender_id=f"ingest-w{index}",
     )
-    writer = route_books(writer, label=f"w{index}")  # orderbooks + bbo -> the shared writer
-    trade_venues = sorted(
-        {s.exchange.split(":")[-1].upper() for s in shards if s.channel == "trades"}
-    )
-    if trade_venues:
-        print(
-            f"[{name}] seeded {writer.seed_seen_trades(exchanges=trade_venues)} recent trade ids",
-            flush=True,
-        )
+    writer = route_rows(writer, label=f"w{index}")  # trades + orderbooks + bbo -> shared writer
     venues = ",".join(sorted({s.name for s in shards}))
     nsym = sum(len(s.symbols) for s in shards)
     stats = Stats(name, venues, nsym, writer, interval=plan.settings.get("stats_seconds", 10))

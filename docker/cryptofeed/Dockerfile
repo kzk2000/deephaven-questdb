@@ -10,7 +10,8 @@ RUN pip3 install --no-cache-dir -r /requirements.txt
 
 # local hack to avoid auth requirements by using the public Coinbase Exchange feed
 # (src/coinbase.py is ported to cryptofeed 3.0.1; refuse to override a different version)
-ARG CRYPTOFEED_HACK_VERSION=3.0.1  # must equal the cryptofeed pin in constraints.txt
+# CRYPTOFEED_HACK_VERSION must equal the cryptofeed pin in constraints.txt
+ARG CRYPTOFEED_HACK_VERSION=3.0.1
 RUN python -c "import importlib.metadata as m, sys; v = m.version('cryptofeed'); sys.exit(0 if v == '${CRYPTOFEED_HACK_VERSION}' else 'src/coinbase.py targets cryptofeed ${CRYPTOFEED_HACK_VERSION} but ' + v + ' is installed')"
 COPY src/coinbase.py /usr/local/lib/python3.13/site-packages/cryptofeed/exchanges/coinbase.py
 
@@ -25,5 +26,5 @@ ENV FEEDS_CONFIG=/cryptofeed/feeds.yaml
 # Store-and-forward spool of the QuestDB client: rows not yet acknowledged survive a QuestDB
 # outage and a restart of the container (volume in docker-compose). Unset to keep it in memory.
 ENV QUESTDB_SF_DIR=/var/spool/qdb
-# Tables, then one supervised process per worker shard (+ legacy feeds): src/ingest/supervisor.py
+# Tables, then one supervised process per worker shard (+ the perps process): src/ingest/supervisor.py
 CMD ["python", "-m", "src.ingest.supervisor"]

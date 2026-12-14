@@ -42,6 +42,7 @@ class Config:
         )  # port routing: host name users reach the servers at
         self.bind_ip = _env("PORTAL_BIND_IP", "0.0.0.0")
         self.shared_notebooks = _env("PORTAL_SHARED_NOTEBOOKS")  # host path, mounted read-only
+        self.pids_limit = int(_env("PORTAL_PIDS_LIMIT", "1024"))  # per user / app container
         self.token_ttl = int(_env("PORTAL_TOKEN_TTL_SECONDS", "3600"))
         self.session_hours = float(_env("PORTAL_SESSION_HOURS", "12"))
         self.default_mem = _env("PORTAL_DEFAULT_MEM", "8g")
@@ -115,6 +116,10 @@ class Config:
             g for g in (_env("PORTAL_APPS_GROUPS", "") or "").split(",") if g
         ]  # who may publish
         self.apps_stale_days = float(_env("PORTAL_APPS_STALE_DAYS", "30"))
+        # QuestDB grants: the hand-written file (read-only here) and the generated one for apps
+        # (`group:app-<name> select <table>`, read by QuestDB next to it)
+        self.acl_file = _env("PORTAL_ACL_FILE", "/etc/qdb-acl/acl.conf")
+        self.apps_acl_file = _env("PORTAL_APPS_ACL_FILE", "/var/lib/portal-acl/acl.apps.conf")
         # Traefik middlewares in front of every user's server (proxy mode: the forward-auth chain)
         self.server_middlewares = _env("PORTAL_TRAEFIK_MIDDLEWARES", "")
         if self.auth not in ("local", "proxy"):

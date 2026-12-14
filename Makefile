@@ -3,6 +3,10 @@
 # bash is required for `read -n` and `[[ ]]` in the clean target
 SHELL := /bin/bash
 
+# No __pycache__ from host-side Python (tests, scripts): data/deephaven/notebooks is the
+# Deephaven IDE's file tree. The Deephaven image sets the same variable.
+export PYTHONDONTWRITEBYTECODE := 1
+
 .PHONY: help backup restore restore-drill build build_with_drop up down restart clean rebuild ps logs logs-dh logs-qdb logs-cf test pytest health urls format lock-cryptofeed lock-deephaven cold-up cold-down
 
 help:
@@ -100,7 +104,7 @@ rebuild:
 
 # Restart all services
 restart:
-	docker compose down
+	python3 -B scripts/stack_down.py
 	docker compose up -d
 
 # Clean everything: stop the stack and remove its compose volumes (`down -v`: the cryptofeed
@@ -140,7 +144,7 @@ backup:
 	rc=0; tar -C data/questdb -cf "$$out.part" . || rc=$$?; \
 	release; \
 	if [ $$rc -gt 1 ]; then echo "tar failed ($$rc)"; exit $$rc; fi; \
-	if [ $$rc = 1 ]; then echo "note: tar saw files change while reading (QuestDB's own non-WAL sys.* tables; WAL tables are covered by the checkpoint)"; fi; \
+	if [ $$rc = 1 ]; then echo "note: tar saw files change while reading (expected: WAL apply keeps appending during the checkpoint; a restore (_restore) truncates every table to its checkpointed state)"; fi; \
 	mv "$$out.part" "$$out"; \
 	tar -tf "$$out" >/dev/null; \
 	echo "✓ $$out ($$(du -h "$$out" | cut -f1))"; \
@@ -215,7 +219,7 @@ test:
 # Python tests (unit + integration + simulation; needs the stack running for the latter two).
 # Tool and library versions are pinned so the result does not depend on what is latest today.
 pytest:
-	uvx --with numpy==2.5.3 --with questdb==6.1.0 --with pyarrow==26.0.0 --with PyYAML==6.0.3 pytest@9.1.1 docker/cryptofeed/tests -q
+	uvx --with numpy==2.5.5 --with questdb==6.1.0 --with pyarrow==26.0.0 --with PyYAML==6.0.4 pytest@9.1.1 docker/cryptofeed/tests -q
 
 # Health check of the running stack (exit 1 + one line per problem). Includes the :9010 push probe.
 # Thresholds: scripts/health_check.py --help; `make health ARGS="--json --set lag_p99_ms=80"`.
@@ -224,14 +228,14 @@ health:
 
 # Regenerate the pinned dependency sets. Deliberate upgrades only: review the diff, rebuild, run tests.
 lock-cryptofeed:
-	docker run --rm -v "$(CURDIR)/docker/cryptofeed/requirements.txt:/r.txt:ro" python:3.13.16-bookworm \
+	docker run --rm -v "$(CURDIR)/docker/cryptofeed/requirements.txt:/r.txt:ro" python:3.13.18-bookworm \
 		sh -c "pip install -q -r /r.txt && pip freeze --exclude-editable" \
 		> docker/cryptofeed/constraints.txt.new && mv docker/cryptofeed/constraints.txt.new docker/cryptofeed/constraints.txt
 	@echo "Updated docker/cryptofeed/constraints.txt (re-add the header comment if you want it back)"
 
 lock-deephaven:
 	docker run --rm --entrypoint sh ghcr.io/deephaven/server-ui:43.1 -c \
-		"V=/opt/deephaven/venv/bin; \$$V/pip freeze | sort > /tmp/base && \$$V/pip install -q questdb connectorx SQLAlchemy psycopg2-binary deephaven-plugin-tradingview-lightweight && \$$V/pip freeze | sort | comm -13 /tmp/base -" \
+		"V=/opt/deephaven/venv/bin; \$$V/pip freeze | sort > /tmp/base && \$$V/pip install -q questdb deephaven-plugin-tradingview-lightweight && \$$V/pip freeze | sort | comm -13 /tmp/base -" \
 		> docker/deephaven/constraints.txt.new && mv docker/deephaven/constraints.txt.new docker/deephaven/constraints.txt
 	@echo "Updated docker/deephaven/constraints.txt (re-add the header comment if you want it back)"
 

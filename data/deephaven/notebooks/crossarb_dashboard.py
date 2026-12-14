@@ -23,7 +23,7 @@ Other top-level names are prefixed `ca_` so they do not collide with other noteb
 
 Data flow (why the push path): an arbitrage window can last tens of milliseconds, so the board
 reads the `orderbooks` and `bbo` tables (bbo = Hyperliquid's 1-level top of book, whose full
-book channel updates only every ~10 s) through QuestDB push subscriptions (qdb_java.push_table, rows
+book channel updates only every ~10 s) through QuestDB push subscriptions (qdb_live.push_table, rows
 reach Deephaven ~ms after the commit) instead of a polled feed (0.25 s+) or the position
 addressed TableDataService table (~0.4 s). Only the best level is needed, so the book arrays
 are reduced to scalars at once and Deephaven keeps small state:
@@ -32,7 +32,10 @@ are reduced to scalars at once and Deephaven keeps small state:
     latest x latest on symbol   ->  every ordered pair                                  ~50 rows
     pairs sampled every 0.2 s   ->  the live matrix / ladder / pairs tables (fees, staleness
                                      and threshold are applied per sample, so editing them is
-                                     instant and needs no history rewrite)
+                                     instant and needs no history rewrite); the KPI tiles and
+                                     the matrix read one "board" table per underlying through
+                                     one in-cycle listener (CaLive) that builds their text and
+                                     pushes it to the browser only when it changed
     pairs sampled every 0.5 s   ->  ring of ~6 min for the chart and the "max edge" KPI
     a table listener            ->  opportunity episodes (crossarb_lib.EpisodeTracker, exact
                                      per quote update, not per sample) -> log table
@@ -52,9 +55,9 @@ import crossarb_lib
 import deephaven.plot.express as dx
 import deephaven.ui as ui
 import qdb_feed
-import qdb_java
+import qdb_live
 from deephaven import DynamicTableWriter, agg, dtypes, merge, new_table, time_table
-from deephaven.column import double_col, long_col, string_col
+from deephaven.column import double_col, int_col, long_col, string_col
 from deephaven.execution_context import get_exec_ctx
 from deephaven.liveness_scope import LivenessScope
 from deephaven.stream.table_publisher import table_publisher
@@ -64,6 +67,11 @@ from deephaven.table_listener import listen
 
 ca_lib = importlib.reload(crossarb_lib)
 
+try:
+    for _ca_l in ca_live.values():  # noqa: F821 (the previous run's view-model listeners)
+        _ca_l.stop()
+except NameError:
+    pass
 try:
     ca_scope.release()  # noqa: F821 (defined by the previous run)
 except NameError:
@@ -75,8 +83,11 @@ ca_scope = LivenessScope()
 # =============================================================================
 
 CA_SAMPLE = "PT0.2S"  # live tables tick at 5 Hz (the push itself is faster)
-CA_HIST_SAMPLE = "PT0.5S"  # chart / KPI history
-CA_HIST_ROWS = 36_000  # ~6 min at ~50 pairs x 2 Hz
+# chart / KPI history: 1 Hz and an SVG chart (render_mode="svg" in ca_chart) keep the browser's main thread free
+# for the tiles: measured on the e2e stack, receipt -> tile p50 / p90 0.8-1.2 s / 1.0-1.7 s with 2 Hz WebGL,
+# 0.34 s / 0.50 s with this (browser long tasks p90 250-320 -> 86 ms)
+CA_HIST_SAMPLE = "PT1S"
+CA_HIST_ROWS = 18_000  # ~6 min at ~50 pairs x 1 Hz
 CA_SNAPSHOT = "2m"  # initial rows of the subscription (a quiet venue still shows a quote)
 CA_DEFAULT_STALE_S = 2.0
 CA_DEFAULT_THRESHOLD_BPS = 0.5  # 0 shows every sub-bp flicker (hundreds of episodes a minute)
@@ -135,15 +146,22 @@ with _ca_persist.open():
     # per key. Each is subscribed once for the life of the server (a re-run reuses it).
     # orderbooks also holds every spot book and the other perps: QuestDB sends only the compared
     # perp symbols. A subscription made without that filter is closed and replaced.
+    # a subscription that stopped for good (its table's schema changed) is replaced by a re-run,
+    # together with the merged quote tables built on it
+    for _ca_k, _ca_t in (("books_q", "orderbooks"), ("bbo_q", "bbo")):
+        if _ca_k in _ca_registry and not qdb_live.push_live(_ca_t):
+            del _ca_registry[_ca_k]
+            _ca_registry.pop("latest_base", None)
+            _ca_registry.pop("latest_ext", None)
     _ca_book_syms = ca_lib.book_symbols()
     if _ca_registry.get("book_syms") != _ca_book_syms:
         if "books_q" in _ca_registry:
-            qdb_java._QuestDb.close("orderbooks")  # only this notebook subscribes to orderbooks
+            qdb_live._QuestDb.close("orderbooks")  # only this notebook subscribes to orderbooks
             del _ca_registry["books_q"]
         _ca_registry["book_syms"] = _ca_book_syms
     if "books_q" not in _ca_registry:
         # a new subscription: one made before receipt_timestamp existed lacks that column
-        _ca_push = qdb_java.push_table(
+        _ca_push = qdb_live.push_table(
             "orderbooks", snapshot=CA_SNAPSHOT, capacity=0, symbols=_ca_book_syms
         )
         _ca_registry["books_q"] = (
@@ -161,11 +179,11 @@ with _ca_persist.open():
     _ca_bbo_syms = ca_lib.bbo_symbols()
     if _ca_registry.get("bbo_syms") != _ca_bbo_syms:
         if "bbo_q" in _ca_registry:
-            qdb_java._QuestDb.close("bbo")  # only this notebook subscribes to bbo
+            qdb_live._QuestDb.close("bbo")  # only this notebook subscribes to bbo
             del _ca_registry["bbo_q"]
         _ca_registry["bbo_syms"] = _ca_bbo_syms
     if "bbo_q" not in _ca_registry:
-        _ca_bbo_push = qdb_java.push_table(
+        _ca_bbo_push = qdb_live.push_table(
             "bbo", snapshot=CA_SNAPSHOT, capacity=0, symbols=_ca_bbo_syms
         )
         _ca_registry["bbo_q"] = (
@@ -381,16 +399,18 @@ with ca_scope.open():
     )
     ca_lat_samples = ca_latest.snapshot_when(ca_trigger, stamp_cols=["SampleTs = Timestamp"])
 
-    # episodes: one row per id of the ring of change rows (older episodes roll out with it); each
-    # second the snapshot is cut to the last CA_KEEP_HOURS and CA_KEEP_EPISODES before the
-    # sort / aggregation, so those never see more than that
+    # episodes: one row per id of the ring of change rows (older episodes roll out with it); the
+    # log and its statistics never see more than CA_KEEP_EPISODES of the last CA_KEEP_HOURS
     ca_episodes = ca_engine.events.last_by(["Id"])
-    ca_log_trigger = time_table("PT1S", blink_table=True)
+    # the newest CA_KEEP_EPISODES (incremental), snapshotted with the pair samples (same trigger,
+    # same cycle: the log, its statistics and the tiles move together, within ~0.2 s of an
+    # episode change; the snapshot also gives open episodes a running duration), then cut to
+    # the last CA_KEEP_HOURS
     ca_recent = (
-        ca_episodes.snapshot_when(ca_log_trigger, stamp_cols=["SampleTs = Timestamp"])
-        .where(f"EndNs < 0 || EndNs > epochNanos(SampleTs) - {int(CA_KEEP_HOURS * 3600e9)}L")
-        .sort_descending(["Id"])
+        ca_episodes.sort_descending(["Id"])
         .head(CA_KEEP_EPISODES)
+        .snapshot_when(ca_trigger, stamp_cols=["SampleTs = Timestamp"])
+        .where(f"EndNs < 0 || EndNs > epochNanos(SampleTs) - {int(CA_KEEP_HOURS * 3600e9)}L")
     )
     ca_log = (
         ca_recent.head(CA_LOG_ROWS)
@@ -415,7 +435,76 @@ with ca_scope.open():
             agg.sum_("TotalProfit = ProfitUsd"),
             agg.max_("BestNet = PeakNetBps"),
         ]
-    )
+    ).update_view(["K = 1"])
+
+
+class CaLive:
+    """View model of one underlying's KPI tiles and matrix, shared by every browser tab.
+
+    A table listener on the board table runs in the update cycle of each sample (the rows are
+    consistent there, so no snapshot / lock / pandas copy), builds the displayed text
+    (`crossarb_lib.live_model`) and hands it to the subscribed components only when it changed.
+    `use_table_data` instead copied each of four tables to pandas on the single deephaven.ui
+    executor thread (after waiting for the update graph's shared lock) and re-rendered once per
+    table update, i.e. several renders and document patches per sample per tab."""
+
+    def __init__(self, board, symbol):
+        self.symbol = symbol
+        self.cache = ca_lib.RowCache()
+        self.model = ca_lib.live_model([], CA_DEFAULT_THRESHOLD_BPS)
+        self.subscribers = set()
+        self.lock = threading.Lock()
+        self.errors = 0
+        self.handle = listen(board, self._on_update, do_replay=True)
+
+    def _on_update(self, update, is_replay):
+        cols = list(ca_lib.LIVE_COLUMNS)
+        try:
+            self.cache.apply(
+                removed=update.removed(cols),
+                added=update.added(cols),
+                modified=update.modified(cols),
+                modified_prev=update.modified_prev(cols),
+            )
+            model = ca_lib.live_model(self.cache.values(), CA_DEFAULT_THRESHOLD_BPS)
+            with self.lock:
+                if model == self.model:
+                    return
+                self.model = model
+                subs = list(self.subscribers)
+            for set_model in subs:
+                set_model(model)  # thread-safe: queues a render of that component
+        except Exception as e:  # never let the listener die silently
+            self.errors += 1
+            print(f"[crossarb] live view error ({self.symbol}): {type(e).__name__}: {e}")
+
+    def subscribe(self, set_model):
+        """Register a component's state setter; returns the unsubscribe function."""
+        with self.lock:
+            self.subscribers.add(set_model)
+            model = self.model
+        set_model(model)  # anything that changed between the render and the subscription
+
+        def unsubscribe():
+            with self.lock:
+                self.subscribers.discard(set_model)
+
+        return unsubscribe
+
+    def stop(self):
+        with self.lock:
+            self.subscribers.clear()
+        try:
+            self.handle.stop()
+        except Exception:
+            pass
+
+
+def ca_use_live(live):
+    """The current view model of `live` (a CaLive); the component re-renders when it changes."""
+    model, set_model = ui.use_state(live.model)
+    ui.use_effect(lambda: live.subscribe(set_model), [live])
+    return model
 
 
 def ca_apply(table):
@@ -441,11 +530,19 @@ def ca_build(symbol, all_pairs, hist_all):
         ["Pair", "Basis", "BuyEx", "SellEx", "Ask", "Bid", "GrossBps", "NetBps", "Size"]
         + ["SizeUsd", "ProfitUsd", "Age", "Status"]
     ).sort_descending(["NetBps"])
-    kpi_all = pairs_sel.view(
-        ["Symbol", "Pair", "BuyEx", "SellEx", "NetBps", "GrossBps", "Stale", "Open"]
-    )
     kpi_max = hist_all.where([sel]).view(["Symbol", "Pair", "NetBps"]).sort_descending(["NetBps"])
-    kpi_max = kpi_max.head(1)
+    kpi_max = kpi_max.head(1).update_view(["K = 1"])
+    # the tiles and the matrix: every pair of this underlying with the 6-minute max and the
+    # episode statistics as columns (one row of extras joined on K), so a sample is ONE update
+    # of ONE table (the statistics tick on the same trigger as the samples)
+    extras = (
+        new_table([int_col("K", [1])])
+        .natural_join(kpi_max, on=["K"], joins=["MaxPair = Pair", "MaxNet = NetBps"])
+        .natural_join(ca_log_stats, on=["K"], joins=["N", "TotalProfit"])
+    )
+    board = pairs_sel.natural_join(
+        extras, on=["K"], joins=["MaxPair", "MaxNet", "N", "TotalProfit"]
+    ).view(list(ca_lib.LIVE_COLUMNS))
     lat = ca_lat_samples.where([sel]).update(
         [
             # receipt stamps can be a few ms ahead of the server clock: never show a negative age
@@ -461,13 +558,8 @@ def ca_build(symbol, all_pairs, hist_all):
         .sort(["Venue"])
     )
     return {
-        "matrix": pairs_sel.view(
-            ["BuyEx", "SellEx", "NetBps", "GrossBps", "SizeUsd", "Size", "ProfitUsd", "Age"]
-            + ["Status"]
-        ),
+        "live": CaLive(board, symbol),
         "pairs": pairs_view,
-        "kpi_all": kpi_all,
-        "kpi_max": kpi_max,
         "chart": ca_chart(hist_sel),  # built once per parameter set, not on every render
         "ladder": ladder,
     }
@@ -618,46 +710,11 @@ def ca_section(title, child, note=None, note2=None, **kw):
 
 
 @ui.component
-def ca_kpis(kpi_all, kpi_max, log_stats, threshold):
-    rows = ca_lib.rows_of(ui.use_table_data(kpi_all))
-    mx = ca_lib.rows_of(ui.use_table_data(kpi_max))
-    stats = ca_lib.rows_of(ui.use_table_data(log_stats))
-    k = ca_lib.kpi_summary(rows, mx, stats, threshold)
-    best, net, mx_row, mx_net = k["best"], k["net"], k["mx_row"], k["mx_net"]
-    n_in_money, n_basis, n_ep = k["n_in_money"], k["n_basis"], k["n_episodes"]
-    best_basis, best_color, profit = k["best_basis"], k["best_color"], k["profit"]
+def ca_kpis(live):
+    tiles = ca_use_live(live)[0]
+    keys = ("best", "open", "max", "episodes")
     return ui.flex(
-        ca_tile(
-            "Best live net edge",
-            ca_lib.fmt_bps(net) + " bp" if net is not None else "-",
-            (f"{best['Pair']}" + ("  (USDC/USDT basis)" if best_basis else ""))
-            if best
-            else ("every pair is stale" if rows else "waiting for quotes"),
-            best_color if best else None,
-            key="best",
-        ),
-        ca_tile(
-            "Pairs in the money",
-            f"{n_in_money} / {k['n_live']}",
-            f"{n_basis} USDC vs USDT (basis)  ·  net > {ca_lib.fmt_bps(threshold, False)} bp"
-            f"  ·  {k['n_gross']} crossed gross",
-            (CA_WARN if n_basis == n_in_money else CA_UP) if n_in_money else None,
-            key="open",
-        ),
-        ca_tile(
-            "Max net edge, last ~6 min",
-            ca_lib.fmt_bps(mx_net) + " bp" if mx_net is not None else "-",
-            f"{mx_row['Pair']}" if mx_row else "fresh quotes only",
-            (CA_UP if mx_net is not None and mx_net > threshold else CA_WARN) if mx_row else None,
-            key="max",
-        ),
-        ca_tile(
-            "Opportunities seen (all underlyings)",
-            f"{n_ep:,}",
-            f"est. profit at top-of-book size {ca_lib.fmt_usd(profit, 0)}",
-            "accent-600" if n_ep else None,
-            key="episodes",
-        ),
+        *[ca_tile(*t, key=k) for k, t in zip(keys, tiles, strict=True)],
         gap="size-100",
         wrap=True,
         flex="none",
@@ -665,17 +722,16 @@ def ca_kpis(kpi_all, kpi_max, log_stats, threshold):
 
 
 @ui.component
-def ca_matrix(matrix, threshold):
-    rows = ca_lib.rows_of(ui.use_table_data(matrix))
-    by_pair = {(r["BuyEx"], r["SellEx"]): r for r in rows}
-    venues = ca_lib.venue_order({r["BuyEx"] for r in rows} | {r["SellEx"] for r in rows})
+def ca_matrix(live):
+    _, venues, cells = ca_use_live(live)
     if not venues:
         return ui.text("waiting for data (no quotes for this underlying yet)", color=CA_MUTED)
+    style = {buy_sell: rest for buy_sell, rest in ((c[:2], c[2:]) for c in cells)}
     head = {"fontWeight": 700, "fontSize": "13px", "whiteSpace": "nowrap", "overflow": "hidden"}
     head = {**head, "textOverflow": "ellipsis", "maxWidth": "100%"}
     # one CSS grid: a header column (0.7 of a data track), then N equal tracks
     # (minmax(0, 1fr)); a header row, then N data rows that share the panel height
-    cells = [
+    out = [
         ui.flex(
             ui.text("buy ↓  sell →", color=CA_MUTED, UNSAFE_style={"fontSize": "11px"}),
             align_items="end",
@@ -683,7 +739,7 @@ def ca_matrix(matrix, threshold):
             key="corner",
         )
     ]
-    cells += [
+    out += [
         ui.flex(
             ui.text(v, UNSAFE_style=head),
             justify_content="center",
@@ -694,7 +750,7 @@ def ca_matrix(matrix, threshold):
         for v in venues
     ]
     for buy in venues:
-        cells.append(
+        out.append(
             ui.flex(
                 ui.text(buy, UNSAFE_style=head),
                 align_items="center",
@@ -704,13 +760,12 @@ def ca_matrix(matrix, threshold):
         )
         for sell in venues:
             if buy == sell:
-                cells.append(ca_cell("·", "", CA_MUTED, "transparent", "none", key=f"{buy}-{sell}"))
+                out.append(ca_cell("·", "", CA_MUTED, "transparent", "none", key=f"{buy}-{sell}"))
                 continue
-            main, sub, color, bg, glow = ca_lib.cell_style(by_pair.get((buy, sell)), threshold)
-            basis = ca_lib.is_cross_quote(buy, sell)
-            cells.append(ca_cell(main, sub, color, bg, glow, basis, key=f"{buy}-{sell}"))
+            main, sub, color, bg, glow, basis = style[(buy, sell)]
+            out.append(ca_cell(main, sub, color, bg, glow, basis, key=f"{buy}-{sell}"))
     return ui.grid(
-        *cells,
+        *out,
         columns=f"minmax(0, 0.7fr) repeat({len(venues)}, minmax(0, 1fr))",
         rows=f"auto repeat({len(venues)}, minmax(54px, 1fr))",
         gap="size-75",
@@ -834,6 +889,7 @@ def ca_chart(hist):
         y="NetBps",
         by="Pair",
         labels={"SampleTs": "time", "NetBps": "net edge (bp)", "Pair": "buy > sell"},
+        render_mode="svg",
     )
 
 
@@ -845,6 +901,7 @@ with ca_scope.open():
     _ca_all_pairs = ca_apply(ca_samples)
     _ca_hist_all = ca_apply(ca_hist_raw).where(["!Stale"])
     ca_views = {s: ca_build(s, _ca_all_pairs, _ca_hist_all) for s in ca_lib.UNDERLYINGS}
+    ca_live = {s: v["live"] for s, v in ca_views.items()}  # stopped by the next run
 
 
 # =============================================================================
@@ -972,7 +1029,7 @@ def ca_app():
     board = ui.flex(
         ca_section(
             f"{symbol}: net edge, buy venue (rows) x sell venue (columns)",
-            ca_matrix(built["matrix"], float(threshold), key=f"mx-{key}"),
+            ca_matrix(built["live"], key=f"mx-{key}"),
             note="green = open, amber = crossed but eaten by fees, grey = stale",
             note2="Dashed tiles: " + ca_lib.PERP_NOTE + ".",
             flex="1.25 1 720px",
@@ -1029,9 +1086,7 @@ def ca_app():
     return ui.flex(
         header,
         controls,
-        ca_kpis(
-            built["kpi_all"], built["kpi_max"], ca_log_stats, float(threshold), key=f"kpi-{key}"
-        ),
+        ca_kpis(built["live"], key=f"kpi-{key}"),
         board,
         history,
         direction="column",

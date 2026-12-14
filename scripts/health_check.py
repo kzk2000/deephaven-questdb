@@ -14,8 +14,8 @@ The :9010 probe needs the QuestDB SDK (QWP over WebSocket); without it the probe
 
 Checks: freshness per (table, venue) against `docker/cryptofeed/feeds.yaml` + the perps venues,
 `ingest_stats` counters (rejections / discarded / resent grew, loop lag), QuestDB WAL lag,
-suspended tables, materialized view status, write amplification of the tables the server
-timestamp / period refresh fixes keep at ~1, free disk and size of `data/questdb`.
+suspended tables, materialized view status, write amplification of the tables the shared
+writer's stamps / period refresh keep at ~1, free disk and size of `data/questdb`.
 """
 
 import argparse
@@ -64,25 +64,32 @@ DEFAULTS = {
     "data_gb": 10,  # a held CHECKPOINT grew 2 GB to 42 GB (CLAUDE.md)
     "pubsub_timeout_s": 8,
 }
-# perps_liquidity is left out on purpose: it is stamped with exchange time until the writer-stamp
-# change lands (p99 ~31,000); add it with `write_amp_tables` once its p99 is ~1.
-WRITE_AMP_TABLES = ["orderbooks", "bbo", "orderbooks_1s", "perps_trades_10s"]
+# the shared writer stamps trades, orderbooks, bbo and perps_liquidity from one clock (commits
+# append in order); the views stay watched for the period-refresh fix.
+WRITE_AMP_TABLES = [
+    "trades",
+    "orderbooks",
+    "bbo",
+    "perps_liquidity",
+    "orderbooks_1s",
+    "perps_trades_10s",
+]
 
 
 # ---- configuration -------------------------------------------------------------------------
 
 
 def parse_feeds(text):
-    """The venues of feeds.yaml as [{exchange, trades, quotes, books}] (no YAML dependency)."""
+    """The venues of feeds.yaml as [{exchange, trades, bbo, books}] (no YAML dependency)."""
     venues, cur = [], None
     for line in text.splitlines():
         line = line.split("#", 1)[0].rstrip()
         m = re.match(r"^\s*-\s*exchange:\s*(\w+)", line)
         if m:
-            cur = {"exchange": m.group(1), "trades": False, "quotes": False, "books": False}
+            cur = {"exchange": m.group(1), "trades": False, "bbo": False, "books": False}
             venues.append(cur)
             continue
-        m = re.match(r"^\s+(trades|quotes|books):\s*(.*)$", line)
+        m = re.match(r"^\s+(trades|bbo|books):\s*(.*)$", line)
         if m and cur is not None:
             cur[m.group(1)] = m.group(2).strip().lower() not in ("false", "no", "off", "")
         elif re.match(r"^\S", line):
@@ -131,7 +138,7 @@ def expected_ages(feeds, perps, overrides=None, orderbooks=True):
         ages[(table, venue)] = AGE_OVERRIDE.get((table, venue), AGE_DEFAULT[table])
 
     for f in feeds:
-        for key, table in (("trades", "trades"), ("quotes", "bbo"), ("books", "orderbooks")):
+        for key, table in (("trades", "trades"), ("bbo", "bbo"), ("books", "orderbooks")):
             if f[key]:
                 add(table, f["exchange"].upper())
     for v in perps:
@@ -337,7 +344,7 @@ def evaluate(snap, cfg, ages):
             if amp > limit:
                 problems.append(
                     f"write amp: {name} {q} {amp:.1f} (> {limit:g}), "
-                    "server-stamp / period-refresh regression?"
+                    "writer-stamp / period-refresh regression?"
                 )
 
     d = snap["disk"]
@@ -425,12 +432,21 @@ def main(argv=None):
         help="expect orderbooks rows (auto: INGEST_ORDERBOOKS of the running cryptofeed "
         "container, else the host environment, else on)",
     )
+    ap.add_argument(
+        "--cryptofeed-container",
+        default=os.environ.get("CRYPTOFEED_CONTAINER", "cryptofeed"),
+        metavar="NAME",
+        help="container --orderbooks auto inspects (env CRYPTOFEED_CONTAINER; default cryptofeed): "
+        "name a side stack's, e.g. e2e-cryptofeed, so it does not read the live one",
+    )
     ap.add_argument("--json", action="store_true", help="JSON output")
     ap.add_argument("--webhook", metavar="URL", help="POST the JSON result here when unhealthy")
     args = ap.parse_args(argv)
 
     perps = [v.strip().upper() for v in args.perps.split(",") if v.strip()]
-    cont = container_orderbooks_env() if args.orderbooks == "auto" else None
+    cont = (
+        container_orderbooks_env(args.cryptofeed_container) if args.orderbooks == "auto" else None
+    )
     books_on = resolve_orderbooks(args.orderbooks, container_value=cont)
     problems, snap = run_check(args.url, parse_sets(args.set), args.pubsub, perps, books_on)
     result = {

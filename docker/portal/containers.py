@@ -90,6 +90,7 @@ def container_body(cfg, *, name, user, mem, cpus, labels, binds, env, extra_opts
             "LogConfig": {"Type": "json-file", "Config": {"max-size": "50m", "max-file": "3"}},
             "NetworkMode": cfg.network,
             "Init": True,
+            "PidsLimit": cfg.pids_limit,
             **CONTAINER_CAPS,
         },
     }

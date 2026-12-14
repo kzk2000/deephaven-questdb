@@ -29,16 +29,16 @@ from dataclasses import dataclass, field
 # Venues and fees
 # =============================================================================
 
-# exchange column value -> (label, colour)
+# exchange column value -> display label
 VENUES = {
-    "COINBASE": ("Coinbase", "#4f7cff"),
-    "BITSTAMP": ("Bitstamp", "#22c55e"),
-    "KRAKEN": ("Kraken", "#a78bfa"),
-    "DERIBIT": ("Deribit", "#38bdf8"),
-    "OKX": ("OKX", "#e5e7eb"),
-    "BINANCE_FUTURES": ("Binance", "#f0b90b"),
-    "BYBIT": ("Bybit", "#fb923c"),
-    "HYPERLIQUID": ("Hyperliquid", "#34d399"),
+    "COINBASE": "Coinbase",
+    "BITSTAMP": "Bitstamp",
+    "KRAKEN": "Kraken",
+    "DERIBIT": "Deribit",
+    "OKX": "OKX",
+    "BINANCE_FUTURES": "Binance",
+    "BYBIT": "Bybit",
+    "HYPERLIQUID": "Hyperliquid",
 }
 
 # Taker fees in bps per venue. Public headline schedules differ by tier and by product, so these
@@ -57,10 +57,6 @@ FEE_PRESETS = {
         "Binance (USDT)": 4.5,
         "Bybit (USDT)": 5.5,
         "Hyperliquid (USDC)": 4.5,
-        "OKX": 5.0,
-        "Binance": 4.5,
-        "Bybit": 5.5,
-        "Hyperliquid": 4.5,
     },
     "Pro": {
         "Coinbase": 2.0,
@@ -72,10 +68,6 @@ FEE_PRESETS = {
         "Binance (USDT)": 1.7,
         "Bybit (USDT)": 2.0,
         "Hyperliquid (USDC)": 2.5,
-        "OKX": 2.0,
-        "Binance": 1.7,
-        "Bybit": 2.0,
-        "Hyperliquid": 2.5,
     },
     "Zero": {},
 }
@@ -177,15 +169,8 @@ def venue_order(labels) -> list:
 def venue_label(exchange: str) -> str:
     """Display name of an `exchange` column value (unknown venues: Title Case)."""
     if exchange in VENUES:
-        return VENUES[exchange][0]
+        return VENUES[exchange]
     return str(exchange).replace("_", " ").title()
-
-
-def venue_color(label: str) -> str:
-    for lab, color in VENUES.values():
-        if lab == label:
-            return color
-    return "#9ca3af"
 
 
 def preset_fees(preset: str, labels) -> dict:
@@ -199,7 +184,7 @@ def preset_fees(preset: str, labels) -> dict:
 def label_expr(column: str = "exchange") -> str:
     """Deephaven formula mapping the exchange column to its display label."""
     expr = f"{column}.replace(`_`, ` `)"  # fallback for unknown venues
-    for ex, (label, _) in reversed(list(VENUES.items())):
+    for ex, label in reversed(list(VENUES.items())):
         expr = f"{column} == `{ex}` ? `{label}` : ({expr})"
     return expr
 
@@ -598,3 +583,123 @@ def kpi_summary(rows, max_rows, stats_rows, threshold) -> dict:
         "n_episodes": int(stats_rows[0]["N"]) if stats_rows else 0,
         "profit": finite(stats_rows[0]["TotalProfit"]) if stats_rows else 0.0,
     }
+
+
+# =============================================================================
+# Live view model of the KPI tiles + matrix (pushed to the browser only when the text changes)
+# =============================================================================
+
+# columns of the per-underlying "board" table the view model reads (pairs of one underlying with
+# the 6-minute max and the episode statistics joined on as columns, so one table, one listener and
+# one render cover every tile and matrix cell of a sample)
+LIVE_COLUMNS = (
+    "BuyEx", "SellEx", "Pair", "NetBps", "GrossBps", "SizeUsd", "Age", "Status", "Stale", "Open",
+    "ThrBps", "MaxPair", "MaxNet", "N", "TotalProfit",
+)  # fmt: skip
+_NULL_LONG_LIMIT = -(2**62)  # Deephaven's NULL_LONG (Long.MIN_VALUE) and anything near it
+
+
+def _py(v):
+    """numpy scalar -> plain Python value (numpy bool / float / int compare and format alike, but
+    the view model must be hashable and cheap to compare)."""
+    item = getattr(v, "item", None)
+    return item() if item is not None and not isinstance(v, (str, bytes)) else v
+
+
+class RowCache:
+    """The current rows of a small ticking table, rebuilt from table-listener updates (removed,
+    added, modified, modified_prev: dicts of column -> values, as `TableUpdate.removed(cols)`
+    etc. give them).
+    Keyed by `key_cols` (unique per row); insertion order is kept for unchanged keys."""
+
+    def __init__(self, key_cols=("BuyEx", "SellEx")):
+        self.key_cols = tuple(key_cols)
+        self.rows: dict = {}
+
+    @staticmethod
+    def _iter(part):
+        if not part:
+            return
+        cols = list(part.keys())
+        for vals in zip(*(part[c] for c in cols)):
+            yield {c: _py(v) for c, v in zip(cols, vals)}
+
+    def apply(self, removed=None, added=None, modified=None, modified_prev=None) -> None:
+        """`modified_prev`: the previous values of the modified rows (a row may change its key)."""
+        for part in (removed, modified_prev):
+            for r in self._iter(part):
+                self.rows.pop(tuple(r[k] for k in self.key_cols), None)
+        for part in (added, modified):
+            for r in self._iter(part):
+                self.rows[tuple(r[k] for k in self.key_cols)] = r
+
+    def values(self) -> list:
+        return list(self.rows.values())
+
+
+def kpi_tiles(rows, max_rows, stats_rows, threshold) -> tuple:
+    """(label, value, sub, colour) of the four KPI tiles (the text `ca_kpis` shows)."""
+    k = kpi_summary(rows, max_rows, stats_rows, threshold)
+    best, net, mx_row, mx_net = k["best"], k["net"], k["mx_row"], k["mx_net"]
+    n_in_money, n_basis, n_ep = k["n_in_money"], k["n_basis"], k["n_episodes"]
+    if best:
+        best_sub = best["Pair"] + ("  (USDC/USDT basis)" if k["best_basis"] else "")
+    else:
+        best_sub = "every pair is stale" if rows else "waiting for quotes"
+    return (
+        (
+            "Best live net edge",
+            fmt_bps(net) + " bp" if net is not None else "-",
+            best_sub,
+            k["best_color"] if best else None,
+        ),
+        (
+            "Pairs in the money",
+            f"{n_in_money} / {k['n_live']}",
+            f"{n_basis} USDC vs USDT (basis)  ·  net > {fmt_bps(threshold, False)} bp"
+            f"  ·  {k['n_gross']} crossed gross",
+            (WARN if n_basis == n_in_money else UP) if n_in_money else None,
+        ),
+        (
+            "Max net edge, last ~6 min",
+            fmt_bps(mx_net) + " bp" if mx_net is not None else "-",
+            f"{mx_row['Pair']}" if mx_row else "fresh quotes only",
+            (UP if mx_net is not None and mx_net > threshold else WARN) if mx_row else None,
+        ),
+        (
+            "Opportunities seen (all underlyings)",
+            f"{n_ep:,}",
+            f"est. profit at top-of-book size {fmt_usd(k['profit'], 0)}",
+            "accent-600" if n_ep else None,
+        ),
+    )
+
+
+def live_model(rows, threshold=None) -> tuple:
+    """View model of one underlying from its board rows (`LIVE_COLUMNS`): (tiles, venues, cells),
+    only strings / numbers, so two models compare equal exactly when the browser would show the
+    same thing. `cells`: (buy, sell, main, sub, colour, background, glow, basis) per ordered pair.
+    The threshold is the one the rows were computed with (ThrBps), `threshold` only a fallback."""
+    if rows:
+        thr = finite(rows[0].get("ThrBps"))
+        if thr is not None:
+            threshold = thr
+    threshold = float(threshold or 0.0)
+    head = rows[0] if rows else {}
+    mx_net = finite(head.get("MaxNet"))
+    max_rows = [{"Pair": head.get("MaxPair"), "NetBps": mx_net}] if mx_net is not None else []
+    n = head.get("N")
+    n = int(n) if isinstance(n, (int, float)) and n == n and n > _NULL_LONG_LIMIT else 0
+    stats_rows = [{"N": n, "TotalProfit": finite(head.get("TotalProfit")) or 0.0}] if rows else []
+    tiles = kpi_tiles(rows, max_rows, stats_rows, threshold)
+    by_pair = {(r["BuyEx"], r["SellEx"]): r for r in rows}
+    venues = tuple(venue_order({r["BuyEx"] for r in rows} | {r["SellEx"] for r in rows}))
+    cells = tuple(
+        (buy, sell)
+        + tuple(cell_style(by_pair.get((buy, sell)), threshold))
+        + (is_cross_quote(buy, sell),)
+        for buy in venues
+        for sell in venues
+        if buy != sell
+    )
+    return tiles, venues, cells

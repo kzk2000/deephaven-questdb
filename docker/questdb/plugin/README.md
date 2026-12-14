@@ -12,10 +12,9 @@ with db.query("SUBSCRIBE trades SNAPSHOT 15m") as result:
 ```
 
 **Why.** QuestDB has no way to wait for new rows: a client that wants a live view must poll with
-`count()` / range queries (the repository's TableDataService backend and `qdb_feed` do, at 50 ms to
-seconds). This plugin instead tails the WAL behind QuestDB's apply job and pushes each applied row
+`count()` / range queries (`qdb_feed` does, every ~0.25 s). This plugin instead tails the WAL behind QuestDB's apply job and pushes each applied row
 once, a few ms after it becomes visible to SQL. The consumer in this repository is
-[`qdb-deephaven.jar`](../../deephaven/plugin/README.md) (Deephaven tables); any QWP client works.
+[`qdb-deephaven-push.jar`](../../deephaven/plugin/README.md) (Deephaven tables); any QWP client works.
 
 **Port and framing.** `:9010` (`pubsub.port`), HTTP upgrade to WebSocket, then QuestDB's QWP egress
 frames written by QuestDB's own encoder: `SERVER_INFO` right after the 101, `QUERY_REQUEST` /
@@ -80,14 +79,37 @@ SUBSCRIBE <table> SNAPSHOT ALL       -- whole table, then live
 ```
 
 ```
+SUBSCRIBE <table> ... PROGRESS [<ms>] -- opt-in progress markers (qdb_op = 4), see below
 SUBSCRIBE <table> SINCE <ticks>      -- rows with ts >= ticks (table units, micro or nano), then live
-HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width>   -- finite: exact counts per bucket
+HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width> [WHERE <symbol col> IN ('a','b',...)]   -- finite: exact counts per bucket
 ```
 
 `HISTOGRAM` counts through a `TableReader` pinned at one WAL transaction (MVCC), by binary
 search on the designated timestamp. Its result is exact *as of* the transaction returned in
 `seq_txn`, which SQL cannot give under concurrent commits. The last row (bucket NULL) carries
 the total and that transaction.
+
+With `WHERE <symbol column> IN ('a', 'b', ...)` (or `= 'a'`; same parser and rules as `SUBSCRIBE`'s
+filter) only rows of those symbols are counted, from the same pinned reader: the values are resolved
+to symbol keys once through the reader's symbol map (a value the table does not hold counts 0), and
+each bucket's rows, located by the same binary search, are counted by scanning the column's int keys
+(O(rows in range), unlike the unfiltered O(buckets x log rows)). Same columns and `seq_txn`; buckets
+with no matching row are left out, like `GROUP BY`. A non-SYMBOL or unknown column is rejected, and
+the filter column must be granted (`select t(cols)` must include it; the unfiltered form still needs
+any column). The unfiltered path is unchanged and still runs on the pub/sub thread.
+
+Cost of the filtered form: one int read per row of the range (about 0.1-1 s per 10-50 million rows,
+more when the partitions are cold), and anyone with `select` on the column can ask for any range, so
+it is bounded two ways. It runs on a small worker pool (`pubsub.histogram.threads`, default 1; 16
+queued queries at most, then "too many filtered HISTOGRAMs running") that holds the pinned reader
+and releases it itself; the finished result is picked up by the connection's pub/sub thread
+(`HistogramJob`: a connection that closed meanwhile cancels the job, the worker stops at its next
+bucket and drops the result). A subscriber's latency therefore does not depend on it. And a row cap,
+`pubsub.histogram.max.rows` (default 50,000,000, 0 = off) fails the query before the bucket that
+would cross it is read ("filtered HISTOGRAM would read more than N rows (pubsub.histogram.max.rows);
+narrow FROM/TO or use SQL"). A bitmap index on the symbol column would answer without touching other
+rows, but the tables here do not index their symbols and it was not built; a client that needs a
+multi-day count per symbol should use a `BUCKET` that keeps each request under the cap.
 
 `SINCE` is how a client that pages older history itself, or reconnects, attaches the stream at a
 fixed watermark. Each `SUBSCRIBE` may end with the optional symbol filter below. Keywords are
@@ -97,6 +119,40 @@ case-insensitive and a trailing `;` is allowed.
 or `WHERE symbol = 'BTC-USDT'`. The column must be a SYMBOL column; values are single-quoted (`''`
 escapes a quote), up to 100,000. The snapshot query gets the same predicate; live rows are matched
 before encoding, so a client asking for a few symbols out of thousands receives only those.
+
+**PROGRESS marker** (opt-in): `SUBSCRIBE <table> [SNAPSHOT ...|SINCE ...] [WHERE ...] PROGRESS [<ms>]`.
+A stream normally says nothing when transactions produce no rows for the subscriber (filtered out by
+`WHERE`, a structural txn that left the schema unchanged, an idle table), so a client cannot tell "caught up" from
+"stalled". With `PROGRESS` the hub queues a *marker* in the same stream: an ordinary row of the
+published schema with `qdb_op = 4`, `qdb_seq_txn = T` and every table column NULL. Guarantee: once a
+marker with `T` is read, every row matching the subscription from transactions `<= T` has already been
+delivered (T = the hub's fully processed seqTxn, never below the snapshot's own txn); markers never
+overtake queued rows (they are appended to the subscriber's batch after them, so credit/flow control
+and ordering are the batch's own) and `T` never decreases. Markers are sent
+(a) after a poll that advanced past transactions that yielded nothing for this subscriber, at most
+one per `pubsub.progress.min.millis` (100), and (b) as a heartbeat every idle interval
+(`pubsub.progress.idle.millis`, default 1000, or the `<ms>` given, 10 to 3,600,000), even when the table is
+idle. A marker is not queued while the previous one is still unsent (a blocked client gets one, not a
+pile). Clients that do not say `PROGRESS` see no change at all. The marker's NULL cells come from
+`MappedRecord.NULL` (QuestDB's NULL of every type): `io.questdb.cairo.sql.NullRecord` overrides no getter on
+10.2.0, so encoding the NULL designated timestamp threw `UnsupportedOperationException` in the hub loop ~600
+times a second and no marker was ever sent (fixed 2026-12-13; `test/unit/NullRecordCheck.java`). A marker that
+still fails to encode is logged once and ends only that subscriber (`progress marker failed`), never the loop.
+
+Why a row and not a new frame type: QWP clients (the Java client 1.3.x used by the Deephaven plugin,
+the Python SDK 6.1.0) reject message kinds they do not know, and a zero-row RESULT_BATCH cannot carry
+a txn. A row with `qdb_op = 4` is decoded by every client exactly like any other row; opted-in
+clients must skip `qdb_op = 4` rows as data (dedup, DataFrames, sinks) and use `qdb_seq_txn` as the
+watermark. The applied txn is not in the marker: a client gets it from QuestDB (a reader's seqTxn) and
+waits until a marker's `T >= A`.
+
+Clients: the Java TDS (`qdb-deephaven-tds.jar`) always asks for `PROGRESS`: its `PageReader` reads the
+applied txn `A` and waits for a marker with `T >= A` instead of timing out on a quiet or filtered table
+(it requires a plugin that has `PROGRESS` and `HISTOGRAM ... WHERE`; there is no fallback to an older
+plugin). The Deephaven push client (`qdb-deephaven-push.jar`) opts in with `-Dqdb.progress=true`
+(`ProgressMarkers` in `common/` drops `qdb_op = 4` rows before the table, dedup and the `SINCE`
+bookkeeping and feeds the stall watchdog, so a quiet table is not "stalled"). Any other client adds
+` PROGRESS`, skips `qdb_op == 4` rows (check before the row hash/dedup) and uses `T` as a watermark.
 
 ## Build
 
@@ -142,9 +198,9 @@ QuestDB it runs in). Outside Docker:
    and `cairo/security/` unchanged, nothing to override.
 5. Re-run the checks against a disposable container (never the live stack; each script takes
    `QDB_HTTP` / `QDB_PUBSUB`): `test/pubsub_checks.py` (SUBSCRIBE / SNAPSHOT / SINCE / WHERE /
-   HISTOGRAM / end-of-stream events), `test/e2e_live.py 60` (exactness under ingest),
+   HISTOGRAM / PROGRESS / end-of-stream events),
    `test/acl_checks.py` (REST, QWP, ILP/HTTP and pub/sub grants, revoke mid-stream, expired and
-   forged tokens; header has the `docker run`), `docker/cryptofeed/tests/unit/test_hybrid_core.py`,
+   forged tokens; header has the `docker run`), the Java TDS checks in `docker/deephaven/plugin/test/tds/`,
    and the portal's access matrix in `docker/portal/README.md`.
 
 10.1.0 -> 10.2.0 needed no plugin source change: every API above still exists with the same
@@ -216,15 +272,28 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
 | `pubsub.port` | 9010 | QWP subscription port |
 | `pubsub.dedup.window.seconds` | 600 | dedup memory horizon (row-timestamp seconds) |
 | `pubsub.max.pending.rows` | 2,000,000 | per subscriber; beyond it the subscriber is cut off |
+| `pubsub.histogram.threads` | 1 | worker threads for filtered `HISTOGRAM` scans (off the pub/sub thread) |
+| `pubsub.histogram.max.rows` | 50,000,000 | rows one filtered `HISTOGRAM` may read; over it the query fails naming this setting (0 = no cap) |
 | `pubsub.max.snapshot.rows` | 5,000,000 | cap per SNAPSHOT; in practice `pubsub.max.pending.rows` (2,000,000) bites first, because the whole snapshot is buffered for the subscriber before the first frame is sent (the scan stops there) |
 | `pubsub.max.batch.rows` | 65,536 | rows per RESULT_BATCH frame |
 | `pubsub.send.buffer.bytes` | 4 MiB | per connection; one frame must fit |
 | `pubsub.max.rows.per.poll` | 262,144 | WAL rows read for one table per loop turn (fairness between tables) |
-| `pubsub.spin.micros` / `pubsub.park.millis` | 500 / 1 | spin after activity, then park |
+| `pubsub.spin.micros` / `pubsub.park.millis` | 500 / 1 | spin after activity, then park (latency first: an idle server wakes ~1000 times a second by design) |
+| `pubsub.max.pending.handshakes.per.address` | 16 | the same cap per remote IP, so one host cannot fill the global one |
+| `pubsub.max.pending.handshakes` | 256 | connections still in the upgrade/auth phase for more than 250 ms (fresh bursts, e.g. every client reconnecting after a restart, do not count); more are closed at accept (they hold only ~18 KB until authenticated, the 1 MiB receive and 4 MiB send buffers come after) |
+| `pubsub.handshake.timeout.millis` | 5,000 | a connection that has not completed the upgrade by then is closed (0 = off; checked once a second) |
+| `pubsub.progress.idle.millis` / `pubsub.progress.min.millis` | 1,000 / 100 | PROGRESS subscriptions: heartbeat interval when idle / minimum gap between markers caused by row-less transactions |
 | `pubsub.hub.idle.millis` | 60,000 | a table hub is dropped this long after its last subscriber left |
 | `pubsub.auth.recheck.millis` | 5,000 | with authentication on, how often live subscribers are re-authorized |
 
 ## Design notes
+
+- **Dropped or recreated tables.** A hub follows one table directory. Once a second the server compares each
+  hub's table (directory and id) with what the name resolves to now; after DROP (+ CREATE) the hub's streams
+  end with "table dropped or recreated: resubscribe" and the hub is removed (a poll that throws on a dropped
+  table is handled the same way at once). Credential expiry: a JWT's `exp` is honoured also when it came as the
+  password of a Basic header; a plain user/password has none. After DROP + CREATE a client that resumes with `SINCE <ticks>` gets only rows of the new table from its `SINCE` on and misses the new table's older rows: after a "table dropped or recreated" error resubscribe with `SNAPSHOT` (not `SINCE`) to read them. A failing re-authorization of one stream (e.g. its
+  table vanished) ends that stream only.
 
 - **One thread** runs the socket loop and every table hub. WAL decoding and dedup happen once
   per table, with one `WalReader` per WAL directory rebound incrementally (a single reader rebound
@@ -235,11 +304,27 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
   was subscribed; check with `SELECT * FROM reader_pool()`: no row of the table with an `owner_thread_id`
   while idle). Each subscriber gets QuestDB's own `QwpResultBatchBuffer` encoding: its
   connection-scoped symbol dictionary, Gorilla timestamps and credit flow control.
+- **Snapshots** are one scan stamped with the seqTxn of the `TableReader` its cursor is pinned to
+  (`PinningContext` records the readers `getCursor()` acquires); it used to rescan up to 5 times because the
+  applied txn always moved, blocking the single hub thread (another subscriber's max gap 1.0-1.4 s per
+  `SNAPSHOT 15m` of ~280k trade rows, 2026-12-05; 0.24-0.46 s now, see
+  [performance.md](../../../docs/performance.md)). A snapshot is buffered whole, so it is effectively capped by
+  `pubsub.max.pending.rows` (2,000,000): over it the subscriber gets "subscriber too slow ... resnapshot and
+  resubscribe" (`trades` already holds more, so `SNAPSHOT ALL` on it fails: use a window or `SINCE`). The scan stops
+  at the row that trips the limit and the ended connection is not registered with the hub (both used to run on).
+  Chunked snapshot streaming was evaluated and not done: one thread shares scan, live tail and sockets.
+  `SNAPSHOT <n>s|m|h|d` takes its bound from the engine clock (SQL `now()` is epoch 0 in the plugin's context and
+  streamed the whole table). Symbol keys are resolved per transaction (`SymbolMapDiff`), not with WalReader's
+  segment-cumulative map. Unauthenticated connections hold ~18 KB until the upgrade succeeds: they are capped
+  (`pubsub.max.pending.handshakes` 256, counting only handshakes older than 250 ms; `.per.address` 16) and closed
+  after `pubsub.handshake.timeout.millis` (5000). The "hub fell behind the WAL purge" error is the symptom of a hub
+  that fell behind (the per-WAL `WalReader` fixed the cause: an mremap per event under the FdCache lock).
 - **Wire compatibility.** Frames are written by QuestDB's `QwpEgressFrameWriter` and
   `QwpResultBatchBuffer`. The handshake uses `QwpIngressHttpProcessor.writeResponse`, followed
   by `SERVER_INFO`, the same sequence as the built-in `/read/v1` endpoint.
 - **Separate port.** QuestDB's HTTP dispatcher cannot park a query and wake it on an external
   event. A never-ending result would therefore pin a network worker on port 9000.
+- **Grants file** (`QDB_ACL_GRANTS_FILE`) is hot-reloaded on change; REST, QWP and the :9010 port share one `AclSecurityContext` through QuestDB's `FactoryProvider` hook, and `/settings` is read-only.
 - **Version lock.** The plugin uses internal, unstable APIs. Rebuild for every QuestDB upgrade,
   and compile it against each new tag (`docker compose build questdb`; there is no CI).
 
@@ -264,21 +349,19 @@ All take `QDB_HTTP` / `QDB_PUBSUB` and create and drop throwaway tables; never p
 
 | Script | Covers |
 |---|---|
-| `test/pubsub_checks.py` | SUBSCRIBE (SNAPSHOT ALL / `<n>s` / `<n>m`, micro and TIMESTAMP_NS, SINCE), live rows, dedup, WHERE, HISTOGRAM vs SQL, stream-ending events |
+| `test/pubsub_checks.py` | SUBSCRIBE (SNAPSHOT ALL / `<n>s` / `<n>m`, micro and TIMESTAMP_NS, SINCE), live rows, dedup, WHERE, HISTOGRAM vs SQL, PROGRESS markers (idle heartbeat, filtered-out txns, never ahead of rows, rate limit, opt-in only), stream-ending events |
 | `test/snapshot_race.py` | a SNAPSHOT under ~30 commits/s is one pinned scan: every row exactly once (snapshot + live, count equal to QuestDB), a bystander's gap, no reader of the table left in use (`QDB_CONTAINER=<name>` also checks the hub log) |
 | `test/hub_multiwal.py` | many concurrent WALs: exactly-once, in order, latency; ALTER ends the stream and `SINCE` resumes |
 | `test/snapshot_limit.py` | a 3M-row `SNAPSHOT ALL` over `pubsub.max.pending.rows`: fails fast with the message, scan aborted, bystander gap, the ended subscriber not registered (hub closes idle with its client still connected) |
 | `test/acl_checks.py` | `qdb.acl`: REST, QWP, ILP/HTTP and pub/sub grants, column grants, revoke mid-stream, a stream ending at its token's `exp`, a removed group grant, expired and forged tokens, system-admin functions (`files()`, `glob()`, `reload_config()`) denied to non-admins |
-| `test/e2e_live.py` | exactness of the hybrid table under live ingest |
+| `test/unit/run.sh <QuestDB runtime dir>` | pure logic (`Guards`: dropped-table decision, handshake cap/timeout, JWT `exp` from Bearer/Basic, PROGRESS emit rules and syntax) and `NullRecordCheck` (every getter of an absent column / PROGRESS marker cell returns NULL, run with the runtime's own java); compiles the plugin, no server, JDK 25 on PATH |
 | `test/tier/` | cold storage (`tier/README.md`) |
-| `docker/cryptofeed/tests/unit/test_hybrid_core.py` | hybrid-table logic |
+| `test/_qdb.py` | shared REST helper of these scripts (`QDB_HTTP`, or `QDB_HOST` + `QDB_HTTP_PORT`; default localhost:9000) |
 
 ## Deephaven
 
-`data/deephaven/notebooks/lib/qdb_hybrid.py` (`create_hybrid_table`) gives an exact, pushed Deephaven
-TableDataService table over a QuestDB table of any size. RAM holds only the live tail and
-the late rows, and everything else is re-read from QuestDB on demand. The logic lives in
-`qdb_hybrid_core.py`, which is unit tested in `docker/cryptofeed/tests/unit/test_hybrid_core.py`. `test/e2e_live.py` checks it
-end to end against a live server.
-
-`data/deephaven/notebooks/lib/qdb_pubsub.py` is the simple variant: an append-only in-RAM log of everything pushed.
+The Deephaven side is [`docker/deephaven/plugin`](../../deephaven/plugin/README.md): push tables
+(`qdb_live.push_table`) and the Java TableDataService (`qdb_live.tds_table`, a whole table of any
+size paged from QuestDB with a pushed tail). The TDS counts history with `HISTOGRAM` (exact, pinned to one
+transaction) and relies on `PROGRESS`; `docs/history/README.md` points to the retired Python hybrid
+table.

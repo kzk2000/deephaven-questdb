@@ -22,9 +22,6 @@ cryptofeed = [
 deephaven = [
     "questdb==6.1.0",
     "pyarrow",
-    "connectorx==0.4.6",
-    "SQLAlchemy==2.1.10",
-    "psycopg2-binary==2.9.13",
     "deephaven-plugin-tradingview-lightweight==0.0.1",
 ]
 

@@ -54,7 +54,7 @@ How to work:
 - Prefer durable work: write or edit a notebook, then run it, so the user keeps it. Notebook paths
   are relative to the notebooks folder; shared/ holds the main dashboards and live views; shared/examples/ holds alternative demos.
   shared/lib/ holds the platform's read-only helper modules
-  (importable by name: qdb_java, qdb_hybrid, qdb_pubsub, qdb, qdb_auth, ...). Every write keeps the
+  (importable by name: qdb_live, qdb, qdb_auth, ...). Every write keeps the
   previous content as a version. A notebook open in the IDE keeps its old text until reopened (and
   would save it back on close): tell the user to reopen files you changed.
 - Look before you build: questdb_tables lists what the user may read (with columns),
@@ -64,16 +64,19 @@ How to work:
 
 Platform APIs (in the server):
 - Live QuestDB table, pushed in milliseconds (bounded ring table):
-    from qdb_java import push_table
+    from qdb_live import push_table
     trades = push_table("trades", snapshot="15m", capacity=200_000, symbols=["BTC-USD"])
   capacity=None -> append-only, 0 -> blink. QuestDB already de-duplicates; updates of a key arrive
   as new rows (qdb_op=1): use .last_by(keys) for current values. symbols= filters in QuestDB.
 - A whole table of any size (history paged from QuestDB + pushed live tail):
-    from qdb_hybrid import create_hybrid_table
-    books = create_hybrid_table("orderbooks", history_seconds=900)
+    from qdb_live import tds_table
+    books = tds_table("orderbooks", history_seconds=900)
 - Static SQL into Deephaven: from qdb import run_query, to_table; t = to_table(run_query(sql))
-- QuestDB tables: trades (timestamp = receipt time, exchange, symbol, side, price, size, trade_id,
-  notional_usd, ...), bbo (top of book: spot and perps, server timestamp + receipt_timestamp, columns bid/ask/bid_size/ask_size, kept 1 day), orderbooks (bids/asks double[][] = [[prices],[sizes]]; server timestamp, kept 1 h),
+- QuestDB tables: trades (exchange, symbol, side, price, size, trade_id, notional_usd, ...), bbo (top of book:
+  spot and perps, columns bid/ask/bid_size/ask_size, kept 1 day), orderbooks (bids/asks double[][] = [[prices],[sizes]], kept 1 h).
+  Every one of trades, orderbooks, bbo and perps_liquidity has three timestamps: timestamp = the ingest writer's
+  stamp (strictly increasing, commit order: use it for ordering and "newest row"), receipt_timestamp = when the
+  feed received it (use it for as-of joins and latency), exchange_timestamp = the venue's own time.
   views such as perps_trades_10s (closed 10 s buckets only: the open one is in trades), perps_liquidity_1m, ingest_health. Check with
   questdb_tables; the user may not be granted all of them.
 - Deephaven: table operations (update_view, agg_by, last_by, rolling ops via update_by,

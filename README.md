@@ -22,7 +22,7 @@ flowchart LR
     E[Exchange WebSockets] --> C[Cryptofeed workers]
     C -->|QWP / HTTP :9000| Q[QuestDB WAL tables and views]
     Q -->|Push subscriptions :9010| D[Deephaven]
-    Q -->|QWP queries :9000 / PG :8812| D
+    Q -->|QWP queries :9000| D
     D --> B[Tables, charts and dashboards]
     Q -. optional tier agent .-> S[S3-compatible cold storage]
     U[Browser] --> T[Traefik + OIDC]
@@ -31,14 +31,17 @@ flowchart LR
 ```
 
 - **Ingestion:** cryptofeed 3.0.1, sharded workers, trade deduplication, top-of-book
-  rows (`bbo`, server-stamped), conflated order books, and perps depth/slippage metrics. Configure venues,
-  symbols and channels in [feeds.yaml](docker/cryptofeed/feeds.yaml). The checked-in
+  rows (`bbo`), conflated order books, and perps depth/slippage metrics. Configure venues,
+  symbols and channels in [feeds.yaml](docker/cryptofeed/feeds.yaml). One shared writer sends
+  `trades`, `orderbooks`, `bbo` and `perps_liquidity` and stamps every row `timestamp =
+  max(now, previous + 1)` (commit order); `receipt_timestamp` is cryptofeed's receipt time and
+  `exchange_timestamp` the venue's (see [orderbooks](docs/orderbooks.md)). The checked-in
   configuration uses a **50 ms** flush interval and retains unacknowledged writes
-  in a persistent client spool.
+  in a persistent client spool. Set `INGEST_ORDERBOOKS=0` to run without `orderbooks` rows.
 - **Storage:** WAL tables and materialized views. The `qdb.pubsub` plugin tails
   applied WAL transactions; `qdb.acl` enforces optional table/view/column grants.
-- **Analytics:** Java push for recent live rows; Python push and hybrid/paged
-  backends for other workloads; polling state tables for dashboards over views.
+- **Analytics:** Java push tables for recent live rows, the Java TableDataService for whole
+  tables paged from QuestDB plus a pushed tail, polling state tables for dashboards over views.
 - **Portal:** Traefik, oauth2-proxy, Keycloak and PostgreSQL provide sign-in and
   routing. The portal creates personal Deephaven containers, manages notebooks,
   and optionally runs published apps and Claude tools.
@@ -114,14 +117,15 @@ stack, these files are directly under `notebooks/`.
 |---|---|
 | `perps_dashboard.py` | Perps liquidity, prices, basis, volume and flow |
 | `ingest_dashboard.py` | Worker health and ingestion metrics |
-| `trades_live_java.py` | Recent live trades from the Java push client |
-| `orderbooks_live_via_questdb_wal.py` | Live paged order books |
+| `trades_live_push.py` | Recent live trades from the Java push client |
+| `orderbooks_live.py` | Live order books (Java TableDataService) |
 | `trades_chart_live.py` | Interactive TradingView candles and tick charts |
 | `crossarb_dashboard.py` | Cross-exchange arbitrage board (gross/net edge, size, profit) |
 
-`examples/` holds seven static/alternative demos (including `portal_publish_demo.py`).
-`lib/` holds fifteen support modules; imports remain unchanged. Shared files are read-only in personal servers;
-save your own notebooks outside `shared/`.
+`examples/` holds the static and alternative demos (including `portal_publish_demo.py` and
+`trades_live_paged_history.py`); `lib/` holds the support modules (`qdb`, `qdb_live`, `qdb_feed`, ...). Shared
+files are read-only in personal servers; save your own notebooks outside `shared/`. Details:
+[notebooks guide](docs/notebooks.md).
 
 ```python
 # Personal server: run a shared dashboard.
@@ -130,7 +134,7 @@ exec(open('/data/storage/notebooks/shared/perps_dashboard.py').read())
 # Static query and bounded live subscription, in either deployment.
 import qdb
 snapshot = qdb.get_trades(last_nticks=1000)
-from qdb_java import push_table
+from qdb_live import push_table
 bbo = push_table('bbo', symbols=['BTC-USD'], capacity=200_000)
 ```
 
@@ -142,13 +146,13 @@ authoritative document.
 ```
  exchanges --WebSocket--> cryptofeed workers --QWP/WebSocket :9000--> QuestDB WAL tables
                                                                          |
-   polling paths (QWP/PG :9000/:8812)                                    | applied WAL txns
-     qdb.get_*, qdb_backend (TableDataService), qdb_feed  <--- SQL ------+
+   polling paths (QWP :9000)                                             | applied WAL txns
+     qdb.get_*, qdb_feed (SQL)  <---------------------------------------+
                                                                          v
                                                   qdb.pubsub  :9010 (QWP egress, SUBSCRIBE)
                                                                          |
                                                        questdb-client (Java, in Deephaven)
-                                                         qdb-deephaven.jar: QWP batch -> chunks
+                                                         qdb-deephaven-push.jar / -tds.jar: QWP batch -> chunks
                                                                          |
                                            StreamToBlinkTableAdapter + requestRefresh()
                                                                          |
@@ -162,17 +166,16 @@ authoritative document.
 | `qdb.pubsub` | Push subscriptions on :9010 over QuestDB's QWP egress protocol: applied, de-duplicated WAL rows instead of polling | [QuestDB plugin](docker/questdb/plugin/README.md) |
 | `qdb.acl` | Optional JWT authentication and table/column grants for REST, QWP, ILP/HTTP and :9010 | [QuestDB plugin](docker/questdb/plugin/README.md#access-control-optional) |
 | Storage policies + `qdb.tier` | `TO PARQUET` / `TO REMOTE` / `DROP REMOTE` for ageing partitions; **off by default** | [Storage policies](docker/questdb/STORAGE_POLICY.md), [cold storage](docker/questdb/COLD_STORAGE.md) |
-| `qdb-deephaven.jar` | Deephaven-side client of `qdb.pubsub`: a subscription becomes a blink, ring or append-only table | [Deephaven plugin](docker/deephaven/plugin/README.md) |
+| `qdb-deephaven-{common,push,tds}.jar` | Deephaven-side client of `qdb.pubsub`: a subscription becomes a blink, ring or append-only table (`push`), or a whole paged table with a pushed tail (`tds`, the Java TableDataService) | [Deephaven plugin](docker/deephaven/plugin/README.md) |
 
 Which Deephaven read path to use:
 
 | Need | Use |
 |---|---|
-| Recent rows, lowest latency (a few ms to Deephaven) | `qdb_java.push_table` (`qdb-deephaven.jar`) |
-| A whole table of any size, exact, paged from storage | `qdb_backend.create_live_table` (TableDataService, polls, ~0.4-0.6 s) |
+| Recent rows, lowest latency (a few ms to Deephaven) | `qdb_live.push_table` (`qdb-deephaven-push.jar`) |
+| A whole table of any size, exact, paged from QuestDB, new rows pushed | `qdb_live.tds_table` (Java TableDataService, `qdb-deephaven-tds.jar`; needs the current `qdb.pubsub` plugin: `HISTOGRAM ... WHERE` and `PROGRESS`) |
 | Results of a view, `LATEST ON` or aggregate (dashboards) | `qdb_feed.feed_query` (polls, small state tables) |
-| Larger-than-RAM history plus a pushed tail | `qdb_hybrid.create_hybrid_table` |
-| One-off analysis | `qdb.get_trades` / `qdb.run_query` (static Arrow) |
+| One-off analysis | `qdb.get_trades` / `qdb.run_query` (static Arrow over QWP) |
 
 Storage policies and cold storage are **off by default**: no table has a policy and
 `QDB_TIER_ENABLED` is unset in `docker-compose.yml` (`SELECT tier_status()` answers
@@ -188,7 +191,7 @@ Storage policies and cold storage are **off by default**: no table has a policy 
 | `make down`, `make tenants-down` | Stop all Compose projects from this checkout, including personal/app containers; retain data |
 | `make ps`, `make logs`, `make test` | Base status, logs and health/data checks |
 | `make pytest` | Pinned Python suite; some tests need a running QuestDB |
-| `python -m unittest discover -s docker/portal/test` | Portal tests (37: rotation, preview, publishing, claude) |
+| `python -m unittest discover -s docker/portal/test` | Portal tests (79 `test_` methods in 6 files at 2026-12-13) |
 | `make health` | Health check (`scripts/health_check.py`): feed freshness per venue, ingest counters, WAL lag, views, write amp, disk, push probe; one line per problem, exit 1. `--json`, `--webhook URL` (POST only when unhealthy), `--set key=value` thresholds |
 | `make backup` | Consistent copy of `data/questdb` into `backups/questdb-<timestamp>.tar` (gitignored) |
 | `make restore-drill BACKUP=backups/<file>.tar` | Unpack a backup into a throwaway QuestDB (own container/ports, data in /tmp), verify, remove |
@@ -229,34 +232,40 @@ usable without touching the live stack: it unpacks into a temporary data dir, st
 `qdb-restore-drill` container (ports 39000/39010/39812), checks tables, view status, row counts,
 DEDUP keys and a pub/sub `SUBSCRIBE`, then removes both. About 30 s for a 2.2 GB backup.
 
-CI (`.github/workflows/ci.yml`, on push and pull request): `ruff` format and check on
-`docker/cryptofeed`, `docker/portal`, `data/deephaven/notebooks/lib` and `scripts` (not
-`docker/questdb/plugin/test/tier/*`, which has pre-existing errors, nor the other plugin test
-scripts); the cryptofeed unit tests on Python 3.13 with cryptofeed installed (no QuestDB; the
-Binance, Bybit and Coinbase subclass tests run there); the notebook library tests on Python
-3.12; the portal unit tests. Docker base images are pinned as exact tag plus `@sha256` digest
-(the digest is what is pulled); the Maven `questdb-client` jar is checked against a sha256.
+CI (`.github/workflows/ci.yml`, jobs run on every push and pull request unless noted; runs of one
+ref cancel each other):
+
+| Job | What it checks |
+|---|---|
+| `ruff` | `ruff` format and check on `docker/cryptofeed`, `docker/portal`, `data/deephaven/notebooks`, `docker/deephaven/app.d`, `scripts` (not `docker/questdb/plugin/test/tier/*` nor the other plugin test scripts) |
+| `cryptofeed-py313` | cryptofeed unit tests on Python 3.13 with cryptofeed installed (no QuestDB; the venue subclass tests run), plus `tests/ops` |
+| `notebook-lib-py312` | the notebook library tests (the files listed in the job) on Python 3.12 |
+| `tds` | the pure-Java TDS core tests (`docker/deephaven/plugin/tds/test.sh`, JDK 25) |
+| `portal` | portal unit tests (needs the built frontend and pydeephaven) |
+| `static` | actionlint, shellcheck `-S warning`, hadolint of every Dockerfile, `docker compose config -q` of the three compose files |
+| `pip-audit` | known advisories of the pinned dependency sets (report only) |
+| `docker-build` (pull requests, master, manual) | all four images built with the GitHub Actions layer cache |
+| `questdb-integration` (pull requests, master, manual) | the stock-flavor plugin image as a real QuestDB for `tests/integration` + `tests/simulation`, `pubsub_checks.py`, `acl_checks.py` and the plugin unit checks |
+
+Docker base images are pinned as exact tag plus `@sha256` digest (the digest is what is pulled);
+the Maven `questdb-client` jar is checked against a sha256; third-party actions are pinned by SHA.
 
 ## Verification and documentation
 
-The October 26 review (QuestDB 10.1.0, Deephaven 42.7) validated image builds, live read paths, dashboards, SSO,
-ACL/data-loss regressions, and cold-storage recovery/stress tests. After script
-consolidation, the host suite passed **213 tests with 5 skips** (2026-10-26 snapshot), and a fresh
-Deephaven server passed the runtime smoke checks. Snapshot/reconnect races and
-parts of app/MCP runtime behavior remain outside that assurance; this is not a
-blanket production-readiness claim. The 2026-12-05 upgrade to QuestDB 10.2.0 and
-Deephaven 43.1 is recorded in [CURRENT_STATUS.md](docs/CURRENT_STATUS.md#2026-12-05-questdb-1020--deephaven-431).
-On that date, from a wiped data directory and a no-cache rebuild: `make pytest` 273 passed /
-12 skipped (the skips need cryptofeed, run on 3.13 in CI: 281 cryptofeed unit tests), 100
-notebook-lib tests, 55 portal tests, and `verify.py` EXACT (Deephaven = QuestDB).
+The October 26 review (QuestDB 10.1.0, Deephaven 42.7; retired into git history, see
+[docs/history](docs/history/README.md)) validated image builds, live read paths, dashboards, SSO,
+ACL/data-loss regressions, and cold-storage recovery/stress tests. Snapshot/reconnect races and
+parts of app/MCP runtime behavior remain outside that assurance; this is not a blanket
+production-readiness claim. The 2026-12-05 upgrade to QuestDB 10.2.0 and Deephaven 43.1 is
+recorded in [CURRENT_STATUS.md](docs/CURRENT_STATUS.md#2026-12-05-questdb-1020--deephaven-431).
+Current test counts are not repeated here: run `make pytest`, the portal unittest command above
+and the CI jobs (counts go stale; at 2026-12-13 the portal suite has 79 test methods).
 
-- [Documentation index](docs/README.md)
+- [Documentation index](docs/README.md) (operations, performance, notebooks, perps)
 - [Architecture, deployment and current validation](docs/CURRENT_STATUS.md)
 - [Ingestion and scaling](docker/cryptofeed/INGEST.md)
 - [Portal, published apps and Claude/MCP](docker/portal/README.md)
 - [QuestDB pubsub / ACL plugin](docker/questdb/plugin/README.md)
 - [Deephaven Java plugin](docker/deephaven/plugin/README.md)
 - [Storage policies](docker/questdb/STORAGE_POLICY.md) and [cold storage](docker/questdb/COLD_STORAGE.md)
-- [Review evidence and outstanding work](docs/review-2026-10-26/report.txt)
-- [Shared-script validation](docs/review-2026-10-26/consolidation.txt)
 - [Historical records](docs/history/README.md)

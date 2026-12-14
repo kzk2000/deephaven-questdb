@@ -1,11 +1,13 @@
 """The public MCP + OAuth HTTP endpoints (their own port, no single sign-on in front)."""
 
+import hmac
 import json
 import os
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
 import oauth as oauth_mod
+from httputil import BodyError, content_length
 
 
 class McpHandler(BaseHTTPRequestHandler):
@@ -16,6 +18,7 @@ class McpHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "qdb-mcp"
     sys_version = ""
+    timeout = 30  # seconds a connection may stall (slow-loris); keep-alive connections idle out too
 
     def log_message(self, fmt, *args):
         if os.environ.get("PORTAL_VERBOSE"):
@@ -46,10 +49,19 @@ class McpHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _read(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        if n > 4 << 20:
-            raise ValueError("request too large")
-        return self.rfile.read(n)
+        return self.rfile.read(content_length(self.headers, 4 << 20))
+
+    def _source(self):
+        """The caller's address: the one Traefik appended to X-Forwarded-For (the last entry; earlier
+        ones are client-supplied), trusted only when Traefik vouches for the request with the proxy
+        secret (other containers on the network can reach this port directly); else the socket peer."""
+        secret = self.app.cfg.proxy_secret
+        got = self.headers.get("X-Qdb-Proxy-Secret") or ""
+        if secret and hmac.compare_digest(got.encode(), secret.encode()):
+            xff = (self.headers.get("X-Forwarded-For") or "").split(",")[-1].strip()
+            if xff:
+                return xff
+        return self.client_address[0]
 
     def _path(self):
         return urllib.parse.urlparse(self.path).path.rstrip("/") or "/"
@@ -85,11 +97,11 @@ class McpHandler(BaseHTTPRequestHandler):
         path, oauth = self._path(), self.app.oauth
         try:
             body = self._read()
-        except ValueError as e:
+        except BodyError as e:
             return self._send(413, {"error": str(e)})
         try:
             if path == "/oauth/register":
-                return self._send(201, oauth.register(json.loads(body or b"{}")))
+                return self._send(201, oauth.register(json.loads(body or b"{}"), self._source()))
             if path == "/oauth/token":
                 form = dict(urllib.parse.parse_qsl(body.decode()))
                 return self._send(200, oauth.token(form))

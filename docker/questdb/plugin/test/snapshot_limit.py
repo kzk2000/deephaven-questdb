@@ -21,23 +21,24 @@ Checks, on a 3M-row table (throwaway `test_snap_big`) with a bystander on a live
 Never point it at a production server. Requires questdb (the SDK), pyarrow and numpy.
 """
 
-import json
 import os
 import subprocess
 import sys
 import threading
 import time
-import urllib.parse
-import urllib.request
 
 import questdb
+from _qdb import HTTP, PUBSUB  # noqa: F401
+from _qdb import sql as _sql
 
-HTTP = os.environ.get("QDB_HTTP", "http://localhost:9000")
-PUBSUB = os.environ.get("QDB_PUBSUB", "localhost:9010")
 CONTAINER = os.environ.get("QDB_CONTAINER")
 ROWS = int(sys.argv[1]) if len(sys.argv) > 1 else 3_000_000
 BIG, BY = "test_snap_big", "test_snap_by"
 PASS = FAIL = 0
+
+
+def sql(q):
+    return _sql(q, timeout=300)
 
 
 def ok(cond, what):
@@ -47,12 +48,7 @@ def ok(cond, what):
     print(("PASS  " if cond else "FAIL  ") + what)
 
 
-def sql(q):
-    with urllib.request.urlopen(HTTP + "/exec?query=" + urllib.parse.quote(q), timeout=300) as r:
-        d = json.loads(r.read())
-    if "error" in d:
-        raise RuntimeError(f"{q}: {d['error']}")
-    return d.get("dataset", [])
+
 
 
 def wait_applied(t):

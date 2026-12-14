@@ -45,6 +45,8 @@ final class TableHub {
     static final byte OP_UPDATE = 1;
     static final byte OP_UPSERT = 2;
     static final byte OP_SNAPSHOT = 3;
+    /** progress marker (PROGRESS subscriptions only): no data, {@code qdb_seq_txn} = "complete up to this txn" */
+    static final byte OP_PROGRESS = 4;
 
     private static final Log LOG = LogFactory.getLog(TableHub.class);
     final TableToken token;
@@ -278,6 +280,27 @@ final class TableHub {
     long appliedSeqTxn() {
         long w = engine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn();
         return w < 0 ? published : w;
+    }
+
+    /** Lets PROGRESS subscribers queue their marker; call after {@link #poll()} (it never reads the WAL). */
+    void tickProgress(long nowMillis) {
+        final long p = published;
+        for (int i = 0; i < subs.size(); i++) {
+            Subscriber s = subs.get(i);
+            try {
+                s.onProgress(p, nowMillis);
+            } catch (Throwable t) {
+                // Never let one subscriber's marker fail the loop on every turn (it did, ~600 times a
+                // second): log once, end that subscriber, keep the others.
+                LOG.error().$("pubsub progress marker failed, ending the subscriber [table=")
+                        .$(token.getTableName()).$(", error=").$(t).I$();
+                subs.remove(i--);
+                if (subs.isEmpty()) {
+                    idleSince = nowMillis;
+                }
+                s.onFailure(QwpConstants.STATUS_INTERNAL_ERROR, "progress marker failed: " + t);
+            }
+        }
     }
 
     /** @return true when it did work */
@@ -547,6 +570,15 @@ final class TableHub {
         } catch (Throwable t) {
             LOG.error().$("pubsub hub re-init failed [table=").$(token.getTableName()).$(", error=").$(t).I$();
             throw t;
+        }
+    }
+
+    /** ends every subscriber's stream with an error; the hub is not usable afterwards (the caller closes it) */
+    void failAll(byte status, String message) {
+        List<Subscriber> copy = new ArrayList<>(subs);
+        subs.clear();
+        for (Subscriber s : copy) {
+            s.onFailure(status, message);
         }
     }
 
