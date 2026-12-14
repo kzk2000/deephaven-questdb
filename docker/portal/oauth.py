@@ -41,6 +41,9 @@ REFRESH_TTL = 30 * 86400
 CODE_TTL = 600
 SCOPE = "dh"
 MAX_CLIENTS = 2000
+UNUSED_CLIENT_TTL = 3600  # a registration that never got a grant is dropped after this
+REGISTER_PER_IP = 10  # registrations per source address per REGISTER_WINDOW
+REGISTER_WINDOW = 3600
 LOOPBACK = re.compile(r"^http://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(/.*)?$")
 
 
@@ -220,7 +223,7 @@ class OAuthServer:
         return h
 
     # ---------------------------------------------------------------- clients
-    def register(self, meta):
+    def register(self, meta, source=None):
         if not isinstance(meta, dict):
             raise OAuthError("invalid_client_metadata", "JSON object expected")
         uris = meta.get("redirect_uris")
@@ -233,6 +236,7 @@ class OAuthServer:
             raise OAuthError("invalid_redirect_uri", "redirect_uris: HTTPS or loopback http URLs")
         name = str(meta.get("client_name") or "MCP client")[:80]
         with self.lock:
+            self._rate_limit(source)
             self._prune_clients()
             if len(self.db["clients"]) >= MAX_CLIENTS:
                 raise OAuthError("temporarily_unavailable", "too many registered clients", 503)
@@ -256,9 +260,27 @@ class OAuthServer:
             "response_types": ["code"],
         }
 
+    def _rate_limit(self, source):
+        """At most REGISTER_PER_IP registrations per source per window (the unauthenticated endpoint
+        otherwise fills MAX_CLIENTS for everyone). A source of None (unit tests) is not limited."""
+        if source is None:
+            return
+        now = time.time()
+        hits = getattr(self, "_reg_hits", None)
+        if hits is None:
+            hits = self._reg_hits = {}
+        for k in [k for k, v in hits.items() if not v or v[-1] < now - REGISTER_WINDOW]:
+            del hits[k]
+        recent = [t for t in hits.get(source, []) if t > now - REGISTER_WINDOW]
+        if len(recent) >= REGISTER_PER_IP:
+            raise OAuthError(
+                "temporarily_unavailable", "too many registrations from this address", 429
+            )
+        hits[source] = [*recent, now]
+
     def _prune_clients(self):
         used = {g["client_id"] for g in self.db["grants"].values()}
-        cutoff = time.time() - 86400
+        cutoff = time.time() - UNUSED_CLIENT_TTL
         for cid in [
             k for k, c in self.db["clients"].items() if k not in used and c["created"] < cutoff
         ]:

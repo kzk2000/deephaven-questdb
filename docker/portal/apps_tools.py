@@ -34,6 +34,13 @@ def _fmt_summary(s):
                 for f in st["fields"]
             )
         )
+    if s.get("tables"):
+        lines.append("  reads QuestDB tables: " + ", ".join(s["tables"]))
+    if s.get("needs_tables") or (s.get("tables") == [] and s.get("version")):
+        lines.append(
+            "  WARNING: no QuestDB tables detected, so the app has no QuestDB access. Tables used only "
+            "inside shared libraries are not detected: republish with tables=[...]."
+        )
     if st.get("reason"):
         lines.append(f"  stopped: {st['reason']}")
     if st.get("error"):
@@ -87,6 +94,7 @@ def t_app_publish(ctx, args):
         fields=args.get("fields"),
         include=args.get("include") or (),
         notes=args.get("notes"),
+        tables=args.get("tables"),
     )
     st = _wait_ready(apps, a["name"], args.get("wait", 120))
     s = apps.summary(ctx.user, a["name"])
@@ -181,7 +189,7 @@ tools.register(
     """Publish a notebook as an always-on app (like a Deephaven Enterprise persistent
 query): its own server runs the notebook and shows its top-level tables, figures and deephaven.ui components to the
 viewers you choose, as live pages in the portal. Publishing again creates a new version and restarts the app.
-The app reads QuestDB with your access. Run the notebook in your own server first; waits until the app is up and
+The app reads QuestDB under its own identity, only the `tables` it uses (never more than you may read). Run the notebook in your own server first; waits until the app is up and
 reports errors from the app server.""",
     t_app_publish,
     properties={
@@ -199,6 +207,12 @@ reports errors from the app server.""",
             "type": "array",
             "items": {"type": "string"},
             "description": "other notebook files the notebook imports (copied next to it, importable)",
+        },
+        "tables": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "QuestDB tables/views the app reads (default: the ones the notebook names). The app gets its "
+            "own token for exactly these, never your full access",
         },
         "notes": {"type": "string", "description": "what changed in this version"},
         "wait": {

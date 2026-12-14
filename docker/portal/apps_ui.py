@@ -106,6 +106,10 @@ def catalog_page(user, summaries, can_publish, msg="", chat=False, publish_name=
             out.append(
                 f"<details open><summary>Error in the app server</summary><pre>{e(st['error'])}</pre></details>"
             )
+        if s.get("needs_tables"):
+            out.append(
+                '<div class="meta">No QuestDB tables detected for this version: republish with tables=</div>'
+            )
         if st.get("reason") and st["state"] in ("stopped", "absent"):
             out.append(f'<div class="meta">Stopped: {e(st["reason"])}</div>')
         out.append("</div>")

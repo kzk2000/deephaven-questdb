@@ -18,7 +18,7 @@ uid() { kc get users -r qdb -q username="$1" -q exact=true --fields id --format 
 case "${1:-}" in
   add)
     U=${2:?usage: sso-user.sh add <user> <group,group> [email]}; G=${3:?groups}; E=${4:-}
-    [[ "$U" =~ ^[a-z][a-z0-9_.-]{0,31}$ ]] || { echo "user names: lower case letters, digits, _ . -"; exit 1; }
+    [[ $U =~ ^[a-z][a-z0-9_.-]{0,31}$ ]] || { echo "user name: lower case letters, digits, _ . - (max 32)"; exit 1; }
     ID=$(uid "$U")
     if [ -z "$ID" ]; then
       # Keycloak's user profile requires email, first and last name (else users are asked at first sign-in)
@@ -46,11 +46,13 @@ case "${1:-}" in
     echo "$U: groups $G"
     ;;
   disable)
-    U=${2:?usage: sso-user.sh disable <user>}; ID=$(uid "$U"); [ -n "$ID" ] || { echo "no such user"; exit 1; }
+    U=${2:?usage: sso-user.sh disable <user>}
+    [[ $U =~ ^[a-z][a-z0-9_.-]{0,31}$ ]] || { echo "bad user name"; exit 1; }
+    ID=$(uid "$U"); [ -n "$ID" ] || { echo "no such user"; exit 1; }
     kc update "users/$ID" -r qdb -s enabled=false
     kc create "users/$ID/logout" -r qdb -s realm=qdb >/dev/null 2>&1 || true   # end their sessions
     # revoke Claude connectors/tokens and stop their server (falls back to docker stop)
-    docker exec portal python3 -c "import urllib.request;print(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8080/internal/offboard?user=$U',method='POST')).read().decode(),end='')" 2>/dev/null \
+    docker exec portal python3 -c "import sys,urllib.parse,urllib.request;print(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8080/internal/offboard?user='+urllib.parse.quote(sys.argv[1]),method='POST')).read().decode(),end='')" "$U" 2>/dev/null \
       || docker stop "dh-$U" >/dev/null 2>&1 || true
     echo "$U disabled, server stopped"
     ;;

@@ -36,7 +36,12 @@ class PreviewTest(unittest.TestCase):
             servers=self.servers,
             apps=apps,
             chat=SimpleNamespace(enabled=False),
-            cfg=SimpleNamespace(auth="local", mcp_enabled=True, logout_url="/signout"),
+            cfg=SimpleNamespace(
+                auth="local",
+                mcp_enabled=True,
+                logout_url="/signout",
+                public_url="http://portal.test",
+            ),
         )
 
         class TestHandler(handler.Handler):
@@ -110,7 +115,9 @@ class PreviewTest(unittest.TestCase):
         self.assertEqual(self.request("/api/preview/server/start", "POST")[0], 403)
         self.servers.ensure.assert_not_called()
         code, _, _ = self.request(
-            "/api/preview/server/start", "POST", headers={"X-Qdb-Preview": "1"}
+            "/api/preview/server/start",
+            "POST",
+            headers={"X-Qdb-Preview": "1", "Origin": "http://portal.test"},
         )
         self.assertEqual(code, 200)
         self.servers.ensure.assert_called_once_with("alice")

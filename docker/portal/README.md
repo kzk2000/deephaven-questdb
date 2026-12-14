@@ -171,10 +171,19 @@ A user (or Claude, `app_publish`) publishes a notebook as an always-on app; view
   `/apps` is the catalog (open, restart/stop, logs, version picker = rollback, viewers, delete, publish form);
   `/apps/<name>` the full-screen viewer (one tab per object, shareable `?view=`). User names starting
   with `app-` are refused (host-name clash).
-- An app reads QuestDB as its owner (token with the owner's current groups, refreshed by the sweep). It is
-  stopped when the owner loses access: no `qdb-*` group, `sso-user.sh disable`, or no portal sign-in for
-  `PORTAL_APPS_STALE_DAYS` (30); it restarts at the owner's next sign-in. Choose viewers accordingly: they
-  see what the owner's grants allow the app to show.
+- An app reads QuestDB under its own identity `app-<name>`, never with the owner's token (`grants.py`,
+  `apps._scope_tables`): its JWT has the single group `app-<name>`, and the portal writes
+  `group:app-<name> select <table>` lines into `PORTAL_APPS_ACL_FILE` (default `/var/lib/portal-acl/acl.apps.conf`, its own `portal-acl` volume: rw in the portal, ro in QuestDB, so QuestDB never sees the rest of the portal state;
+  QuestDB reads it next to `acl.conf`: `QDB_ACL_GRANTS_FILE` takes a comma separated list, the second file may
+  be missing). The tables are `app_publish(tables=[...])` or, when omitted, the ones the notebook source names;
+  a table the owner may not read refuses the publish, column grants carry over, and the sweep drops a table the
+  owner lost. The app's group carries a generation (`app-<name>.g<stamp>`), so a re-published name never reuses the grants of a deleted app. Versions stored before this feature have no `tables`: the sweep detects them from the stored source once (log line `tables detected`); an app with none is flagged "republish with tables=" in the catalog. Tables used only inside shared libraries are not detected (the publish result lists what was, and warns when empty): pass `tables`. An app using another app (`qdb_apps.published`) is treated as its owner for viewing. An app has no insert and no admin grant. The token is refreshed by the sweep. The app stops when
+  the owner loses access: no `qdb-*` group, `sso-user.sh disable`, or no portal sign-in for
+  `PORTAL_APPS_STALE_DAYS` (30); it restarts at the owner's next sign-in. Remaining risk: a viewer holds the
+  app's Deephaven key, and `console.disable` is not a complete sandbox, so a determined viewer may run code in
+  the app container and read its token: they then get exactly the app's tables (a published app's data is by
+  definition visible to its viewers), not the owner's other data. Tables an app reads must be declared or named
+  in the notebook (a table built by string concatenation is not detected: pass `tables`).
 - Changing the viewer list stops/redeploys a running app with a new shared key.
   A group change rotates only the apps whose viewer access that user lost (viewable under the old groups,
   not under the new; previews and the user's own apps excluded); a first sign-in, or gaining groups,
@@ -220,6 +229,24 @@ A user (or Claude, `app_publish`) publishes a notebook as an always-on app; view
 - Postgres wire (8812) is admin-only in this mode; notebooks use QWP and the push gateway.
 - Without an IdP, `PORTAL_AUTH=local` runs the portal with its own users file (PBKDF2 passwords,
   `portal.py hash-password`), e.g. for a single-host trial; the compose setup uses SSO.
+
+## Hardening (audit 2026-12)
+
+| Check | Behaviour |
+| --- | --- |
+| Viewer of an app reads the owner's data | denied: the app token is `app-<name>` with grants for its tables only (above) |
+| Cross-site POST (a published app page on `app-x.<domain>` posting to `/apps/<n>/delete`, `/admin/stop`, ...) | 403: every portal POST needs `Sec-Fetch-Site: same-origin`, else `Origin` / `Referer` equal to `PORTAL_PUBLIC_URL`; a request with none of them is refused (scripts need `Origin:`). `/internal/offboard` (loopback) is exempt; MCP/OAuth on port 8081 are bearer-token APIs, no cookie |
+| Negative / oversized Content-Length | 413 before any read: portal forms 64 KiB, JSON 1 MiB, MCP 4 MiB (`httputil`); sockets time out (portal 120 s, MCP 30 s) |
+| Fork bombs | user and app containers have `PidsLimit` (`PORTAL_PIDS_LIMIT`, 1024) |
+| `/oauth/register` flooding | 10 registrations per source address per hour (429; address = last `X-Forwarded-For` entry), unused registrations expire after 1 h (was 24 h) |
+| `sso-user.sh` user name | validated (`^[a-z][a-z0-9_.-]{0,31}$`) and passed to Python as argv |
+
+Not changed, accepted: tenant containers share `quest_ntw` with QuestDB, Keycloak and the portal (a user's code can reach
+their ports; QuestDB needs a token, the portal needs Traefik's secret; per-tenant networks would break Traefik routing
+and the push gateway). A user disabled in the IdP only (not through `sso-user.sh disable`) keeps MCP access for up to
+`PORTAL_MCP_STALE_DAYS` (7) and apps up to `PORTAL_APPS_STALE_DAYS` (30) until the sweep notices; use `sso-user.sh disable`,
+which offboards at once. The IDE link carries the server key as `/ide/?psk=` (also in browser history; the patch has no
+header path): it is per server, rotated on restart, and the page sends `Referrer-Policy: no-referrer`.
 
 ## Tested (2026-10-17, stand-in images built from the same releases; not re-run on QuestDB 10.2.0 / Deephaven 43.1)
 

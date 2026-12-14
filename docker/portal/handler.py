@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler
 import preview
 import publishing
 from auth import NAME_RE, RESERVED
+from httputil import BodyError, content_length
 from pages import error_page, home_page, login_page, no_access_page, not_found_page
 from routes_apps import AppsRoutes
 from routes_claude import ClaudeRoutes
@@ -21,6 +22,7 @@ from routes_claude import ClaudeRoutes
 
 class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
     server_version = "qdb-portal"
+    timeout = 120  # seconds a connection may stall on a read or write
     app = None  # set by main
 
     # -- helpers
@@ -48,19 +50,14 @@ class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
         self.end_headers()
 
     def _form(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        return {
-            k: v[0]
-            for k, v in urllib.parse.parse_qs(self.rfile.read(min(n, 65536)).decode()).items()
-        }
+        n = content_length(self.headers, 65536)
+        return {k: v[0] for k, v in urllib.parse.parse_qs(self.rfile.read(n).decode()).items()}
 
     def reply_json(self, code, obj, headers=()):
         return self.reply(code, json.dumps(obj, default=str).encode(), "application/json", headers)
 
     def read_json(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        if n > 1 << 20:
-            raise ValueError("request too large")
+        n = content_length(self.headers, 1 << 20)
         return json.loads(self.rfile.read(n) or b"{}")
 
     def _query(self):
@@ -175,10 +172,33 @@ class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
             return self._redirect(self.app.servers.url(user, st, self.headers.get("Host")))
         return self._redirect("/") if not user else self.reply(404, not_found_page())
 
+    def _same_origin(self):
+        """CSRF guard for state-changing requests: the browser says the request comes from the portal's
+        own origin. The SSO cookie covers every subdomain, so a published app's page (another origin of
+        the same site) could otherwise make its viewer's browser POST here. Fetch metadata first
+        (`Sec-Fetch-Site`), else Origin, else Referer; a request with none of them is refused."""
+        site = (self.headers.get("Sec-Fetch-Site") or "").lower()
+        if site:
+            return site == "same-origin"
+        own = self.app.cfg.public_url
+        origin = self.headers.get("Origin")
+        if origin:
+            return origin.rstrip("/") == own
+        ref = self.headers.get("Referer") or ""
+        return ref == own or ref.startswith(own + "/")
+
     def do_POST(self):
+        try:
+            return self._post()
+        except BodyError as e:
+            return self.reply(413, str(e).encode(), "text/plain")
+
+    def _post(self):
         path = urllib.parse.urlparse(self.path).path
-        if path == "/internal/offboard":
+        if path == "/internal/offboard":  # loopback only, no cookie
             return self._offboard()
+        if not self._same_origin():
+            return self.reply(403, b"cross-site request refused", "text/plain")
         if self.app.cfg.auth == "proxy":
             user, err = self._user()
             if err:

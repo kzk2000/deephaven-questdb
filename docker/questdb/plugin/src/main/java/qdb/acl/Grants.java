@@ -34,12 +34,33 @@ import java.util.Set;
 public final class Grants {
     private static final Log LOG = LogFactory.getLog(Grants.class);
     private final Path file;
+    /** the main file first, then optional further files (comma separated in the setting, e.g. generated per-app grants; may be missing) */
+    private final List<Source> sources = new ArrayList<>();
     private volatile Map<String, List<String[]>> bySubject = Map.of();
-    private volatile long mtime = Long.MIN_VALUE;
     private volatile long nextCheck;
 
+    /** One grants file with its last good content: a parse error in it never freezes the others. */
+    private static final class Source {
+        final Path path;
+        long mtime = Long.MIN_VALUE;
+        List<String> good = List.of();
+
+        Source(Path path) {
+            this.path = path;
+        }
+    }
+
     public Grants(String file) {
-        this.file = file == null ? null : Path.of(file);
+        String[] parts = file == null ? new String[0] : file.split(",");
+        this.file = parts.length == 0 ? null : Path.of(parts[0].trim());
+        if (this.file != null) {
+            sources.add(new Source(this.file));
+        }
+        for (int i = 1; i < parts.length; i++) {
+            if (!parts[i].isBlank()) {
+                sources.add(new Source(Path.of(parts[i].trim())));
+            }
+        }
         refresh(true);
     }
 
@@ -154,7 +175,7 @@ public final class Grants {
         }
     }
 
-    private void refresh(boolean force) {
+    private synchronized void refresh(boolean force) {
         if (file == null) {
             return;
         }
@@ -163,23 +184,48 @@ public final class Grants {
             return;
         }
         nextCheck = now + 1000;
-        try {
-            long mt = Files.getLastModifiedTime(file).toMillis();
-            if (!force && mt == mtime) {
-                return;
+        boolean changed = force;
+        for (Source src : sources) {
+            boolean main = src.path == file;
+            try {
+                long mt = Files.getLastModifiedTime(src.path).toMillis();
+                if (mt == src.mtime) {
+                    continue;
+                }
+                List<String> lines = Files.readAllLines(src.path, StandardCharsets.UTF_8);
+                try {
+                    parse(lines);
+                    src.good = lines;
+                    changed = true;
+                } catch (RuntimeException e) {
+                    // keep this file's previous content (a typo must not lock everyone out or let
+                    // everyone in); the other files still apply, and the file is retried when it changes
+                    LOG.critical().$("acl grants file invalid, keeping its previous content [file=").$(src.path.toString()).$(", error=").$(e.getMessage()).I$();
+                }
+                src.mtime = mt;
+            } catch (IOException e) {
+                if (!main && !Files.exists(src.path)) {
+                    // a further file that is absent grants nothing (its removal is a revocation)
+                    if (src.mtime != Long.MIN_VALUE || !src.good.isEmpty()) {
+                        src.good = List.of();
+                        src.mtime = Long.MIN_VALUE;
+                        changed = true;
+                    }
+                } else if (force) {
+                    LOG.critical().$("acl grants file unreadable [file=").$(src.path.toString()).$(", error=").$(e.getMessage()).I$();
+                }
             }
-            Map<String, List<String[]>> m = parse(Files.readAllLines(file, StandardCharsets.UTF_8));
-            bySubject = m;
-            mtime = mt;
-            LOG.advisory().$("acl grants loaded [file=").$(file.toString()).$(", subjects=").$(m.size()).I$();
-        } catch (IOException e) {
-            if (force) {
-                LOG.critical().$("acl grants file unreadable, denying all [file=").$(file.toString()).$(", error=").$(e.getMessage()).I$();
-            }
-        } catch (RuntimeException e) {
-            // keep the previous grants: a typo must not lock everyone out (or let everyone in)
-            LOG.critical().$("acl grants file invalid, keeping previous grants [file=").$(file.toString()).$(", error=").$(e.getMessage()).I$();
         }
+        if (!changed) {
+            return;
+        }
+        List<String> all = new ArrayList<>();
+        for (Source src : sources) {
+            all.addAll(src.good);
+        }
+        Map<String, List<String[]>> m = parse(all);
+        bySubject = m;
+        LOG.advisory().$("acl grants loaded [file=").$(file.toString()).$(", files=").$(sources.size()).$(", subjects=").$(m.size()).I$();
     }
 
     static Map<String, List<String[]>> parse(List<String> lines) {
