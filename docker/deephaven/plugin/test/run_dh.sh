@@ -7,7 +7,8 @@ WORK=${QDB_WORK:-/tmp}
 HERE=$(cd "$(dirname "$0")" && pwd)
 : "${DH_HOME:?set DH_HOME}" "${QDB_CLIENT_JAR:?set QDB_CLIENT_JAR}"
 export PATH=${JAVA_HOME:+$JAVA_HOME/bin:}$PATH
-export EXTRA_CLASSPATH=${QDB_PLUGIN_JARS:-$HERE/../target/qdb-deephaven-common.jar:$HERE/../target/qdb-deephaven-push.jar:$HERE/../target/qdb-deephaven-tds.jar}:$QDB_CLIENT_JAR
+# qdb-deephaven-testprobe.jar (LatencyProbe, built by build.sh) is test-only and is added here, not by default
+export EXTRA_CLASSPATH=${QDB_PLUGIN_JARS:-$HERE/../target/qdb-deephaven-common.jar:$HERE/../target/qdb-deephaven-push.jar:$HERE/../target/qdb-deephaven-tds.jar}:${QDB_TESTPROBE_JAR:-$HERE/../target/qdb-deephaven-testprobe.jar}:$QDB_CLIENT_JAR
 export START_OPTS="-Xmx2g -Ddeephaven.console.type=groovy -Ddeephaven.application.dir=$HERE/app.d \
  -DPeriodicUpdateGraph.targetCycleDurationMillis=$1 -Dqdb.minRefreshMillis=$2 -Dqdb.work=$WORK -Dqdb.report=$WORK/qdb_report.txt \
  -Dauthentication.psk=test -Ddeephaven.dataDir=$WORK/dhdata -Dhttp.port=10000"

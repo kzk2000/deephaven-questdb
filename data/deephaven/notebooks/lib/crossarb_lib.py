@@ -29,16 +29,16 @@ from dataclasses import dataclass, field
 # Venues and fees
 # =============================================================================
 
-# exchange column value -> (label, colour)
+# exchange column value -> display label
 VENUES = {
-    "COINBASE": ("Coinbase", "#4f7cff"),
-    "BITSTAMP": ("Bitstamp", "#22c55e"),
-    "KRAKEN": ("Kraken", "#a78bfa"),
-    "DERIBIT": ("Deribit", "#38bdf8"),
-    "OKX": ("OKX", "#e5e7eb"),
-    "BINANCE_FUTURES": ("Binance", "#f0b90b"),
-    "BYBIT": ("Bybit", "#fb923c"),
-    "HYPERLIQUID": ("Hyperliquid", "#34d399"),
+    "COINBASE": "Coinbase",
+    "BITSTAMP": "Bitstamp",
+    "KRAKEN": "Kraken",
+    "DERIBIT": "Deribit",
+    "OKX": "OKX",
+    "BINANCE_FUTURES": "Binance",
+    "BYBIT": "Bybit",
+    "HYPERLIQUID": "Hyperliquid",
 }
 
 # Taker fees in bps per venue. Public headline schedules differ by tier and by product, so these
@@ -57,10 +57,6 @@ FEE_PRESETS = {
         "Binance (USDT)": 4.5,
         "Bybit (USDT)": 5.5,
         "Hyperliquid (USDC)": 4.5,
-        "OKX": 5.0,
-        "Binance": 4.5,
-        "Bybit": 5.5,
-        "Hyperliquid": 4.5,
     },
     "Pro": {
         "Coinbase": 2.0,
@@ -72,10 +68,6 @@ FEE_PRESETS = {
         "Binance (USDT)": 1.7,
         "Bybit (USDT)": 2.0,
         "Hyperliquid (USDC)": 2.5,
-        "OKX": 2.0,
-        "Binance": 1.7,
-        "Bybit": 2.0,
-        "Hyperliquid": 2.5,
     },
     "Zero": {},
 }
@@ -177,15 +169,8 @@ def venue_order(labels) -> list:
 def venue_label(exchange: str) -> str:
     """Display name of an `exchange` column value (unknown venues: Title Case)."""
     if exchange in VENUES:
-        return VENUES[exchange][0]
+        return VENUES[exchange]
     return str(exchange).replace("_", " ").title()
-
-
-def venue_color(label: str) -> str:
-    for lab, color in VENUES.values():
-        if lab == label:
-            return color
-    return "#9ca3af"
 
 
 def preset_fees(preset: str, labels) -> dict:
@@ -199,7 +184,7 @@ def preset_fees(preset: str, labels) -> dict:
 def label_expr(column: str = "exchange") -> str:
     """Deephaven formula mapping the exchange column to its display label."""
     expr = f"{column}.replace(`_`, ` `)"  # fallback for unknown venues
-    for ex, (label, _) in reversed(list(VENUES.items())):
+    for ex, label in reversed(list(VENUES.items())):
         expr = f"{column} == `{ex}` ? `{label}` : ({expr})"
     return expr
 

@@ -22,5 +22,13 @@ for m in common push tds; do
   JARS="$JARS:$OUT/qdb-deephaven-$m.jar"
   if [ "$m" = common ]; then CP="$CP:$OUT/qdb-deephaven-common.jar"; fi  # push and tds see common only
 done
+# Test-only helper (LatencyProbe for test/app.d/*.groovy): its own jar, never on the production classpath
+if [ -d "$HERE/test/src" ]; then
+  mkdir -p "$OUT/classes-test"
+  # shellcheck disable=SC2046
+  javac --release 25 -nowarn -cp "$CP" -d "$OUT/classes-test" $(find "$HERE/test/src" -name '*.java')
+  jar --create --file "$OUT/qdb-deephaven-testprobe.jar" -C "$OUT/classes-test" .
+fi
 echo "built $OUT/qdb-deephaven-{common,push,tds}.jar"
+echo "(test only: $OUT/qdb-deephaven-testprobe.jar, run_dh.sh adds it)"
 echo "run Deephaven with EXTRA_CLASSPATH=${JARS#:}:$QC"
