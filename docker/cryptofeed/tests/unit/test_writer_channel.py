@@ -15,7 +15,7 @@ import numpy as np
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
 from src.ingest.config import build_plan  # noqa: E402
-from src.ingest.shared_writer import AckHub, Sink, drain  # noqa: E402
+from src.ingest.shared_writer import AckHub, Sink, drain, watch_terminal  # noqa: E402
 from src.ingest.stats import Stats  # noqa: E402
 from src.ingest.supervisor import shared_writer_env  # noqa: E402
 from src.ingest.writer_channel import (  # noqa: E402
@@ -129,6 +129,56 @@ class SinkErrors(unittest.TestCase):
         frames, err = FrameParser().feed_partial(good + b"\xff\xff\xff\xff")
         self.assertEqual(len(frames), 1)
         self.assertIsInstance(err, ValueError)
+
+
+class TerminalRejection(unittest.TestCase):
+    """A Terminal QWP rejection (schema mismatch) poisons the SDK connection for every table,
+    also after the schema is fixed (measured on the e2e stack: all four tables stopped until
+    the writer restarted). The sink acknowledges nothing and closes; watch_terminal ends the
+    process so the supervisor starts a fresh writer."""
+
+    class Rejected(Exception):
+        sender_error = NS(applied_policy=NS(name="Terminal"), message="cannot write DOUBLE")
+
+    def test_terminal_row_error_closes_without_ack_and_marks_the_writer(self):
+        q = FakeQuestDB()
+        q.terminal_error = None
+        rejected = self.Rejected("QWP schema mismatch")
+
+        def note_error(e):
+            if getattr(e, "sender_error", None) is not None:
+                q.terminal_error = e.sender_error.message
+                return True
+            return False
+
+        def bad_bbo(*a):
+            raise rejected
+
+        q.note_error, q.write_bbo = note_error, bad_bbo
+        hub = AckHub()
+        q.after_flush = hub.ack_all
+        sink = make_sink(q, hub)
+        out = []
+        sink.connection_made(NS(write=lambda b: out.append(b), close=lambda: out.append("closed")))
+        sink.data_received(encode_bbo("X", "S", 1.0, 1.0, 2.0, 1.0, None, 1.0) * 3)
+        self.assertEqual(out, ["closed"])  # no ack: the producer resends to the next writer
+        self.assertEqual(q.flushes, 0)
+        self.assertEqual(q.terminal_error, "cannot write DOUBLE")
+        self.assertEqual(sink.bbo.skipped, 0)  # not treated as a poison row
+
+    def test_watch_terminal_fires_once_the_writer_is_terminal(self):
+        w = NS(terminal_error=None)
+        got = []
+
+        async def run():
+            task = asyncio.create_task(watch_terminal(w, got.append, poll_s=0.01))
+            await asyncio.sleep(0.05)
+            self.assertEqual(got, [])
+            w.terminal_error = "schema mismatch"
+            await asyncio.wait_for(task, 1)
+
+        asyncio.run(run())
+        self.assertEqual(got, ["schema mismatch"])
 
 
 class StatsSurfaceResent(unittest.TestCase):

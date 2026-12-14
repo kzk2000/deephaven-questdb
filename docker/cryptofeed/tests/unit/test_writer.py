@@ -268,6 +268,30 @@ def test_rejections_are_counted(mock_connect, capsys):
     writer.close()
 
 
+def test_terminal_rejection_is_recorded(mock_connect, capsys):
+    from types import SimpleNamespace as NS
+
+    from questdb_writer import is_terminal
+
+    writer = QuestDBWriter(host="questdb", verbose=False)
+    assert writer.terminal_error is None
+    retriable = NS(applied_policy=NS(name="Retriable"), message="busy")
+    writer._error_handler(retriable)
+    assert writer.rejections == 1 and writer.terminal_error is None
+    terminal = NS(applied_policy=NS(name="Terminal"), message="cannot write DOUBLE to column")
+    writer._error_handler(terminal)
+    assert writer.rejections == 2
+    assert writer.terminal_error == "cannot write DOUBLE to column"
+    err = Exception("The row was not added.")
+    err.sender_error = terminal
+    assert is_terminal(err) and not is_terminal(ValueError("x")) and not is_terminal(retriable)
+    fresh = QuestDBWriter(host="questdb", verbose=False)
+    assert fresh.note_error(err) and fresh.terminal_error == "cannot write DOUBLE to column"
+    assert not fresh.note_error(ValueError("x"))
+    writer.close()
+    fresh.close()
+
+
 if __name__ == "__main__":
     import pytest
 

@@ -315,6 +315,14 @@ class Sink(asyncio.Protocol):
                 self._stat(kind).skipped += 1
                 continue
             except Exception as e:
+                note = getattr(self.writer, "note_error", None)
+                if note is not None and note(e):
+                    # Terminal rejection (e.g. a schema mismatch): the SDK connection writes
+                    # nothing more, for any table. Nothing of this connection is acknowledged;
+                    # watch_terminal() ends the process and the supervisor starts a new writer
+                    print(f"[shared-writer] terminal QuestDB rejection: {e}", flush=True)
+                    self.abort()
+                    return
                 if batch_too_large(e) == "row":  # this row alone does not fit in a frame
                     self.applied += 1
                     print(f"[shared-writer] row skipped (too large): {e}", flush=True)
@@ -363,6 +371,9 @@ class Sink(asyncio.Protocol):
                 try:
                     flush()
                 except Exception as e:
+                    note = getattr(self.writer, "note_error", None)
+                    if note is not None:
+                        note(e)
                     print(f"[shared-writer] flush failed, nothing acknowledged: {e}", flush=True)
             if self.transport is not None:
                 self.transport.close()
@@ -437,6 +448,21 @@ class Sink(asyncio.Protocol):
         return key
 
 
+TERMINAL_EXIT_CODE = 3
+
+
+async def watch_terminal(writer, on_terminal, poll_s=0.2):
+    """Call on_terminal(message) once the writer's QWP connection got a Terminal rejection
+    (reported by the SDK's error handler or seen in row() / flush()). The connection then fails
+    every later row of every table, also after the cause is fixed, so the process must end:
+    the supervisor starts a new writer (backoff 1 s doubling to 60 s), whose new connection
+    replays the spool; the producers resend every unacknowledged frame. A cause that persists
+    (the table's schema still wrong) repeats this at the backoff."""
+    while getattr(writer, "terminal_error", None) is None:
+        await asyncio.sleep(poll_s)
+    on_terminal(writer.terminal_error)
+
+
 async def amain(path):
     from src.questdb_writer import QuestDBWriter
 
@@ -463,7 +489,24 @@ async def amain(path):
         import signal
 
         loop.add_signal_handler(getattr(signal, sig), stop.set)
-    bg = [asyncio.create_task(stats.loop_lag()), asyncio.create_task(stats.run())]
+
+    def on_terminal(message):
+        # like a crash (spool and producer backlogs are built for it): no drain, no flush
+        print(
+            f"[{name}] QuestDB rejected the connection terminally ({message}): no row of any "
+            f"table can be written on it; exiting ({TERMINAL_EXIT_CODE}) so the supervisor "
+            "starts a new writer",
+            flush=True,
+        )
+        server.close()
+        unlink_if_ours(path, ino)
+        os._exit(TERMINAL_EXIT_CODE)
+
+    bg = [
+        asyncio.create_task(stats.loop_lag()),
+        asyncio.create_task(stats.run()),
+        asyncio.create_task(watch_terminal(writer, on_terminal)),
+    ]
     try:
         await stop.wait()
     finally:

@@ -82,8 +82,18 @@ def iso_to_ns(value):
     return int(dt.timestamp()) * 1_000_000_000 + int((frac + "000000000")[:9])
 
 
+def is_terminal(error):
+    """True for a QWP diagnostic (or an SDK exception carrying one, `.sender_error`) whose
+    applied policy is Terminal, e.g. a schema mismatch: the SDK then fails every later row()
+    and flush() of that connection, for every table, even after the cause is fixed."""
+    error = getattr(error, "sender_error", error)
+    policy = getattr(error, "applied_policy", None)
+    return policy is not None and getattr(policy, "name", str(policy)).split(".")[-1] == "Terminal"
+
+
 def _rejection_handler(counter):
     """Build a QWP error handler that holds only a counter, never the writer.
+    counter = [rejections, first terminal diagnostic or None].
 
     A bound method (writer -> connection -> handler -> writer) creates a reference cycle that
     the SDK's background threads trip over when the interpreter shuts down.
@@ -91,6 +101,8 @@ def _rejection_handler(counter):
 
     def handler(error):
         counter[0] += 1
+        if counter[1] is None and is_terminal(error):
+            counter[1] = str(getattr(error, "message", error))
         print(f"QuestDB rejected data: {error}")
 
     return handler
@@ -197,7 +209,7 @@ class QuestDBWriter:
         self._seen_capacity = int(os.environ.get("QUESTDB_SEEN_TRADES", SEEN_TRADES_CAPACITY))
         self.replays_skipped = 0
         # rows/frames the server rejected (QWP reports these asynchronously)
-        self._rejections = [0]
+        self._rejections = [0, None]
         self._error_handler = _rejection_handler(self._rejections)
 
         # The SDK checks auto_flush_interval only when the next row is appended, so the last
@@ -264,6 +276,23 @@ class QuestDBWriter:
         """Number of server-side rejections seen so far (QWP reports them asynchronously,
         not as exceptions from row())."""
         return self._rejections[0]
+
+    @property
+    def terminal_error(self):
+        """The first Terminal QWP diagnostic of this connection (None while healthy): after it
+        the connection writes nothing more; the owner has to replace the writer (the shared
+        writer exits and is restarted by the supervisor)."""
+        return self._rejections[1]
+
+    def note_error(self, exc):
+        """Record an exception from row() / flush(); True if it is a Terminal rejection."""
+        if is_terminal(exc):
+            if self._rejections[1] is None:
+                self._rejections[1] = str(
+                    getattr(getattr(exc, "sender_error", exc), "message", exc)
+                )
+            return True
+        return False
 
     def _stamp(self):
         """The designated timestamp of the next row: max(now_ns, previous + 1), one counter for

@@ -111,8 +111,19 @@ feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: bin
       advances on such a rejection). Rows are type-checked by the SDK in `row()` (those errors
       are skipped per row), so a server rejection means a schema / permission / table state
       problem that hits every frame of that table, not one bad producer row; it is counted in
-      `writer.rejections` / `ingest_stats` and logged. Not verified against a real QuestDB:
-      whether QuestDB applies the other tables of a rejected frame (needs a disposable test).
+      `writer.rejections` / `ingest_stats` and logged. A schema mismatch is Terminal for the
+      whole SDK connection (measured, QuestDB 10.2.0, `bbo.ask_size` retyped to BOOLEAN on the
+      e2e stack): every later `row()` / `flush()` of every table raises
+      `QuestDBServerRejectionError`, also after the schema is fixed, so all four tables stopped
+      until the writer process was restarted. The writer therefore exits (code 3,
+      `watch_terminal`) on the first Terminal diagnostic, acknowledging nothing; the supervisor
+      starts a new one (backoff 1 s doubling to 60 s), which replays the spool and gets every
+      producer's unacknowledged frames again. While the cause persists the replayed frame is
+      rejected again and the writer restarts at the backoff (no rows stored, producers buffer
+      up to their bound and count drops in `discarded`); once fixed, ingest resumes within one
+      backoff. Measured: 40 s mismatch, then fixed: 0 missing Binance / Coinbase trade ids,
+      0 duplicate keys, all four tables back. Without a spool the rejected frame's rows are
+      lost (`acked_fsn` moves past it).
     - Measured send path unchanged (`send_book` p50 ~11 us; frame -> writer 1.1 ms).
   - Graceful stop: the supervisor stops the producers first (they send, wait for the acks up to
     2 s and close their side), then gives the shared writer its own 10 s: it stops accepting, reads
