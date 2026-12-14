@@ -347,5 +347,3 @@ TableDataService table over a QuestDB table of any size. RAM holds only the live
 the late rows, and everything else is re-read from QuestDB on demand. The logic lives in
 `qdb_hybrid_core.py`, which is unit tested in `docker/cryptofeed/tests/unit/test_hybrid_core.py`. `test/e2e_live.py` checks it
 end to end against a live server.
-
-`data/deephaven/notebooks/lib/qdb_pubsub.py` is the simple variant: an append-only in-RAM log of everything pushed.

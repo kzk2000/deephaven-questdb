@@ -54,7 +54,7 @@ How to work:
 - Prefer durable work: write or edit a notebook, then run it, so the user keeps it. Notebook paths
   are relative to the notebooks folder; shared/ holds the main dashboards and live views; shared/examples/ holds alternative demos.
   shared/lib/ holds the platform's read-only helper modules
-  (importable by name: qdb_java, qdb_hybrid, qdb_pubsub, qdb, qdb_auth, ...). Every write keeps the
+  (importable by name: qdb_java, qdb_hybrid, qdb, qdb_auth, ...). Every write keeps the
   previous content as a version. A notebook open in the IDE keeps its old text until reopened (and
   would save it back on close): tell the user to reopen files you changed.
 - Look before you build: questdb_tables lists what the user may read (with columns),

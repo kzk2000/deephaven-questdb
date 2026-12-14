@@ -10,7 +10,7 @@ Run these from the Deephaven File Explorer:
 
 examples/ contains static snapshots and alternative trade-table demos:
   trades_static.py, orderbooks_static.py, trades_chart_simple.py,
-  trades_live_hybrid.py, trades_live_via_pubsub.py,
+  trades_live_hybrid.py,
   trades_live_via_questdb_wal.py, portal_publish_demo.py (portal publishing demo).
 
 lib/ contains support modules, not runnable notebooks. Existing Python imports

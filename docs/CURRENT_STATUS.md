@@ -75,8 +75,7 @@ unchanged and that directory is added to Python's import path.
 |---|---|
 | `qdb.get_trades`, `qdb.run_query` | Static Arrow results over QWP; optional PostgreSQL/ConnectorX fallback |
 | `qdb_java.push_table` | Applied-WAL push on :9010 decoded into Java chunks; bounded ring by default |
-| `qdb_push_table.push_table` | Python push into a Deephaven streaming table |
-| `qdb_pubsub.create_pubsub_table` | Append-only in-memory push log exposed through TableDataService |
+| `qdb_java.push_table(..., capacity=None)` | Append-only push table (replaces the retired Python `qdb_pubsub` / `qdb_push_table`) |
 | `qdb_hybrid.create_hybrid_table` | History pages from QuestDB plus an in-memory pushed tail and late rows |
 | `qdb_backend.create_live_table` | Polls a settled prefix of QuestDB storage and reads pages on demand |
 | `qdb_feed.feed_table`, `feed_query` | Polling feeds/state tables, used by dashboards over materialized views |
