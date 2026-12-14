@@ -24,7 +24,6 @@ class FeedsYaml(unittest.TestCase):
         for name in plan.legacy:
             self.assertIn(name, LEGACY_SCRIPTS)
             self.assertTrue(os.path.exists(os.path.join(ROOT, LEGACY_SCRIPTS[name])), name)
-        self.assertIn(plan.settings["books_writer"], ("shared", "per_worker"))
 
 
 class OrderbooksSwitch(unittest.TestCase):

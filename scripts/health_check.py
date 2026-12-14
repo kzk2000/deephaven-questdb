@@ -14,8 +14,8 @@ The :9010 probe needs the QuestDB SDK (QWP over WebSocket); without it the probe
 
 Checks: freshness per (table, venue) against `docker/cryptofeed/feeds.yaml` + the perps venues,
 `ingest_stats` counters (rejections / discarded / resent grew, loop lag), QuestDB WAL lag,
-suspended tables, materialized view status, write amplification of the tables the server
-timestamp / period refresh fixes keep at ~1, free disk and size of `data/questdb`.
+suspended tables, materialized view status, write amplification of the tables the shared
+writer's stamps / period refresh keep at ~1, free disk and size of `data/questdb`.
 """
 
 import argparse
@@ -64,9 +64,16 @@ DEFAULTS = {
     "data_gb": 10,  # a held CHECKPOINT grew 2 GB to 42 GB (CLAUDE.md)
     "pubsub_timeout_s": 8,
 }
-# perps_liquidity is left out on purpose: it is stamped with exchange time until the writer-stamp
-# change lands (p99 ~31,000); add it with `write_amp_tables` once its p99 is ~1.
-WRITE_AMP_TABLES = ["orderbooks", "bbo", "orderbooks_1s", "perps_trades_10s"]
+# the shared writer stamps trades, orderbooks, bbo and perps_liquidity from one clock (commits
+# append in order); the views stay watched for the period-refresh fix.
+WRITE_AMP_TABLES = [
+    "trades",
+    "orderbooks",
+    "bbo",
+    "perps_liquidity",
+    "orderbooks_1s",
+    "perps_trades_10s",
+]
 
 
 # ---- configuration -------------------------------------------------------------------------
@@ -337,7 +344,7 @@ def evaluate(snap, cfg, ages):
             if amp > limit:
                 problems.append(
                     f"write amp: {name} {q} {amp:.1f} (> {limit:g}), "
-                    "server-stamp / period-refresh regression?"
+                    "writer-stamp / period-refresh regression?"
                 )
 
     d = snap["disk"]

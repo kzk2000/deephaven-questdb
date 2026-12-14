@@ -1,9 +1,9 @@
-"""The shared QuestDB writer for `trades`, `orderbooks`, `bbo` and `perps_liquidity`
-(feeds.yaml `books_writer: shared`).
+"""The shared QuestDB writer for `trades`, `orderbooks`, `bbo` and `perps_liquidity`:
+the only ingest writer (the supervisor starts it before the workers).
 
-    python -m src.ingest.books_writer
+    python -m src.ingest.shared_writer
 
-Listens on a Unix socket (BOOKS_SOCKET), decodes the frames of src/ingest/books_channel.py
+Listens on a Unix socket (WRITER_SOCKET), decodes the frames of src/ingest/writer_channel.py
 and appends them to ONE QWP sender (store-and-forward spool, sender id `ingest-books`), so every
 producer's rows share the same flush and the same WAL commit. Reports its own rows/s,
 loop lag and rejections to `ingest_stats` as worker `<host>-books`, channels `orderbooks` / `bbo`.
@@ -17,7 +17,7 @@ only (seeded for all exchanges at start): a venue replay or a producer resend af
 connection is dropped before it gets a stamp (a second stamp would defeat the table's DEDUP).
 
 Delivery: a producer keeps a frame until it is acknowledged and sends the unacknowledged ones
-again, flagged as resends, after a lost connection (books_channel.py). The writer acknowledges
+again, flagged as resends, after a lost connection (writer_channel.py). The writer acknowledges
 (one u64 per connection: frames received so far on it) once the frames are durable against its
 own crash: after the flush that put them in the store-and-forward spool (QUESTDB_SF_DIR, the
 default in compose), or, without a spool, once QuestDB confirmed the flush's frame (QWP FSN).
@@ -34,7 +34,7 @@ Exactly once across a hard kill (SIGKILL of this process or the container, Quest
     applied, (3) seeds both guards from the tables. A predecessor's frames are then visible to
     the seed whether they were in QuestDB already or only in the spool.
 Graceful stop (SIGTERM, after the supervisor stopped the producers): stop accepting, read every
-connection to EOF (a producer closes its side when it exits), flush, exit; BOOKS_DRAIN_SECONDS
+connection to EOF (a producer closes its side when it exits), flush, exit; WRITER_DRAIN_SECONDS
 (default 8) bounds the wait for producers that are still connected.
 """
 
@@ -46,8 +46,8 @@ import struct
 import sys
 import time
 
-from src.ingest.books_channel import DEFAULT_SOCKET, FrameParser
 from src.ingest.stats import Stats
+from src.ingest.writer_channel import DEFAULT_SOCKET, FrameParser
 
 try:
     from src.questdb_writer import batch_too_large, ns_int
@@ -118,7 +118,7 @@ class ResendGuard:
             )  # newest first (a negative LIMIT is capped at 10,000 rows by QuestDB)
             got = (res or {}).get("dataset")
             if got is None:
-                print(f"[books-writer] could not seed {table} keys: {res}", flush=True)
+                print(f"[shared-writer] could not seed {table} keys: {res}", flush=True)
             for r in reversed(got or []):
                 self.add((kind, r[0], r[1], r[2]))
                 n += 1
@@ -190,7 +190,7 @@ class AckHub:
         try:
             acked = self.writer.acked_fsn()
         except Exception as e:
-            print(f"[books-writer] acked_fsn failed: {e}", flush=True)
+            print(f"[shared-writer] acked_fsn failed: {e}", flush=True)
             acked = None
         progressed = False
         while self._pending and acked is not None and acked >= self._pending[0][0]:
@@ -303,7 +303,7 @@ class Sink(asyncio.Protocol):
         for kind, f in frames:
             if kind == "bad":  # undecodable body, framing intact: skip it
                 self.applied += 1
-                print(f"[books-writer] bad frame skipped: {f}", flush=True)
+                print(f"[shared-writer] bad frame skipped: {f}", flush=True)
                 self.books.skipped += 1
                 continue
             try:
@@ -311,13 +311,13 @@ class Sink(asyncio.Protocol):
             except (ValueError, TypeError, KeyError) as e:
                 # this row can never be written (bad value): skip it, do not resend it forever
                 self.applied += 1
-                print(f"[books-writer] row skipped: {e}", flush=True)
+                print(f"[shared-writer] row skipped: {e}", flush=True)
                 self._stat(kind).skipped += 1
                 continue
             except Exception as e:
                 if batch_too_large(e) == "row":  # this row alone does not fit in a frame
                     self.applied += 1
-                    print(f"[books-writer] row skipped (too large): {e}", flush=True)
+                    print(f"[shared-writer] row skipped (too large): {e}", flush=True)
                     self._stat(kind).skipped += 1
                     continue
                 if batch_too_large(e) == "discarded":
@@ -325,7 +325,7 @@ class Sink(asyncio.Protocol):
                     # in QuestDB. No connection that contributed is acknowledged; all resend
                     n = self.hub.discard_unflushed(self.writer)
                     print(
-                        f"[books-writer] sender discarded {n} buffered rows ({e}); "
+                        f"[shared-writer] sender discarded {n} buffered rows ({e}); "
                         "their connections close unacknowledged and resend",
                         flush=True,
                     )
@@ -342,10 +342,10 @@ class Sink(asyncio.Protocol):
                 if n >= 3:
                     self.hub.failures.pop(sig, None)
                     self.applied += 1
-                    print(f"[books-writer] row skipped after {n} failures: {e}", flush=True)
+                    print(f"[shared-writer] row skipped after {n} failures: {e}", flush=True)
                     self._stat(kind).skipped += 1
                     continue
-                print(f"[books-writer] write failed, closing connection: {e}", flush=True)
+                print(f"[shared-writer] write failed, closing connection: {e}", flush=True)
                 failed = True
                 break
             self.applied += 1
@@ -357,13 +357,13 @@ class Sink(asyncio.Protocol):
             # acknowledges (after_flush -> hub.ack_all); if it raised, the rows may still be
             # only in the SDK buffer, so nothing is acknowledged and the producer resends
             if err is not None:
-                print(f"[books-writer] bad stream, closing connection: {err}", flush=True)
+                print(f"[shared-writer] bad stream, closing connection: {err}", flush=True)
             flush = getattr(self.writer, "flush", None)
             if flush is not None:
                 try:
                     flush()
                 except Exception as e:
-                    print(f"[books-writer] flush failed, nothing acknowledged: {e}", flush=True)
+                    print(f"[shared-writer] flush failed, nothing acknowledged: {e}", flush=True)
             if self.transport is not None:
                 self.transport.close()
 
@@ -471,7 +471,7 @@ async def amain(path):
         # were stopped first and close on exit); the flush below publishes all of it
         server.close()
         unlink_if_ours(path, ino)
-        await drain(hub, float(os.environ.get("BOOKS_DRAIN_SECONDS", 8)), name)
+        await drain(hub, float(os.environ.get("WRITER_DRAIN_SECONDS", 8)), name)
         for t in bg:
             t.cancel()
         writer.close()
@@ -488,11 +488,11 @@ def unlink_if_ours(path, ino):
         pass
 
 
-def prepare(writer, hub, name="books-writer", wait_s=None, tables=None):
+def prepare(writer, hub, name="shared-writer", wait_s=None, tables=None):
     """Start-up, before listening: spool confirmed, WAL applied, guards seeded. `wait_s`
-    (BOOKS_START_WAIT_SECONDS, default 60) bounds each wait; past it the writer starts anyway
+    (WRITER_START_WAIT_SECONDS, default 60) bounds each wait; past it the writer starts anyway
     and says so (a resend may then be stored twice, e.g. when QuestDB stays down)."""
-    wait_s = float(wait_s or os.environ.get("BOOKS_START_WAIT_SECONDS") or 60)
+    wait_s = float(wait_s or os.environ.get("WRITER_START_WAIT_SECONDS") or 60)
     tables = tables or (
         writer.trades_table, writer.orderbooks_table, writer.bbo_table, "perps_liquidity"
     )  # fmt: skip
@@ -544,7 +544,7 @@ def wait_wal_applied(execute_sql, tables, timeout, poll_s=0.1, stable_polls=2):
         time.sleep(poll_s)
 
 
-async def drain(hub, seconds, name="books-writer"):
+async def drain(hub, seconds, name="shared-writer"):
     """Wait until every connection has been read to EOF (or `seconds` passed)."""
     end = time.monotonic() + seconds
     while hub.sinks and time.monotonic() < end:
@@ -557,7 +557,7 @@ async def drain(hub, seconds, name="books-writer"):
 
 
 def main():
-    path = os.environ.get("BOOKS_SOCKET") or DEFAULT_SOCKET
+    path = os.environ.get("WRITER_SOCKET") or DEFAULT_SOCKET
     try:
         import uvloop
 

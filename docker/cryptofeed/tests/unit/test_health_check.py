@@ -125,10 +125,14 @@ def test_write_amp_p99_needs_samples():
 
 
 def test_write_amp_only_watched_tables():
-    s = snap(
-        tables=[{"table_name": "trades", "table_write_amp_p99": 3e5, "table_suspended": False}]
-    )
-    assert hc.evaluate(s, cfg(), AGES) == []
+    def amp(name):
+        return snap(
+            tables=[{"table_name": name, "table_write_amp_p99": 3e5, "table_suspended": False}]
+        )
+
+    assert hc.evaluate(amp("ingest_stats"), cfg(), AGES) == []
+    for name in ("trades", "perps_liquidity"):  # stamped by the shared writer: append-only
+        assert any("write amp" in x for x in hc.evaluate(amp(name), cfg(), AGES)), name
 
 
 def test_disk_and_pubsub():

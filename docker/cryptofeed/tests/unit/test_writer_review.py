@@ -1,5 +1,5 @@
-"""Review fixes of the shared ingest writer (books_writer.py / questdb_writer.py): no ack after a
-failed flush, poison detection that a failing sender cannot trigger, per_worker server stamps,
+"""Review fixes of the shared ingest writer (shared_writer.py / questdb_writer.py): no ack after a
+failed flush, poison detection that a failing sender cannot trigger,
 a stamp clock seeded above the stored rows, a per-kind resend guard, producer-side `rx-` ids, a
 discarded SDK buffer, adaptive flush without a loop, the socket unlink, ack coalescing and poll
 backoff, DeepBooks receipts, and wait_confirmed on a recovered spool."""
@@ -19,17 +19,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 from liquidity import DeepBooks  # noqa: E402
-from src.ingest import books_writer  # noqa: E402
-from src.ingest.books_channel import (  # noqa: E402
+from src.ingest import shared_writer  # noqa: E402
+from src.ingest.shared_writer import AckHub, ResendGuard, Sink, unlink_if_ours  # noqa: E402
+from src.ingest.stats import Stats  # noqa: E402
+from src.ingest.writer_channel import (  # noqa: E402
     decode,
     encode_bbo,
     encode_book,
     encode_trade,
     flag_resend,
 )
-from src.ingest.books_writer import AckHub, ResendGuard, Sink, unlink_if_ours  # noqa: E402
-from src.ingest.stats import Stats  # noqa: E402
-from src.ingest.supervisor import per_worker_env  # noqa: E402
 from src.questdb_writer import QuestDBWriter, batch_too_large, iso_to_ns, ns_int  # noqa: E402
 
 
@@ -92,10 +91,10 @@ class NoAckAfterFailedFlush(Base):
         s.data_received(bbo + bbo + bbo)
         self.assertEqual(s.applied, 2)
         self.assertEqual(c.out, ["closed"])  # no ack at all
-        # the producer (BooksClient) keeps every unacknowledged frame and resends all of them
-        from src.ingest.books_channel import BooksClient
+        # the producer (WriterClient) keeps every unacknowledged frame and resends all of them
+        from src.ingest.writer_channel import WriterClient
 
-        client = BooksClient(path="/nonexistent", max_bytes=10**6)
+        client = WriterClient(path="/nonexistent", max_bytes=10**6)
         client._q.extend([bbo, bbo, bbo])
         client._inflight = 3
         client._disconnect()
@@ -127,17 +126,6 @@ class Poison(Base):
             self.hub.note_failure(("trade", "X", "S", float(i)))
         self.assertEqual(len(self.hub.failures), AckHub.MAX_FAILURES)
         self.assertNotIn(("trade", "X", "S", 0.0), self.hub.failures)  # oldest evicted
-
-
-class PerWorkerStamps(unittest.TestCase):
-    """1.3: per_worker mode uses server stamps for orderbooks / bbo unless set explicitly."""
-
-    def test_default_is_server_stamps(self):
-        self.assertEqual(per_worker_env({})["QUESTDB_SERVER_TS"], "1")
-        self.assertEqual(per_worker_env({"QUESTDB_SERVER_TS": ""})["QUESTDB_SERVER_TS"], "1")
-
-    def test_an_explicit_value_wins(self):
-        self.assertEqual(per_worker_env({"QUESTDB_SERVER_TS": "0"})["QUESTDB_SERVER_TS"], "0")
 
 
 class SeedStamp(unittest.TestCase):
@@ -177,8 +165,8 @@ class SeedStamp(unittest.TestCase):
         w = mock.MagicMock(trades_table="trades", orderbooks_table="orderbooks", bbo_table="bbo")
         hub = AckHub()
         hub.guard.seed = lambda *a, **k: 0
-        with mock.patch.object(books_writer, "wait_wal_applied", lambda *a: True):
-            books_writer.prepare(w, hub, wait_s=1)
+        with mock.patch.object(shared_writer, "wait_wal_applied", lambda *a: True):
+            shared_writer.prepare(w, hub, wait_s=1)
         w.seed_stamp.assert_called_once_with(("trades", "orderbooks", "bbo", "perps_liquidity"))
 
 

@@ -476,8 +476,8 @@ def init_scale_tables(host, http_port):
             print(f"    ✅ {name}")
         else:
             print(f"    ⚠️  {name}: {result}")
-    # discarded: rows a producer discarded because the shared books writer was down too long
-    # resent: frames a producer sent again after a lost books-writer connection (possible
+    # discarded: rows a producer discarded because the shared shared writer was down too long
+    # resent: frames a producer sent again after a lost shared-writer connection (possible
     # duplicates in orderbooks / bbo)
     ensure_columns(host, http_port, "ingest_stats", (("discarded", "LONG"), ("resent", "LONG")))
     for table in ("trades", "orderbooks", "bbo"):

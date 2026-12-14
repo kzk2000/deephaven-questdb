@@ -11,10 +11,10 @@ import os
 import socket
 import sys
 
-from src.ingest.books_channel import route_books
 from src.ingest.config import Plan
 from src.ingest.handlers import BookConflator, QuoteHandler, TradeHandler
 from src.ingest.stats import Stats
+from src.ingest.writer_channel import route_rows
 
 
 def resolve_exchange(name):
@@ -81,16 +81,7 @@ async def amain(plan, index):
         auto_flush_interval_ms=plan.settings.get("flush_ms"),
         sender_id=f"ingest-w{index}",
     )
-    writer = route_books(
-        writer, label=f"w{index}"
-    )  # trades + orderbooks + bbo -> the shared writer
-    trade_venues = sorted(
-        {s.exchange.split(":")[-1].upper() for s in shards if s.channel == "trades"}
-    )
-    if trade_venues:
-        seeded = writer.seed_seen_trades(exchanges=trade_venues)
-        if seeded:
-            print(f"[{name}] seeded {seeded} recent trade ids", flush=True)
+    writer = route_rows(writer, label=f"w{index}")  # trades + orderbooks + bbo -> shared writer
     venues = ",".join(sorted({s.name for s in shards}))
     nsym = sum(len(s.symbols) for s in shards)
     stats = Stats(name, venues, nsym, writer, interval=plan.settings.get("stats_seconds", 10))

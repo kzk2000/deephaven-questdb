@@ -4,8 +4,6 @@
 # Health per worker: table ingest_stats / view ingest_health (notebooks/ingest_dashboard.py).
 defaults:
   workers: auto                    # processes for the feeds below; auto = CPUs - 1
-  books_writer: shared             # shared = orderbooks + bbo rows of every process through ONE
-                                   # writer process (fewer, larger WAL commits); per_worker = own sender each
   flush_ms: 50                     # client flush = one WAL commit per worker and table
   flush_mode: adaptive             # adaptive = a row after a quiet gap is sent at once, then at most one
                                    # flush per flush_ms; interval = the old fixed flush_ms timer

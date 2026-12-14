@@ -30,7 +30,7 @@ import time
 
 import numpy as np
 import questdb
-from questdb import Sender, ServerTimestamp, TimestampNanos
+from questdb import Sender, TimestampNanos
 
 try:  # run as a script (src/ on the path) or as src.questdb_writer from the ingest
     from rest_sql import rest_sql
@@ -48,7 +48,7 @@ def default_host():
 
 
 def ns_int(seconds):
-    """Epoch seconds -> integer nanoseconds, exactly as stored (books_writer's resend guard
+    """Epoch seconds -> integer nanoseconds, exactly as stored (shared_writer's resend guard
     compares receipt times read back from QuestDB with this)."""
     return int(seconds * 1_000_000_000)
 
@@ -97,7 +97,6 @@ def _rejection_handler(counter):
 
 
 DEFAULT_PROTOCOL = "ws"
-FALSE_VALUES = ("0", "false", "no", "off", "")
 # Short enough for near-real-time rows, long enough that a server outage of several seconds is
 # buffered and replayed instead of back-pressuring row() (10 ms stalled ~2.4 s in a 5 s outage,
 # 25 ms did not; 25 measured worse than 50 under host load). Compose and feeds.yaml set the same
@@ -132,7 +131,6 @@ class QuestDBWriter:
         auto_flush_interval_ms=None,
         sender_id=None,
         bbo_table="bbo",
-        server_timestamps=None,
         flush_mode=None,
     ):
         """
@@ -162,16 +160,11 @@ class QuestDBWriter:
             trades_table: Destination table for trades (default: 'trades')
             orderbooks_table: Destination table for orderbooks (default: 'orderbooks')
             bbo_table: Destination table for 1-level top-of-book rows (default: 'bbo')
-            server_timestamps: opt-in: let QuestDB assign the designated timestamp of orderbooks
-                and bbo rows (QWP ``at=ServerTimestamp``). Default False (env QUESTDB_SERVER_TS,
-                "1" = on): this writer stamps every row of trades, orderbooks and bbo itself
-                from one strictly increasing clock (``_stamp``: max(now_ns, previous + 1)), so
-                a single sender appends in timestamp order, as the server stamp did, and trades
-                (whose DEDUP keys include the timestamp) can use the same logic. The client's
-                receipt time is kept in ``receipt_timestamp`` on all three tables. Only the
-                rows of ONE process are ordered: with several writers (books_writer: per_worker)
-                their clocks interleave and commits are out of order again, so the supervisor
-                sets QUESTDB_SERVER_TS=1 in that mode unless it is set explicitly.
+            (Rows of trades, orderbooks, bbo and perps_liquidity are stamped by this writer from
+            one strictly increasing clock, ``_stamp``: max(now_ns, previous + 1), so a single
+            sender appends in timestamp order. The client's receipt time is kept in
+            ``receipt_timestamp``. Only the rows of ONE process are ordered, which is why the
+            shared writer process is the only ingest sender.)
         """
         host = host or default_host()
         protocol = protocol or os.environ.get("QUESTDB_PROTOCOL") or DEFAULT_PROTOCOL
@@ -194,9 +187,6 @@ class QuestDBWriter:
         self.trades_table = trades_table
         self.orderbooks_table = orderbooks_table
         self.bbo_table = bbo_table
-        if server_timestamps is None:
-            server_timestamps = os.environ.get("QUESTDB_SERVER_TS", "0").lower() not in FALSE_VALUES
-        self.server_timestamps = bool(server_timestamps)
         self._time_ns = time.time_ns  # replaced in tests
         self._last_stamp = 0
         # unique suffix for trades that arrive without an id (see write_trade)
@@ -217,7 +207,7 @@ class QuestDBWriter:
         self._flush_armed = False
         self._clock = time.monotonic  # replaced in tests
         self._last_flush = float("-inf")
-        # called (no arguments) after an explicit flush: the books writer acknowledges to its
+        # called (no arguments) after an explicit flush: the shared writer acknowledges to its
         # producers the rows that are now in the sender
         self.after_flush = None
 
@@ -243,7 +233,7 @@ class QuestDBWriter:
         # True: a flushed row is in the on-disk spool, i.e. survives a crash of this process
         self.spooled = bool(spool and protocol in ("ws", "wss"))
         # QWP frame sequence number of the newest flush (None: nothing published yet); the
-        # books writer acknowledges producer frames against it when there is no spool
+        # shared writer acknowledges producer frames against it when there is no spool
         self.last_fsn = None
         if spool and protocol in ("ws", "wss"):
             sid = sender_id or os.environ.get("QUESTDB_SENDER_ID") or "writer"
@@ -428,7 +418,7 @@ class QuestDBWriter:
         lost connection; every row gets a fresh designated timestamp, so a replay would be a
         new row to the table's DEDUP and is recognised here by (exchange, symbol, id)."""
         if trade_id is None or trade_id == "":
-            # the shared writer's producers assign this id themselves (books_channel.encode_trade),
+            # the shared writer's producers assign this id themselves (writer_channel.encode_trade),
             # so a resend of such a trade carries the same id and is recognised
             return f"rx-{self._time_ns()}-{next(self._synthetic_ids)}", None
         trade_id = str(trade_id)
@@ -557,13 +547,6 @@ class QuestDBWriter:
     # Orderbook Method (using SDK with 2D numpy arrays)
     # =========================================================================
 
-    def _book_timestamp(self, receipt):
-        """`at` for an orderbooks / bbo row: this writer's strictly increasing stamp, or (opt-in)
-        the server's arrival time."""
-        if self.server_timestamps:
-            return ServerTimestamp
-        return TimestampNanos(self._stamp())
-
     def write_bbo(
         self,
         exchange,
@@ -576,8 +559,8 @@ class QuestDBWriter:
         receipt_timestamp,
     ):
         """One 1-level top-of-book row into the bbo table (spot `quotes` channel and venues whose
-        full book updates rarely, e.g. Hyperliquid). Designated timestamp: server-assigned unless
-        server_timestamps is off; the receipt time goes to receipt_timestamp. Sizes in base coin,
+        full book updates rarely, e.g. Hyperliquid). Designated timestamp: this writer's stamp; the
+        receipt time goes to receipt_timestamp. Sizes in base coin,
         None = NULL; timestamps are epoch seconds."""
         receipt = receipt_timestamp or timestamp or time.time()
         columns = {
@@ -595,7 +578,7 @@ class QuestDBWriter:
             self.bbo_table,
             symbols={"exchange": exchange, "symbol": symbol},
             columns=columns,
-            at=self._book_timestamp(receipt),
+            at=TimestampNanos(self._stamp()),
         )
         self._arm_flush()
 
@@ -644,7 +627,7 @@ class QuestDBWriter:
             self.orderbooks_table,
             symbols={"exchange": exchange, "symbol": symbol},
             columns=columns,
-            at=self._book_timestamp(receipt),
+            at=TimestampNanos(self._stamp()),
         )
         self._arm_flush()
         return True
@@ -684,13 +667,13 @@ class QuestDBWriter:
             traceback.print_exc()
             return False
 
-    def seed_seen_trades(self, hours=6, limit=None, exchanges=None, per_key=SEEN_PER_KEY):
+    def seed_seen_trades(self, hours=6, limit=None, per_key=SEEN_PER_KEY):
         """Load the ids of recent trades from QuestDB so replays after a restart are dropped
         (query and logging in trade_seed.py). Best effort: a failure only means a replay may be
         stored twice. Returns the number of ids loaded."""
         try:
             limit = int(limit or self._seen_capacity)
-            result = self.execute_sql(seed_query(hours, limit, exchanges, per_key))
+            result = self.execute_sql(seed_query(hours, limit, per_key))
             rows = (result or {}).get("dataset") or []
             for row in reversed(rows):  # oldest first: eviction drops the oldest
                 self._seen_trades[(row[0], row[1], str(row[2]))] = None
@@ -760,7 +743,7 @@ class QuestDBWriter:
             return False
 
     def write_liquidity_row(self, table, symbols, columns, exchange_timestamp, receipt_timestamp):
-        """write_liquidity without the catch (the books writer handles sender errors)."""
+        """write_liquidity without the catch (the shared writer handles sender errors)."""
         cols = {
             k: (v.item() if hasattr(v, "item") else v) for k, v in columns.items() if v is not None
         }

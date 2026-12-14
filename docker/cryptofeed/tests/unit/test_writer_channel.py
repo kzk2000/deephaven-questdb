@@ -1,4 +1,4 @@
-"""The books channel (src/ingest/books_channel.py, books_writer.py): encoding, the producer's
+"""The writer channel (src/ingest/writer_channel.py, shared_writer.py): encoding, the producer's
 buffering while the shared writer is down, delivery over a real Unix socket, routing."""
 
 import asyncio
@@ -14,19 +14,19 @@ import numpy as np
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
-from src.ingest.books_channel import (  # noqa: E402
-    BooksClient,
+from src.ingest.config import build_plan  # noqa: E402
+from src.ingest.shared_writer import AckHub, Sink, drain  # noqa: E402
+from src.ingest.stats import Stats  # noqa: E402
+from src.ingest.supervisor import shared_writer_env  # noqa: E402
+from src.ingest.writer_channel import (  # noqa: E402
     FrameParser,
     RoutedWriter,
+    WriterClient,
     decode,
     encode_bbo,
     encode_book,
-    route_books,
+    route_rows,
 )
-from src.ingest.books_writer import AckHub, Sink, drain  # noqa: E402
-from src.ingest.config import build_plan  # noqa: E402
-from src.ingest.stats import Stats  # noqa: E402
-from src.ingest.supervisor import books_writer_env  # noqa: E402
 
 
 def levels(n, base=100.0):
@@ -134,14 +134,14 @@ class SinkErrors(unittest.TestCase):
 class StatsSurfaceResent(unittest.TestCase):
     def test_report_writes_discarded_and_resent(self):
         q = FakeQuestDB()
-        q.books_client = NS(dropped=3, resent=7)
+        q.channel = NS(dropped=3, resent=7)
         st = Stats("w", "all", 0, q)
         st.channel("books")
         st.report(10.0)
         cols = q.rows[0][1]["columns"]
         self.assertEqual((cols["discarded"], cols["resent"]), (3, 7))
 
-    def test_report_without_books_client_writes_none(self):
+    def test_report_without_client_writes_none(self):
         q = FakeQuestDB()
         st = Stats("w", "all", 0, q)
         st.channel("trades")
@@ -151,12 +151,12 @@ class StatsSurfaceResent(unittest.TestCase):
 
 
 class SupervisorSettings(unittest.TestCase):
-    def test_books_writer_gets_the_plans_flush_and_stats_settings(self):
+    def test_shared_writer_gets_the_plans_flush_and_stats_settings(self):
         cfg = {
             "defaults": {"flush_ms": 20, "stats_seconds": 3},
             "venues": [{"exchange": "KRAKEN", "symbols": ["BTC-USD"], "trades": True}],
         }
-        env = books_writer_env(build_plan(cfg).settings)
+        env = shared_writer_env(build_plan(cfg).settings)
         self.assertEqual((env["QUESTDB_AUTO_FLUSH_MS"], env["STATS_SECONDS"]), ("20", "3.0"))
         self.assertIn("PATH", env)  # the rest of the environment is inherited
 
@@ -171,19 +171,21 @@ class Plan(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_plan(cfg)
 
-    def test_books_writer_setting(self):
+    def test_books_writer_key_is_retired(self):
         cfg = {"venues": [{"exchange": "KRAKEN", "symbols": ["BTC-USD"], "trades": True}]}
-        self.assertEqual(build_plan(cfg).settings["books_writer"], "shared")
-        cfg["defaults"] = {"books_writer": "Shared"}
-        self.assertEqual(build_plan(cfg).settings["books_writer"], "shared")
-        cfg["defaults"] = {"books_writer": "nope"}
-        with self.assertRaises(ValueError):
+        self.assertNotIn("books_writer", build_plan(cfg).settings)
+        cfg["defaults"] = {"books_writer": "Shared"}  # the only value that ever meant this
+        build_plan(cfg)
+        cfg["defaults"] = {"books_writer": "per_worker"}
+        with self.assertRaisesRegex(ValueError, "retired"):
             build_plan(cfg)
 
-    def test_route_books_only_when_enabled(self):
+    def test_route_rows_always_wraps(self):
         w = object()
-        os.environ.pop("BOOKS_SOCKET", None)
-        self.assertIs(route_books(w), w)
+        os.environ.pop("WRITER_SOCKET", None)
+        routed = route_rows(w, label="t")
+        self.assertIsInstance(routed, RoutedWriter)
+        routed.channel.close(drain_s=0)
 
 
 class OverSocket(unittest.IsolatedAsyncioTestCase):
@@ -218,7 +220,7 @@ class OverSocket(unittest.IsolatedAsyncioTestCase):
     async def test_rows_arrive_in_order(self):
         q = FakeQuestDB()
         server = await self.serve(q)
-        c = BooksClient(self.path, label="t")
+        c = WriterClient(self.path, label="t")
         for i in range(200):
             c.send_book("X", f"S{i}", levels(20), levels(20), float(i), 0.5)
             c.send_bbo("X", "S", 1.0, 1.0, 2.0, 1.0, None, float(i))
@@ -230,7 +232,7 @@ class OverSocket(unittest.IsolatedAsyncioTestCase):
         server.close()
 
     async def test_buffers_while_writer_is_down_then_replays_in_order(self):
-        c = BooksClient(self.path, label="t", retry_s=0.01)
+        c = WriterClient(self.path, label="t", retry_s=0.01)
         for i in range(50):  # no server yet
             c.send_book("X", f"S{i}", levels(20), levels(20), float(i))
         self.assertEqual((c.sent, c.backlog, c.dropped), (0, 50, 0))
@@ -245,7 +247,7 @@ class OverSocket(unittest.IsolatedAsyncioTestCase):
     async def test_writer_restart_keeps_every_row(self):
         q1, q2 = FakeQuestDB(), FakeQuestDB()
         server = await self.serve(q1)
-        c = BooksClient(self.path, label="t", retry_s=0.01)
+        c = WriterClient(self.path, label="t", retry_s=0.01)
         for i in range(20):
             c.send_book("X", f"S{i}", levels(20), levels(20), float(i))
         await self.until(lambda: len(q1.books) == 20 and c.backlog == 0)
@@ -265,7 +267,7 @@ class OverSocket(unittest.IsolatedAsyncioTestCase):
 
     async def test_backlog_is_bounded_and_drops_are_counted(self):
         one = len(encode_book("X", "S00", levels(20), levels(20), 0.0))
-        c = BooksClient(self.path, max_bytes=one * 10 + 1, label="t")
+        c = WriterClient(self.path, max_bytes=one * 10 + 1, label="t")
         for i in range(25):
             c.send_book("X", f"S{i:02d}", levels(20), levels(20), float(i))
         self.assertEqual((c.backlog, c.dropped), (10, 15))
@@ -281,7 +283,7 @@ class OverSocket(unittest.IsolatedAsyncioTestCase):
     async def test_close_drains_to_a_live_writer(self):
         q = FakeQuestDB()
         server = await self.serve(q)
-        c = BooksClient(self.path, label="t")
+        c = WriterClient(self.path, label="t")
         for i in range(30):
             c.send_bbo("X", "S", 1.0, 1.0, 2.0, 1.0, None, float(i))
         # close() blocks the loop: run it in a thread so the writer (same loop) can answer
@@ -294,7 +296,7 @@ class OverSocket(unittest.IsolatedAsyncioTestCase):
     async def test_rows_are_not_acked_before_the_flush(self):
         q = FakeQuestDB()
         server = await self.serve(q, ack_every=0)  # nothing flushes
-        c = BooksClient(self.path, label="t")
+        c = WriterClient(self.path, label="t")
         for i in range(30):
             c.send_bbo("X", "S", 1.0, 1.0, 2.0, 1.0, None, float(i))
         await self.until(lambda: len(q.bbos) == 30)
@@ -309,7 +311,7 @@ class OverSocket(unittest.IsolatedAsyncioTestCase):
     async def test_writer_killed_with_unread_and_unflushed_rows_loses_nothing(self):
         """The audit's probe: frames sit in the kernel buffer (or in the sender, unflushed) of a
         writer that dies. Nothing was acknowledged, so the next writer gets them all."""
-        c = BooksClient(self.path, label="t", retry_s=0.01, max_bytes=10**9)
+        c = WriterClient(self.path, label="t", retry_s=0.01, max_bytes=10**9)
         # a writer that accepts, never reads, and dies
         dead = socket.socket(socket.AF_UNIX)
         dead.bind(self.path)
@@ -336,7 +338,7 @@ class OverSocket(unittest.IsolatedAsyncioTestCase):
     async def test_crash_after_flush_before_ack_resends_at_most_the_unacked_rows(self):
         q1, q2 = FakeQuestDB(), FakeQuestDB()
         server = await self.serve(q1, ack_every=0)
-        c = BooksClient(self.path, label="t", retry_s=0.01)
+        c = WriterClient(self.path, label="t", retry_s=0.01)
         for i in range(10):
             c.send_bbo("X", f"A{i}", 1.0, 1.0, 2.0, 1.0, None, float(i))
         await self.until(lambda: len(q1.bbos) == 10)
@@ -365,7 +367,7 @@ class OverSocket(unittest.IsolatedAsyncioTestCase):
     async def test_graceful_stop_drains_every_connection_to_eof(self):
         q = FakeQuestDB()
         server = await self.serve(q, ack_every=0)
-        clients = [BooksClient(self.path, label=f"t{i}") for i in range(3)]
+        clients = [WriterClient(self.path, label=f"t{i}") for i in range(3)]
         for k, c in enumerate(clients):
             for i in range(100):
                 c.send_bbo("X", f"C{k}", 1.0, 1.0, 2.0, 1.0, None, float(i))
@@ -385,7 +387,7 @@ class OverSocket(unittest.IsolatedAsyncioTestCase):
     async def test_drain_gives_up_after_its_deadline(self):
         q = FakeQuestDB()
         server = await self.serve(q)
-        c = BooksClient(self.path, label="t")
+        c = WriterClient(self.path, label="t")
         c.send_bbo("X", "S", 1.0, 1.0, 2.0, 1.0, None, 1.0)
         await self.until(lambda: len(q.bbos) == 1)
         server.close()

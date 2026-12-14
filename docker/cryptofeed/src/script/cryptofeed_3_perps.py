@@ -40,8 +40,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 import liquidity
 import perps
-from ingest.books_channel import route_books
 from ingest.config import orderbooks_enabled
+from ingest.writer_channel import route_rows
 from perps_feeds import (
     aggregated_feed_class,
     bbo_callback,
@@ -94,7 +94,7 @@ def probe(venue):
 
 def restart_cleanly(grace=10.0):
     """Stop this process the way the supervisor does (SIGTERM: the feed handler stops, then
-    `main` closes the writer, which delivers the books channel backlog and the QuestDB buffer)
+    `main` closes the writer, which delivers the writer channel backlog and the QuestDB buffer)
     instead of os._exit, which discarded both. If that has not finished after `grace` seconds,
     exit anyway. The supervisor restarts the process."""
     os.kill(os.getpid(), signal.SIGTERM)
@@ -128,10 +128,7 @@ def main():
     books_on = orderbooks_enabled()
     if not books_on:
         print("[perps] INGEST_ORDERBOOKS=0: orderbooks rows are not written (liquidity still is)")
-    writer = route_books(QuestDBWriter(), label="perps")
-    # only this process's venues (stored exchange names equal the upper-cased venue keys)
-    seeded = writer.seed_seen_trades(exchanges=[n.upper() for n in names])
-    print(f"[perps] seeded {seeded} recent trade ids")
+    writer = route_rows(QuestDBWriter(), label="perps")
 
     handler = FeedHandler()
     enabled, skipped = {}, {}

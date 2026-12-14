@@ -1,4 +1,4 @@
-"""Exactly-once across a hard kill of the shared writer (books_writer.py): resend flag, the
+"""Exactly-once across a hard kill of the shared writer (shared_writer.py): resend flag, the
 orderbooks / bbo / perps_liquidity resend guard and its seed, start-up order (spool confirmed,
 WAL applied, then seed), acknowledgement after QuestDB's confirmation without a spool, the
 perps_liquidity frame, DEDUP keys of the book tables."""
@@ -18,20 +18,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 import init_questdb_tables as init  # noqa: E402
 from liquidity import DeepBooks  # noqa: E402
-from src.ingest import books_writer  # noqa: E402
-from src.ingest.books_channel import (  # noqa: E402
+from src.ingest import shared_writer  # noqa: E402
+from src.ingest.shared_writer import AckHub, ResendGuard, Sink, prepare, wait_wal_applied  # noqa: E402
+from src.ingest.stats import Stats  # noqa: E402
+from src.ingest.writer_channel import (  # noqa: E402
     FLAG_RESEND,
     LIQUIDITY_COLUMNS,
-    BooksClient,
     RoutedWriter,
+    WriterClient,
     decode,
     encode_bbo,
     encode_book,
     encode_liquidity,
     flag_resend,
 )
-from src.ingest.books_writer import AckHub, ResendGuard, Sink, prepare, wait_wal_applied  # noqa: E402
-from src.ingest.stats import Stats  # noqa: E402
 from src.questdb_writer import QuestDBWriter, ns_int  # noqa: E402
 
 
@@ -63,7 +63,7 @@ class ResendFlag(unittest.TestCase):
     def test_lost_connection_flags_the_sent_frames_only(self):
         """The frames the writer may have stored are flagged; the half-sent and the unsent ones
         cannot have been stored and are not."""
-        c = BooksClient(path="/nonexistent", max_bytes=10**6)
+        c = WriterClient(path="/nonexistent", max_bytes=10**6)
         frames = [encode_bbo("X", f"S{i}", 1.0, 1.0, 2.0, 1.0, None, 1.0) for i in range(4)]
         c._q.extend(frames)
         c._inflight, c._off = 2, 3
@@ -171,7 +171,7 @@ class StartUp(unittest.TestCase):
         hub = AckHub()
         hub.guard.seed = lambda *a, **k: calls.append("seed_books") or 0
         with mock.patch.object(
-            books_writer, "wait_wal_applied", lambda *a: calls.append("wal") or True
+            shared_writer, "wait_wal_applied", lambda *a: calls.append("wal") or True
         ):
             prepare(w, hub, wait_s=1)
         self.assertEqual(calls, ["confirm", "wal", "seed_trades", "seed_books"])
