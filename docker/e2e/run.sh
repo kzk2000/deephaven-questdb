@@ -1,0 +1,57 @@
+#!/bin/bash
+# Phase-2 driver of the disposable end-to-end stack (project `e2e`, ports 39000/39009/39010/39812/39100).
+# NEVER touches the live containers. Steps run one at a time, each waits until the 1-min load is < LOAD_MAX.
+#   docker/e2e/run.sh <step>...     steps: prepare build up plugin notebooks exact health backup resilience switch speed down all
+# Env: E2E_DIR (/tmp/e2e) LOAD_MAX (10) RES (results dir, $E2E_DIR/res)
+set -uo pipefail
+cd "$(dirname "$0")/../.." || exit 1
+E2E_DIR=${E2E_DIR:-/tmp/e2e}; LOAD_MAX=${LOAD_MAX:-10}; RES=${RES:-$E2E_DIR/res}; export E2E_DIR
+DC=(docker compose -p e2e -f docker-compose.yml -f docker/e2e/docker-compose.e2e.yml)
+Q=http://127.0.0.1:39000; PS=127.0.0.1:39010; mkdir -p "$RES"
+PY=(uv run --no-project --with questdb==6.1.0 --with pyarrow==26.0.0 --with pandas python)
+gate() { while [ "$(awk '{print int($1)}' /proc/loadavg)" -ge "$LOAD_MAX" ]; do echo "load high, waiting"; sleep 30; done; }
+run() { n=$1; shift; gate; echo "== $n"; nice -n 15 "$@" > "$RES/$n.log" 2>&1; rc=$?; echo "$n rc=$rc" | tee -a "$RES/summary"; }
+q() { curl -sG "$Q/exec" --data-urlencode "query=$1"; }
+
+prepare() {  # copies of everything the stack would write to; a feeds file sized to the cpus cap
+  mkdir -p "$E2E_DIR/data/questdb" "$E2E_DIR/data"; rm -rf "$E2E_DIR/data/deephaven"
+  cp -r data/deephaven "$E2E_DIR/data/deephaven"
+  sed 's/workers: auto.*/workers: 2/' docker/cryptofeed/feeds.yaml > "$E2E_DIR/feeds.e2e.yaml"
+}
+build() { gate; nice -n 15 "${DC[@]}" build; }               # ~10-15 min, 3 cores: deephaven pip + plugin, cryptofeed pip, questdb jar only
+up() { "${DC[@]}" up -d; for _ in $(seq 60); do q "select 1" | grep -q dataset && break; sleep 5; done; sleep 60; }
+down() { "${DC[@]}" down -v; }
+
+plugin() {  # every plugin / script test, against the e2e QuestDB (QDB_HTTP / QDB_PUBSUB: never :9000)
+  export QDB_HTTP=$Q QDB_PUBSUB=$PS QDB_CONTAINER=e2e-questdb QUESTDB_TEST_HOST=127.0.0.1 QUESTDB_TEST_PORT=39000
+  T=docker/questdb/plugin/test
+  run pytest_int_sim uvx --with numpy==2.5.3 --with questdb==6.1.0 --with pyarrow==26.0.0 --with PyYAML==6.0.3 pytest@9.1.1 docker/cryptofeed/tests/integration docker/cryptofeed/tests/simulation -q
+  run pubsub_checks "${PY[@]}" $T/pubsub_checks.py
+  run e2e_live "${PY[@]}" $T/e2e_live.py 60
+  run hub_multiwal "${PY[@]}" $T/hub_multiwal.py 20 8 100        # needs QDB_ILP_PORT=39009
+  run snapshot_race "${PY[@]}" $T/snapshot_race.py 300000
+  run snapshot_limit "${PY[@]}" $T/snapshot_limit.py             # 3M rows, ~3 min; IDLE_MILLIS=5000 is set by up() env below
+  run storage_policy env QDB_URL=$Q bash docker/questdb/questdb-patches/test/storage_policy.sh   # needs STORAGE_POLICY_CHECK_INTERVAL=5000 (e2e env)
+  run dh_resume "${PY[@]}" --with pydeephaven==43.1.0 docker/deephaven/plugin/test/resume.py     # DH :39100, see its docstring env
+  # separate disposable servers (own ports, not the e2e project): ACL (acl_checks.py header recipe on 39600/39610)
+  #   and cold tier (tier/build-runtime.sh, tier/e2e.py, tier/stress.py: 3 nodes + rclone S3, ~10 min, ~4 cores)
+  run acl_checks bash docker/e2e/acl.sh
+  run tier_e2e bash -c 'cd docker/questdb/plugin/test/tier && ./build-runtime.sh && python3 e2e.py'
+  run tds_core bash docker/deephaven/plugin/tds/test.sh           # integration branch / after java-tds merge only
+  run unit_misc bash -c 'python3 -m unittest discover -s tests/ops; python3 -m unittest discover -s docker/portal/test'
+}
+notebooks() { run notebooks "${PY[@]}" --with pydeephaven==43.1.0 docker/e2e/run_notebooks.py --port 39100; }
+exact() {  # TDS + push exactness vs QuestDB: verify.py needs the test app of plugin/test (run_dh.sh JVM) -> disposable
+  # Deephaven; here: live tables of trades/orderbooks over 10 min, final tables compared to QuestDB (qdb_backend + qdb_java + qdb_pubsub + hybrid)
+  run exact "${PY[@]}" --with pydeephaven==43.1.0 docker/e2e/exactness.py --port 39100 --minutes 10
+}
+health() { run health "${PY[@]}" scripts/health_check.py --url $Q --pubsub; }  # also --set to check freshness fails when cryptofeed is stopped
+backup() {  # CHECKPOINT backup of the e2e data dir, then scripts/restore_drill.sh (own ports 39000 -> set DRILL_PORT_BASE=39200)
+  run backup bash -c "q() { curl -sG $Q/exec --data-urlencode \"query=\$1\"; }; q 'CHECKPOINT CREATE' >/dev/null; sudo tar -C $E2E_DIR/data/questdb -cf $E2E_DIR/backup.tar . ; q 'CHECKPOINT RELEASE'"
+  run restore_drill env DRILL_PORT_BASE=39200 QDB_IMAGE=e2e-questdb:test scripts/restore_drill.sh "$E2E_DIR/backup.tar"
+}
+resilience() { run resilience bash docker/e2e/resilience.sh; }  # kill cryptofeed / books writer / restart questdb: counts, no duplicate trades
+switch() { run switch bash docker/e2e/switch.sh; }              # INGEST_ORDERBOOKS=0 and BOOKS_WRITER=per_worker end to end
+speed() { run speed bash docker/e2e/crossarb_speed.sh; }       # see PLAN.md section "crossarb speed"
+all() { prepare; build; up; plugin; notebooks; exact; health; backup; resilience; switch; speed; down; }
+for s in "$@"; do "$s"; done
