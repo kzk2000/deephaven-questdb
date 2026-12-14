@@ -131,9 +131,20 @@ final class QdbClients {
     }
 
     Histogram histogram(String table, long lo, long hi, long bucket) throws IOException {
+        return histogram(table, lo, hi, bucket, null);
+    }
+
+    /**
+     * @param where null, or a symbol filter ({@code "sym" IN ('a','b')}): needs a plugin whose HISTOGRAM accepts
+     *     {@code ... BUCKET <w> WHERE <symbol col> IN (...)}; an older plugin answers with its usage message
+     *     ({@link #isUnsupported})
+     */
+    Histogram histogram(String table, long lo, long hi, long bucket, String where) throws IOException {
         List<long[]> rows = new ArrayList<>();
         long[] txn = {-1};
-        queryPubsub("HISTOGRAM " + table + " FROM " + lo + " TO " + hi + " BUCKET " + bucket, b -> {
+        String q = "HISTOGRAM " + table + " FROM " + lo + " TO " + hi + " BUCKET " + bucket
+                + (where == null ? "" : " WHERE " + where);
+        queryPubsub(q, b -> {
             int cb = -1, cn = -1, cs = -1;
             for (int c = 0; c < b.getColumnCount(); c++) {
                 switch (b.getColumnName(c)) {
@@ -161,5 +172,27 @@ final class QdbClients {
             n[i] = rows.get(i)[1];
         }
         return new Histogram(s, n, txn[0]);
+    }
+
+    /** the plugin did not understand the statement (an older plugin: no HISTOGRAM WHERE / no PROGRESS) */
+    static boolean isUnsupported(Throwable e) {
+        for (Throwable t = e; t != null; t = t.getCause()) {
+            String m = String.valueOf(t.getMessage());
+            if (m.contains("usage:") || m.contains("only accepts")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** (long, long) rows of a two-column query (bucket counts over SQL) */
+    long[][] pairs(String sql) throws IOException {
+        List<long[]> rows = new ArrayList<>();
+        query(sql, b -> {
+            for (int r = 0; r < b.getRowCount(); r++) {
+                rows.add(new long[]{b.getLongValue(0, r), b.getLongValue(1, r)});
+            }
+        });
+        return rows.toArray(new long[0][]);
     }
 }

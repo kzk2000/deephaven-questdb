@@ -62,6 +62,69 @@ final class Cells {
         }
     }
 
+    private static long mix(long v) {
+        v ^= v >>> 33;
+        v *= 0xFF51AFD7ED558CCDL;
+        v ^= v >>> 33;
+        v *= 0xC4CEB9FE1A85EC53L;
+        return v ^ (v >>> 33);
+    }
+
+    private static long bits(double[] a) {
+        long h = 0x84222325CBF29CE4L ^ a.length;
+        for (double d : a) {
+            h = (h ^ Double.doubleToLongBits(d)) * 0x100000001B3L;
+        }
+        return mix(h);
+    }
+
+    /** 64-bit hash of a cell (strings and arrays by content, null distinct from every value of the type) */
+    static long hash64(WritableChunk<Values> c, int i) {
+        switch (c.getChunkType()) {
+            case Byte:
+                return mix(c.asByteChunk().get(i));
+            case Char:
+                return mix(c.asCharChunk().get(i));
+            case Short:
+                return mix(c.asShortChunk().get(i));
+            case Int:
+                return mix(c.asIntChunk().get(i));
+            case Long:
+                return mix(c.asLongChunk().get(i));
+            case Float:
+                return mix(Float.floatToIntBits(c.asFloatChunk().get(i)));
+            case Double:
+                return mix(Double.doubleToLongBits(c.asDoubleChunk().get(i)));
+            default: {
+                Object o = c.asObjectChunk().get(i);
+                if (o == null) {
+                    return 0x6A09E667F3BCC909L;
+                }
+                if (o instanceof String s) {
+                    long h = 0xCBF29CE484222325L ^ s.length();
+                    for (int k = 0; k < s.length(); k++) {
+                        h = (h ^ s.charAt(k)) * 0x100000001B3L;
+                    }
+                    return mix(h);
+                }
+                if (o instanceof java.time.Instant t) {
+                    return mix(t.getEpochSecond() * 1_000_000_000L + t.getNano());
+                }
+                if (o instanceof double[] a) {
+                    return bits(a);
+                }
+                if (o instanceof double[][] a) {
+                    long h = 0x3C6EF372FE94F82BL ^ a.length;
+                    for (double[] row : a) {
+                        h = (h ^ (row == null ? 0 : bits(row))) * 0x100000001B3L;
+                    }
+                    return mix(h);
+                }
+                return mix(o.hashCode());
+            }
+        }
+    }
+
     static Object box(WritableChunk<Values> c, int i) {
         switch (c.getChunkType()) {
             case Byte:

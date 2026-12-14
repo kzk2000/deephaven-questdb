@@ -58,6 +58,11 @@ final class ChunkBatch implements RowBatch {
     }
 
     @Override
+    public long keyHash(int i) {
+        return layout.keyHash(chunks, base + i);
+    }
+
+    @Override
     public RowBatch slice(int off, int len) {
         return new ChunkBatch(layout, chunks, ts, op, seq, base + off, len);
     }

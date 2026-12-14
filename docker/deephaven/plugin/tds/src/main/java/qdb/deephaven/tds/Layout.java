@@ -21,6 +21,9 @@ final class Layout {
     final TableDefinition definition;
     final int tsCol;
     final int[] keyCols;
+    /** columns hashed for the {@link KeyStore}: the DEDUP upsert keys, else every scalar column */
+    final int[] hashCols;
+    final boolean hasUpsertKeys;
     final Map<String, Integer> index = new HashMap<>();
     final RowOrder order;
     final String[] names;
@@ -50,6 +53,14 @@ final class Layout {
         // key identity: DEDUP keys when the table has them, otherwise every column
         List<String> keys = schema.upsertKeys.isEmpty() ? List.of(names) : schema.upsertKeys;
         this.keyCols = keys.stream().mapToInt(index::get).toArray();
+        this.hasUpsertKeys = !schema.upsertKeys.isEmpty();
+        List<String> hashed = new ArrayList<>();
+        for (String n : names) {
+            if (hasUpsertKeys ? schema.upsertKeys.contains(n) : !schema.arrayDims.containsKey(n)) {
+                hashed.add(n);
+            }
+        }
+        this.hashCols = hashed.stream().mapToInt(index::get).toArray();
         this.order = (a, i, b, j) -> {
             ChunkBatch x = (ChunkBatch) a, y = (ChunkBatch) b;
             for (int c : ord) {
@@ -60,6 +71,36 @@ final class Layout {
             }
             return 0;
         };
+    }
+
+    /**
+     * 64-bit key hash of row {@code r}: {@code chunks} is indexed by layout column and only {@link #hashCols} are
+     * read (the history key load fills just those). The same cells give the same hash on the stream and query
+     * paths (both decode through the same {@code QwpColumns} converters).
+     */
+    long keyHash(WritableChunk<Values>[] chunks, int r) {
+        long h = 0x9E3779B97F4A7C15L;
+        for (int c : hashCols) {
+            h = (h ^ Cells.hash64(chunks[c], r)) * 0xFF51AFD7ED558CCDL;
+            h ^= h >>> 29;
+        }
+        return h;
+    }
+
+    /** chunks of {@code n} rows for the {@link #hashCols} only (others null), indexed by layout column */
+    @SuppressWarnings("unchecked")
+    WritableChunk<Values>[] newKeyChunks(int n) {
+        List<ColumnDefinition<?>> defs = new ArrayList<>();
+        for (int c : hashCols) {
+            defs.add(definition.getColumns().get(c));
+        }
+        WritableChunk<Values>[] sub = io.deephaven.stream.StreamChunkUtils.makeChunksForDefinition(TableDefinition.of(defs), n);
+        WritableChunk<Values>[] out = new WritableChunk[names.length];
+        for (int k = 0; k < hashCols.length; k++) {
+            sub[k].setSize(n);
+            out[hashCols[k]] = sub[k];
+        }
+        return out;
     }
 
     WritableChunk<Values>[] newChunks(int n) {

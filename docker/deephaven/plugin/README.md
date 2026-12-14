@@ -139,7 +139,19 @@ dump files, default `/tmp`; the Groovy app reads it as `-Dqdb.work`, and `-Dqdb.
 select the subscription). To verify a disposable pair: mount `test/app.d` as the application dir and a host
 directory as `-Dqdb.work`, run `trades_ingest.py` with `QDB_HTTP` set, then `QDB_HTTP=... QDB_WORK=... python verify.py`.
 
-## Java TableDataService (`qdb-deephaven-tds.jar`, phase 0 spike)
+## Java TableDataService (`qdb-deephaven-tds.jar`, phase 1)
+
+Phase 1 (plan and status: [docs/plans/java-tds.md](../../../docs/plans/java-tds.md)):
+
+- Python: `qdb_java.tds_table(t, history_seconds=600, settle_ms=None, symbols=None, progress=True,
+  key_horizon_seconds=21600, ...)`. `.stats()` returns a dict.
+- `symbols=` filters the stream, the history counts, the key load and the pages.
+- Late upserts are decided by an in-RAM key store (`KeyStore`, about 11 bytes per row over 6 h). Older ones
+  fail the table with a resync error.
+- A settle safety net raises the settle when rows keep arriving late.
+- PROGRESS markers end cold-read waits. Push tables opt in with `-Dqdb.progress=true`.
+
+Phase 0 notes:
 
 `QuestDbTds.live(host, 9000, 9010, table, opts)` (Python: `qdb_java.tds_table`): history below the start
 watermark is counted once with `HISTOGRAM` (pinned to one txn) and paged from QuestDB with range queries; rows

@@ -17,6 +17,7 @@ import io.deephaven.stream.StreamToBlinkTableAdapter;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import qdb.deephaven.common.ArrivalLatency;
+import qdb.deephaven.common.ProgressMarkers;
 import qdb.deephaven.common.PushStream;
 import qdb.deephaven.common.QwpColumns;
 import qdb.deephaven.common.ResumeDedup;
@@ -43,6 +44,12 @@ import java.util.concurrent.atomic.AtomicLong;
  * Authentication: every (re)connect sends {@code Authorization: Bearer <token>}, read fresh from
  * {@link QdbToken#get()} -- so a token file the portal rewrites before expiry keeps long-lived
  * subscriptions alive across reconnects.
+ * <p>
+ * PROGRESS markers (opt-in, {@code -Dqdb.progress=true} or {@link #start(String, int, String, String, long,
+ * String, boolean)}): {@code SUBSCRIBE ... PROGRESS}; marker rows ({@code qdb_op = 4}, every table column NULL)
+ * are dropped before the table, the resume dedup and the SINCE bookkeeping, their txn is {@link #caughtUpTxn},
+ * and (being batches) they keep the stall watchdog quiet on a quiet or filtered table. An older plugin that
+ * rejects PROGRESS is retried without it.
  */
 public final class QuestDbSubscription implements StreamPublisher, AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(QuestDbSubscription.class);
@@ -52,6 +59,10 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
     private final String table;
     private final String initialQuery;
     private final String where; // "" or " WHERE <symbol column> IN (...)": kept on every resubscribe
+    private final boolean progress;
+    /** highest PROGRESS marker txn: every row of transactions up to it was delivered (-1 = none yet) */
+    public volatile long caughtUpTxn = -1;
+    public final AtomicLong markers = new AtomicLong();
     private final long minRefreshNanos;
     private final UpdateGraph updateGraph;
     private final PushStream stream;
@@ -82,8 +93,9 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
     private final ArrivalLatency arrival = new ArrivalLatency();
 
     private QuestDbSubscription(String host, int port, String table, String initialQuery, String where,
-            long overlapMicros, long minRefreshNanos, UpdateGraph updateGraph) {
+            boolean progress, long overlapMicros, long minRefreshNanos, UpdateGraph updateGraph) {
         this.where = where;
+        this.progress = progress;
         this.table = table;
         this.initialQuery = initialQuery;
         this.dedup = new ResumeDedup(overlapMicros);
@@ -128,7 +140,8 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
     private String resumeQuery() {
         synchronized (dedup) {
             long since = dedup.beginResume();
-            return since == Long.MIN_VALUE ? null : "SUBSCRIBE " + table + " SINCE " + since + where;
+            return since == Long.MIN_VALUE ? null : "SUBSCRIBE " + table + " SINCE " + since + where
+                    + (progress ? ProgressMarkers.clause(0) : "");
         }
     }
 
@@ -153,15 +166,31 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
      */
     public static QuestDbSubscription start(String host, int port, String table, String snapshot,
             long minRefreshMillis, String where) throws InterruptedException {
+        return start(host, port, table, snapshot, minRefreshMillis, where, Boolean.getBoolean("qdb.progress"));
+    }
+
+    /** @param progress ask for PROGRESS markers (falls back to none when the plugin does not know them) */
+    public static QuestDbSubscription start(String host, int port, String table, String snapshot,
+            long minRefreshMillis, String where, boolean progress) throws InterruptedException {
         String w = where == null || where.isBlank() ? "" : " WHERE " + where.trim();
         String q = "SUBSCRIBE " + table;
         if (snapshot != null && !snapshot.isEmpty()) {
             q += snapshot.regionMatches(true, 0, "SINCE", 0, 5) ? " " + snapshot : " SNAPSHOT " + snapshot;
         }
-        q += w;
-        QuestDbSubscription s = new QuestDbSubscription(host, port, table, q, w, 5_000_000L,
+        q += w + (progress ? ProgressMarkers.clause(0) : "");
+        QuestDbSubscription s = new QuestDbSubscription(host, port, table, q, w, progress, 5_000_000L,
                 TimeUnit.MILLISECONDS.toNanos(minRefreshMillis), ExecutionContext.getContext().getUpdateGraph());
-        s.stream.start();
+        try {
+            s.stream.start();
+        } catch (IllegalStateException e) {
+            String m = String.valueOf(e.getMessage()) + " " + (e.getCause() == null ? "" : e.getCause().getMessage());
+            if (progress && (m.contains("usage:") || m.contains("only accepts"))) {
+                log.warn().append("questdb pub/sub plugin has no PROGRESS marker; subscribing to ").append(table)
+                        .append(" without").endl();
+                return start(host, port, table, snapshot, minRefreshMillis, where, false);
+            }
+            throw e;
+        }
         s.adapter = new StreamToBlinkTableAdapter(s.definition, s, s.updateGraph, "questdb-" + table,
                 Map.of(), true);
         return s;
@@ -221,15 +250,30 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
         if (n == 0) {
             return;
         }
+        // PROGRESS markers: every table column of a marker row is NULL, so split them off before anything reads one
+        int[] data = null;
+        if (progress && opCol >= 0 && seqCol >= 0) {
+            long[] mk = {-1};
+            data = ProgressMarkers.dataRows(n, r -> b.getByteValue(bc(opCol), r), r -> b.getLongValue(bc(seqCol), r), mk);
+            if (mk[0] >= 0) {
+                markers.incrementAndGet();
+                if (mk[0] > caughtUpTxn) {
+                    caughtUpTxn = mk[0];
+                }
+            }
+            if (data != null && data.length == 0) {
+                return;
+            }
+        }
         final StreamConsumer cons = awaitConsumer();
         if (cons == null) {
             return;
         }
-        int[] keep = null; // rows to deliver; null = all (resume filtering only right after a reconnect)
-        int kept = n;
+        int[] keep = data; // rows to deliver; null = all (resume filtering only right after a reconnect)
+        int kept = data == null ? n : data.length;
         synchronized (dedup) {
             if (dedup.active()) {
-                keep = dropResent(b, n);
+                keep = dropResent(b, data, kept);
                 kept = keep.length;
             }
             if (tsCol >= 0) {
@@ -285,11 +329,12 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
     }
 
     /** the rows of a resumed stream's snapshot that were not delivered before (see {@link ResumeDedup}) */
-    private int[] dropResent(QwpColumnBatch b, int n) {
+    private int[] dropResent(QwpColumnBatch b, int[] rows, int n) {
         final int[] keep = new int[n];
         int kept = 0;
         boolean snapshotSeen = false;
-        for (int r = 0; r < n; r++) {
+        for (int i = 0; i < n; i++) {
+            final int r = rows == null ? i : rows[i];
             boolean snap = opCol >= 0 && b.getByteValue(bc(opCol), r) == OP_SNAPSHOT;
             snapshotSeen |= snap;
             if (snap && dedup.seen(rowHash(b, r))) {
@@ -301,7 +346,7 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
         if (!snapshotSeen) {
             dedup.finish();
         }
-        return kept == n ? keep : java.util.Arrays.copyOf(keep, kept);
+        return java.util.Arrays.copyOf(keep, kept);
     }
 
     private void recordArrival(QwpColumnBatch b, int[] keep, int kept) {
@@ -393,6 +438,7 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
     @Override
     public String toString() {
         return "QuestDbSubscription{" + table + ", rows=" + rows + ", batches=" + batches + ", resubscribes="
-                + resubscribes + ", skippedOnResume=" + skippedOnResume + "}";
+                + resubscribes + ", skippedOnResume=" + skippedOnResume
+                + (progress ? ", markers=" + markers + ", caughtUpTxn=" + caughtUpTxn : "") + "}";
     }
 }
