@@ -15,14 +15,16 @@ import io.deephaven.stream.StreamConsumer;
 import io.deephaven.stream.StreamPublisher;
 import io.deephaven.stream.StreamToBlinkTableAdapter;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
-import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
-import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
+import qdb.deephaven.common.ArrivalLatency;
+import qdb.deephaven.common.ProgressMarkers;
+import qdb.deephaven.common.PushStream;
+import qdb.deephaven.common.QwpColumns;
+import qdb.deephaven.common.ResumeDedup;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -42,26 +44,29 @@ import java.util.concurrent.atomic.AtomicLong;
  * Authentication: every (re)connect sends {@code Authorization: Bearer <token>}, read fresh from
  * {@link QdbToken#get()} -- so a token file the portal rewrites before expiry keeps long-lived
  * subscriptions alive across reconnects.
+ * <p>
+ * PROGRESS markers (opt-in, {@code -Dqdb.progress=true} or {@link #start(String, int, String, String, long,
+ * String, boolean)}): {@code SUBSCRIBE ... PROGRESS}; marker rows ({@code qdb_op = 4}, every table column NULL)
+ * are dropped before the table, the resume dedup and the SINCE bookkeeping, their txn is {@link #caughtUpTxn},
+ * and (being batches) they keep the stall watchdog quiet on a quiet or filtered table. An older plugin that
+ * rejects PROGRESS is retried without it.
  */
 public final class QuestDbSubscription implements StreamPublisher, AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(QuestDbSubscription.class);
     private static final int CHUNK = ArrayBackedColumnSource.BLOCK_SIZE;
     private static final byte OP_SNAPSHOT = 3;
 
-    private final String host;
-    private final int port;
     private final String table;
     private final String initialQuery;
     private final String where; // "" or " WHERE <symbol column> IN (...)": kept on every resubscribe
+    private final boolean progress;
+    /** highest PROGRESS marker txn: every row of transactions up to it was delivered (-1 = none yet) */
+    public volatile long caughtUpTxn = -1;
+    public final AtomicLong markers = new AtomicLong();
     private final long minRefreshNanos;
     private final UpdateGraph updateGraph;
-    private final Thread thread;
-    private final Thread watchdog;
-    private final CountDownLatch schemaReady = new CountDownLatch(1);
+    private final PushStream stream;
     private volatile boolean closed;
-    private volatile Runnable onClose;
-    private volatile QwpQueryClient client;
-    private volatile Throwable startFailure;
     private int[] colMap;   // our column index -> batch column index; null = identical layout
     private volatile boolean verifyShape = true; // check the next batch's shape (first batch of each connection)
 
@@ -75,77 +80,83 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
 
     private final ResumeDedup dedup; // guarded by its own monitor
 
-    // stats
+    // stats (shared with the push stream)
     public final AtomicLong rows = new AtomicLong();
-    public final AtomicLong batches = new AtomicLong();
-    public final AtomicLong resubscribes = new AtomicLong();
+    public final AtomicLong batches;
+    public final AtomicLong resubscribes;
     public final AtomicLong skippedOnResume = new AtomicLong();
-    /** streams cancelled because nothing arrived for {@link #stallMillis} (hub stuck, half-open socket) */
-    public final AtomicLong stalls = new AtomicLong();
+    /** streams cancelled because nothing arrived for the stall time (hub stuck, half-open socket) */
+    public final AtomicLong stalls;
     /** the last stream end or connect failure (null after a batch arrives again) */
     public volatile String lastProblem;
-    private volatile long lastActivityNanos = System.nanoTime();
-    private volatile long lastBatchNanos = System.nanoTime();
-    private final long stallMillis = Long.getLong("qdb.stall.seconds", 30L) * 1000L;
-    private volatile int failures;
     private long lastRefresh;
     private final ArrivalLatency arrival = new ArrivalLatency();
 
     private QuestDbSubscription(String host, int port, String table, String initialQuery, String where,
-            long overlapMicros, long minRefreshNanos, UpdateGraph updateGraph) {
+            boolean progress, long overlapMicros, long minRefreshNanos, UpdateGraph updateGraph) {
         this.where = where;
-        this.host = host;
-        this.port = port;
+        this.progress = progress;
         this.table = table;
         this.initialQuery = initialQuery;
         this.dedup = new ResumeDedup(overlapMicros);
         this.minRefreshNanos = minRefreshNanos;
         this.updateGraph = updateGraph;
-        this.thread = new Thread(this::run, "questdb-sub-" + table);
-        this.thread.setDaemon(true);
-        this.watchdog = new Thread(this::watchdog, "questdb-sub-watchdog-" + table);
-        this.watchdog.setDaemon(true);
+        this.stream = new PushStream(host, port, table, initialQuery, this::resumeQuery, new PushStream.Handler() {
+            @Override
+            public void onProblem(String problem) {
+                lastProblem = problem;
+            }
+
+            @Override
+            public void onTableRecreated() {
+                // the table we resumed from no longer exists: forget the resume position and take the
+                // original snapshot spec again. blink then shows the new table; ring / appendOnly keep
+                // the rows of the old one (a Deephaven table cannot be cleared from here).
+                synchronized (dedup) {
+                    dedup.reset();
+                }
+                caughtUpTxn = -1; // a txn of the old table means nothing for the new one
+                log.warn().append("questdb table ").append(table).append(" was dropped or recreated: resubscribing with ")
+                        .append(initialQuery).endl();
+                lastProblem = "table recreated: resubscribed with the original snapshot (ring / appendOnly tables"
+                        + " still hold rows of the old table; close and recreate them)";
+            }
+
+            @Override
+            public void onFatal(String message) {
+                // a dropped / retyped column: the subscription is closed for good (the stream logged one ERROR);
+                // re-create the table (QuestDb.blink / ring / appendOnly again) after fixing the source
+                lastProblem = message;
+                closed = true;
+            }
+
+            @Override
+            public void onConnected() {
+                verifyShape = true; // every (re)subscribe checks the schema on its first batch
+            }
+
+            @Override
+            public void onBatch(QwpColumnBatch b) {
+                onPush(b);
+            }
+        });
+        this.batches = stream.batches;
+        this.resubscribes = stream.resubscribes;
+        this.stalls = stream.stalls;
+    }
+
+    /** resume: re-send from shortly before the newest row we have, drop what we have; null = from the start */
+    private String resumeQuery() {
+        synchronized (dedup) {
+            long since = dedup.beginResume();
+            return since == Long.MIN_VALUE ? null : "SUBSCRIBE " + table + " SINCE " + since + where
+                    + (progress ? ProgressMarkers.clause(0) : "");
+        }
     }
 
     /** Milliseconds since the last pushed batch (any batch, also an empty one). */
     public long millisSinceLastBatch() {
-        return (System.nanoTime() - lastBatchNanos) / 1_000_000L;
-    }
-
-    /**
-     * Cancels a stream that has been silent for {@link #stallMillis}: the server stalled, the hub
-     * is stuck or the socket is half open. The run loop then resubscribes (SINCE + dedup). Tables
-     * that are legitimately quiet reconnect at that interval too, which is cheap and exact.
-     */
-    private void watchdog() {
-        while (!closed) {
-            sleepQuietly(Math.max(1000, Math.min(5000, stallMillis / 4)));
-            QwpQueryClient c = client;
-            if (closed || c == null || stallMillis <= 0) {
-                continue;
-            }
-            long silent = (System.nanoTime() - lastActivityNanos) / 1_000_000L;
-            if (silent > stallMillis) {
-                stalls.incrementAndGet();
-                lastProblem = "no data for " + silent + " ms";
-                log.warn().append("questdb subscription to ").append(table).append(" silent for ").append(silent)
-                        .append(" ms; reconnecting").endl();
-                lastActivityNanos = System.nanoTime(); // one cancel per stall
-                abort(c);
-            }
-        }
-    }
-
-    /** ends a stream from outside its thread; the run loop notices and reconnects (or exits when closed) */
-    private static void abort(QwpQueryClient c) {
-        try {
-            c.cancel();
-        } catch (Throwable ignored) {
-        }
-        try {
-            c.close();
-        } catch (Throwable ignored) {
-        }
+        return stream.millisSinceLastBatch();
     }
 
     /**
@@ -164,23 +175,30 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
      */
     public static QuestDbSubscription start(String host, int port, String table, String snapshot,
             long minRefreshMillis, String where) throws InterruptedException {
+        return start(host, port, table, snapshot, minRefreshMillis, where, Boolean.getBoolean("qdb.progress"));
+    }
+
+    /** @param progress ask for PROGRESS markers (falls back to none when the plugin does not know them) */
+    public static QuestDbSubscription start(String host, int port, String table, String snapshot,
+            long minRefreshMillis, String where, boolean progress) throws InterruptedException {
         String w = where == null || where.isBlank() ? "" : " WHERE " + where.trim();
         String q = "SUBSCRIBE " + table;
         if (snapshot != null && !snapshot.isEmpty()) {
             q += snapshot.regionMatches(true, 0, "SINCE", 0, 5) ? " " + snapshot : " SNAPSHOT " + snapshot;
         }
-        q += w;
-        QuestDbSubscription s = new QuestDbSubscription(host, port, table, q, w, 5_000_000L,
+        q += w + (progress ? ProgressMarkers.clause(0) : "");
+        QuestDbSubscription s = new QuestDbSubscription(host, port, table, q, w, progress, 5_000_000L,
                 TimeUnit.MILLISECONDS.toNanos(minRefreshMillis), ExecutionContext.getContext().getUpdateGraph());
-        s.thread.start();
-        s.watchdog.start();
-        if (!s.schemaReady.await(30, TimeUnit.SECONDS)) {
-            s.close();
-            throw new IllegalStateException("no schema from " + host + ":" + port + " for " + table);
-        }
-        if (s.startFailure != null) {
-            s.close();
-            throw new IllegalStateException("subscribe failed: " + s.startFailure.getMessage(), s.startFailure);
+        try {
+            s.stream.start();
+        } catch (IllegalStateException e) {
+            String m = String.valueOf(e.getMessage()) + " " + (e.getCause() == null ? "" : e.getCause().getMessage());
+            if (progress && (m.contains("usage:") || m.contains("only accepts"))) {
+                log.warn().append("questdb pub/sub plugin has no PROGRESS marker; subscribing to ").append(table)
+                        .append(" without").endl();
+                return start(host, port, table, snapshot, minRefreshMillis, where, false);
+            }
+            throw e;
         }
         s.adapter = new StreamToBlinkTableAdapter(s.definition, s, s.updateGraph, "questdb-" + table,
                 Map.of(), true);
@@ -214,118 +232,21 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
     }
 
     public boolean isClosed() {
-        return closed;
+        return closed || stream.isClosed();
     }
 
     /** runs once when this subscription closes (the registry in {@link QuestDb} removes it) */
     void onClose(Runnable r) {
-        onClose = r;
-        if (closed) {
-            r.run();
-        }
+        stream.onClose(r);
     }
 
     @Override
     public void close() {
         closed = true;
-        Runnable r = onClose;
-        if (r != null) {
-            onClose = null;
-            r.run();
-        }
-        watchdog.interrupt();
-        QwpQueryClient c = client;
-        if (c != null) {
-            abort(c);
-        }
-        thread.interrupt();
+        stream.close();
     }
 
     // ---- stream thread --------------------------------------------------------------------
-
-    private void run() {
-        String query = initialQuery;
-        while (!closed) {
-            try (QwpQueryClient c = QwpQueryClient.newPlainText(host, port)) {
-                client = c;
-                String token = QdbToken.get();
-                if (token != null) {
-                    c.withBearerToken(token);
-                }
-                c.connect();
-                verifyShape = true; // every (re)subscribe checks the schema on its first batch
-                lastActivityNanos = System.nanoTime();
-                final String q = query;
-                final Throwable[] failure = new Throwable[1];
-                c.execute(q, new QwpColumnBatchHandler() {
-                    @Override
-                    public void onBatch(QwpColumnBatch b) {
-                        lastActivityNanos = lastBatchNanos = System.nanoTime();
-                        lastProblem = null;
-                        failures = 0;
-                        try {
-                            onPush(b);
-                        } catch (Throwable t) {
-                            failure[0] = t;
-                            throw t;
-                        }
-                    }
-
-                    @Override
-                    public void onEnd(long totalRows) {
-                    }
-
-                    @Override
-                    public void onError(byte status, String message) {
-                        failure[0] = new IllegalStateException("QuestDB: " + message);
-                    }
-                });
-                if (failure[0] != null && definition == null) {
-                    startFailure = failure[0];
-                    schemaReady.countDown();
-                    return;
-                }
-                if (!closed) {
-                    lastProblem = failure[0] == null ? "stream closed" : String.valueOf(failure[0].getMessage());
-                    log.warn().append("questdb subscription ended for ").append(table).append(": ")
-                            .append(lastProblem).endl();
-                }
-            } catch (Throwable t) {
-                if (closed) {
-                    return;
-                }
-                boolean authFailed = String.valueOf(t.getMessage()).contains("401");
-                if (definition == null && schemaReady.getCount() > 0 && (authFailed || resubscribes.get() > 20)) {
-                    if (authFailed) {
-                        t = new IllegalStateException("QuestDB rejected the credentials (set QDB_TOKEN or QDB_TOKEN_FILE)", t);
-                    }
-                    startFailure = t;
-                    schemaReady.countDown();
-                    return;
-                }
-                lastProblem = String.valueOf(t);
-                log.warn().append("questdb subscription error for ").append(table).append(": ").append(t).endl();
-            } finally {
-                client = null;
-            }
-            if (closed) {
-                return;
-            }
-            resubscribes.incrementAndGet();
-            final int n = ++failures;
-            if (n >= 10 && (n & (n - 1)) == 0) { // 16, 32, ...: still failing, say so loudly
-                log.error().append("questdb subscription to ").append(table).append(" cannot resume after ")
-                        .append(n).append(" attempts (last: ").append(lastProblem).append("); still retrying").endl();
-            }
-            sleepQuietly(Math.min(10_000L, 1000L << Math.min(3, n - 1))); // 1, 2, 4, 8, 8 ... s
-            lastActivityNanos = System.nanoTime();
-            synchronized (dedup) {
-                // resume: re-send from shortly before the newest row we have, drop what we have
-                long since = dedup.beginResume();
-                query = since == Long.MIN_VALUE ? initialQuery : "SUBSCRIBE " + table + " SINCE " + since + where;
-            }
-        }
-    }
 
     private void onPush(QwpColumnBatch b) {
         if (definition == null) {
@@ -335,19 +256,33 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
         }
         verifyShape = false;
         final int n = b.getRowCount();
-        batches.incrementAndGet();
         if (n == 0) {
             return;
+        }
+        // PROGRESS markers: every table column of a marker row is NULL, so split them off before anything reads one
+        int[] data = null;
+        if (progress && opCol >= 0 && seqCol >= 0) {
+            long[] mk = {-1};
+            data = ProgressMarkers.dataRows(n, r -> b.getByteValue(bc(opCol), r), r -> b.getLongValue(bc(seqCol), r), mk);
+            if (mk[0] >= 0) {
+                markers.incrementAndGet();
+                if (mk[0] > caughtUpTxn) {
+                    caughtUpTxn = mk[0];
+                }
+            }
+            if (data != null && data.length == 0) {
+                return;
+            }
         }
         final StreamConsumer cons = awaitConsumer();
         if (cons == null) {
             return;
         }
-        int[] keep = null; // rows to deliver; null = all (resume filtering only right after a reconnect)
-        int kept = n;
+        int[] keep = data; // rows to deliver; null = all (resume filtering only right after a reconnect)
+        int kept = data == null ? n : data.length;
         synchronized (dedup) {
             if (dedup.active()) {
-                keep = dropResent(b, n);
+                keep = dropResent(b, data, kept);
                 kept = keep.length;
             }
             if (tsCol >= 0) {
@@ -385,7 +320,7 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
                 seqCol = i;
             }
         }
-        schemaReady.countDown();
+        stream.markReady();
     }
 
     /**
@@ -398,16 +333,18 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
         colMap = QwpColumns.map(cols, QwpColumns.of(b));
         if (colMap == QwpColumns.INCOMPATIBLE) {
             colMap = null;
-            throw new IllegalStateException("schema of " + table + " changed (a column was dropped or retyped); recreate the table");
+            throw new qdb.deephaven.common.FatalStreamException("schema of " + table
+                    + " changed (a column was dropped or retyped): re-create the table");
         }
     }
 
     /** the rows of a resumed stream's snapshot that were not delivered before (see {@link ResumeDedup}) */
-    private int[] dropResent(QwpColumnBatch b, int n) {
+    private int[] dropResent(QwpColumnBatch b, int[] rows, int n) {
         final int[] keep = new int[n];
         int kept = 0;
         boolean snapshotSeen = false;
-        for (int r = 0; r < n; r++) {
+        for (int i = 0; i < n; i++) {
+            final int r = rows == null ? i : rows[i];
             boolean snap = opCol >= 0 && b.getByteValue(bc(opCol), r) == OP_SNAPSHOT;
             snapshotSeen |= snap;
             if (snap && dedup.seen(rowHash(b, r))) {
@@ -419,7 +356,7 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
         if (!snapshotSeen) {
             dedup.finish();
         }
-        return kept == n ? keep : java.util.Arrays.copyOf(keep, kept);
+        return java.util.Arrays.copyOf(keep, kept);
     }
 
     private void recordArrival(QwpColumnBatch b, int[] keep, int kept) {
@@ -500,14 +437,6 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
         dedup.expire();
     }
 
-    private static void sleepQuietly(long ms) {
-        try {
-            Thread.sleep(ms);
-        } catch (InterruptedException ignored) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
     public String arrivalReport() {
         return arrival.report();
     }
@@ -519,6 +448,7 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
     @Override
     public String toString() {
         return "QuestDbSubscription{" + table + ", rows=" + rows + ", batches=" + batches + ", resubscribes="
-                + resubscribes + ", skippedOnResume=" + skippedOnResume + "}";
+                + resubscribes + ", skippedOnResume=" + skippedOnResume
+                + (progress ? ", markers=" + markers + ", caughtUpTxn=" + caughtUpTxn : "") + "}";
     }
 }

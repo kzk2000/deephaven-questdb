@@ -1,4 +1,4 @@
-# Live trades pushed from QuestDB into Deephaven, ingested in Java (qdb-deephaven plugin).
+# Live trades pushed from QuestDB into Deephaven, ingested in Java (qdb-deephaven-push plugin).
 #
 # QuestDB applies a commit -> the qdb.pubsub plugin pushes it (QWP) -> the Java plugin writes it
 # straight into Deephaven chunks and requests an immediate update cycle. Measured end to end

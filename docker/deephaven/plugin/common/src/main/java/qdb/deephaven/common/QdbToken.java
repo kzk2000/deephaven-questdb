@@ -1,4 +1,4 @@
-package qdb.deephaven;
+package qdb.deephaven.common;
 
 import io.deephaven.internal.log.LoggerFactory;
 import io.deephaven.io.logger.Logger;
@@ -8,7 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 /** Where the bearer token for QuestDB comes from (access control, see the plugin README). */
-final class QdbToken {
+public final class QdbToken {
     private static final Logger log = LoggerFactory.getLogger(QdbToken.class);
 
     private QdbToken() {
@@ -19,7 +19,7 @@ final class QdbToken {
      * {@code QDB_TOKEN_FILE} (re-read on every call, so a file refreshed before expiry keeps long-lived
      * subscriptions going), else {@code qdb.token} / {@code QDB_TOKEN}.
      */
-    static String get() {
+    public static String get() {
         String file = prop("qdb.token.file", "QDB_TOKEN_FILE");
         if (file != null) {
             try {

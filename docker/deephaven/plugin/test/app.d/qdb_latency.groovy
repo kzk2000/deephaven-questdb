@@ -1,5 +1,5 @@
 import qdb.deephaven.QuestDb
-import qdb.deephaven.LatencyProbe
+import qdb.deephaven.common.LatencyProbe
 
 def host = System.getProperty("qdb.host", "localhost")
 def table = System.getProperty("qdb.table", "trades_dh")

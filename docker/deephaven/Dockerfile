@@ -1,5 +1,5 @@
-# Deephaven server + the qdb-deephaven plugin (QuestDB push subscriptions as ticking tables),
-# compiled from plugin/src against the Deephaven jars inside the base image and QuestDB's
+# Deephaven server + the qdb-deephaven plugin jars (common, push, tds: QuestDB push subscriptions as
+# ticking tables), compiled from plugin/{common,push,tds} against the Deephaven jars inside the base image and QuestDB's
 # Java client from Maven Central.
 #
 # Upgrade Deephaven: bump DEEPHAVEN_IMAGE; QuestDB client: bump QDB_CLIENT_VERSION; then
@@ -23,10 +23,18 @@ ARG QDB_CLIENT_SHA256
 # official build: bundles native libs for every platform
 ADD --checksum=sha256:${QDB_CLIENT_SHA256} https://repo1.maven.org/maven2/org/questdb/questdb-client/${QDB_CLIENT_VERSION}/questdb-client-${QDB_CLIENT_VERSION}.jar /qdb/questdb-client.jar
 COPY --from=deephaven /dhlib /dhlib
-COPY plugin/src /src
+COPY plugin/common /src/common
+COPY plugin/push /src/push
+COPY plugin/tds /src/tds
+# one jar per function, in dependency order: push and tds depend on common, not on each other
 # hadolint ignore=SC2046
-RUN javac --release 25 -nowarn -cp "/dhlib/*:/qdb/questdb-client.jar" -d /classes $(find /src/main/java -name '*.java') \
- && jar --create --file /qdb/qdb-deephaven.jar -C /classes .
+RUN set -e; mkdir /classes; CP="/dhlib/*:/qdb/questdb-client.jar"; \
+    for m in common push tds; do \
+      [ -d /src/$m/src/main/java ] || continue; \
+      javac --release 25 -nowarn -cp "$CP" -d /classes/$m $(find /src/$m/src/main/java -name '*.java'); \
+      jar --create --file /qdb/qdb-deephaven-$m.jar -C /classes/$m .; \
+      if [ $m = common ]; then CP="$CP:/qdb/qdb-deephaven-common.jar"; fi; \
+    done
 
 FROM ${DEEPHAVEN_IMAGE}
 ENV PYTHONDONTWRITEBYTECODE=1
@@ -51,5 +59,5 @@ RUN pip install --no-cache-dir -c /tmp/constraints.txt \
 COPY ./config/deephaven.prop /opt/deephaven/config/deephaven.prop
 
 # QuestDB push subscriptions ingested in Java (qdb_java.py): the plugin plus QuestDB's Java client
-COPY --from=build /qdb/qdb-deephaven.jar /qdb/questdb-client.jar /opt/qdb/
-ENV EXTRA_CLASSPATH=/opt/qdb/qdb-deephaven.jar:/opt/qdb/questdb-client.jar
+COPY --from=build /qdb/qdb-deephaven-common.jar /qdb/qdb-deephaven-push.jar /qdb/qdb-deephaven-tds.jar /qdb/questdb-client.jar /opt/qdb/
+ENV EXTRA_CLASSPATH=/opt/qdb/qdb-deephaven-common.jar:/opt/qdb/qdb-deephaven-push.jar:/opt/qdb/qdb-deephaven-tds.jar:/opt/qdb/questdb-client.jar

@@ -1,4 +1,4 @@
-package qdb.deephaven;
+package qdb.deephaven.common;
 
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 
@@ -10,7 +10,7 @@ import java.util.ArrayDeque;
  * filtered. Not thread safe: the subscription synchronizes on this object, because the stream
  * thread both fills it and (between connections) arms it.
  */
-final class ResumeDedup {
+public final class ResumeDedup {
     private final long overlapMicros;
     private long ticksPerMicro = 1; // 1 for TIMESTAMP (us), 1000 for TIMESTAMP_NS
     private long maxTs = Long.MIN_VALUE; // raw wire ticks
@@ -18,30 +18,38 @@ final class ResumeDedup {
     private final Long2IntOpenHashMap recentCount = new Long2IntOpenHashMap();
     private boolean active;
 
-    ResumeDedup(long overlapMicros) {
+    public ResumeDedup(long overlapMicros) {
         this.overlapMicros = overlapMicros;
     }
 
-    void setTicksPerMicro(long ticksPerMicro) {
+    public void setTicksPerMicro(long ticksPerMicro) {
         this.ticksPerMicro = ticksPerMicro;
     }
 
-    long ticksPerMicro() {
+    public long ticksPerMicro() {
         return ticksPerMicro;
     }
 
+    /** forgets everything delivered (the table was recreated): the next resume starts from the initial query */
+    public void reset() {
+        maxTs = Long.MIN_VALUE;
+        recent.clear();
+        recentCount.clear();
+        active = false;
+    }
+
     /** true while the re-sent snapshot of a resume is being filtered */
-    boolean active() {
+    public boolean active() {
         return active;
     }
 
     /** the re-sent snapshot is over */
-    void finish() {
+    public void finish() {
         active = false;
     }
 
     /** true if a row with this hash was delivered inside the overlap window */
-    boolean seen(long hash) {
+    public boolean seen(long hash) {
         return recentCount.get(hash) > 0;
     }
 
@@ -49,7 +57,7 @@ final class ResumeDedup {
      * Arms the filter for a resubscribe. Returns the {@code SINCE} tick to resume from, or
      * {@link Long#MIN_VALUE} when nothing was delivered yet (resubscribe from the initial query).
      */
-    long beginResume() {
+    public long beginResume() {
         if (maxTs == Long.MIN_VALUE) {
             return Long.MIN_VALUE;
         }
@@ -58,20 +66,20 @@ final class ResumeDedup {
     }
 
     /** Advances the newest timestamp; true if this row falls in the window whose hashes are kept. */
-    boolean track(long ts) {
+    public boolean track(long ts) {
         if (ts > maxTs) {
             maxTs = ts;
         }
         return ts >= maxTs - window();
     }
 
-    void add(long ts, long hash) {
+    public void add(long ts, long hash) {
         recent.addLast(new long[]{ts, hash});
         recentCount.addTo(hash, 1);
     }
 
     /** drops hashes that fell out of the window (call once per batch) */
-    void expire() {
+    public void expire() {
         final long limit = maxTs - window();
         while (!recent.isEmpty() && recent.peekFirst()[0] < limit) {
             long h = recent.pollFirst()[1];

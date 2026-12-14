@@ -148,7 +148,7 @@ authoritative document.
                                                   qdb.pubsub  :9010 (QWP egress, SUBSCRIBE)
                                                                          |
                                                        questdb-client (Java, in Deephaven)
-                                                         qdb-deephaven.jar: QWP batch -> chunks
+                                                         qdb-deephaven-push.jar: QWP batch -> chunks
                                                                          |
                                            StreamToBlinkTableAdapter + requestRefresh()
                                                                          |
@@ -162,13 +162,13 @@ authoritative document.
 | `qdb.pubsub` | Push subscriptions on :9010 over QuestDB's QWP egress protocol: applied, de-duplicated WAL rows instead of polling | [QuestDB plugin](docker/questdb/plugin/README.md) |
 | `qdb.acl` | Optional JWT authentication and table/column grants for REST, QWP, ILP/HTTP and :9010 | [QuestDB plugin](docker/questdb/plugin/README.md#access-control-optional) |
 | Storage policies + `qdb.tier` | `TO PARQUET` / `TO REMOTE` / `DROP REMOTE` for ageing partitions; **off by default** | [Storage policies](docker/questdb/STORAGE_POLICY.md), [cold storage](docker/questdb/COLD_STORAGE.md) |
-| `qdb-deephaven.jar` | Deephaven-side client of `qdb.pubsub`: a subscription becomes a blink, ring or append-only table | [Deephaven plugin](docker/deephaven/plugin/README.md) |
+| `qdb-deephaven-{common,push,tds}.jar` | Deephaven-side client of `qdb.pubsub`: a subscription becomes a blink, ring or append-only table | [Deephaven plugin](docker/deephaven/plugin/README.md) |
 
 Which Deephaven read path to use:
 
 | Need | Use |
 |---|---|
-| Recent rows, lowest latency (a few ms to Deephaven) | `qdb_java.push_table` (`qdb-deephaven.jar`) |
+| Recent rows, lowest latency (a few ms to Deephaven) | `qdb_java.push_table` (`qdb-deephaven-push.jar`) |
 | A whole table of any size, exact, paged from storage | `qdb_backend.create_live_table` (TableDataService, polls, ~0.4-0.6 s) |
 | Results of a view, `LATEST ON` or aggregate (dashboards) | `qdb_feed.feed_query` (polls, small state tables) |
 | Larger-than-RAM history plus a pushed tail | `qdb_hybrid.create_hybrid_table` |
