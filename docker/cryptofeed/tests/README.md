@@ -8,18 +8,20 @@ contain the tests, so `docker exec cryptofeed pytest` does not work.
 tests/
 ├── conftest.py           # fixtures: `writer` (throwaway test_* tables), `wait_for_rows`, mocks
 ├── unit/                 # no QuestDB needed: the SDK sender is mocked (unit/conftest.py)
-│   ├── test_writer.py, test_imports.py, test_init_tables.py   # writer, schema DDL
-│   ├── test_ingest.py, test_synthetic_feed.py                 # sharded ingest, synthetic feed
-│   ├── test_perps.py, test_perps_script.py, test_liquidity.py # perps and liquidity metrics
-│   ├── test_binance_ws.py, test_bybit_ws.py, test_pins.py     # venue subclasses, version pins
-│   ├── test_prefix.py, test_pagecache.py, test_qdb_feed.py,   # Deephaven live-table logic
-│   │   test_hybrid_core.py, test_qwp_normalize.py             #   (notebooks/lib)
-│   └── test_crossarb_lib.py, test_perps_dash_lib.py           # dashboard libraries
+│   ├── writer, schema: test_writer.py, test_writer_review.py, test_trades_writer.py,
+│   │   test_init_tables.py, test_imports.py
+│   ├── ingest: test_ingest.py, test_writer_channel.py, test_hardkill.py, test_feeds_yaml.py,
+│   │   test_synthetic_feed.py
+│   ├── perps and venues: test_perps.py, test_perps_script.py, test_liquidity.py, test_binance_ws.py,
+│   │   test_bybit_ws.py, test_okx_ws.py, test_coinbase.py, test_venue_drift.py, test_pins.py
+│   ├── ops: test_health_check.py (scripts/health_check.py)
+│   └── notebook libs (data/deephaven/notebooks/lib): test_qdb_feed.py, test_qwp_normalize.py,
+│       test_crossarb_lib.py, test_perps_dash_lib.py (the files CI runs on Python 3.12 are listed in
+│       the `notebook-lib-py312` job)
 ├── integration/          # need QuestDB on localhost:9000: writer -> table -> SQL
 ├── simulation/           # need QuestDB: simulated multi-exchange book feed
-├── utils/                # manual scripts, not collected by pytest
-│   └── synthetic_feed.py                                      # SYNTH-labelled rows (see its docstring)
-```
+└── utils/                # manual script, not collected by pytest: synthetic_feed.py (SYNTH-labelled
+                          # rows, see its docstring)
 
 Tests never write to the live `trades` / `orderbooks`: the `writer` fixture targets
 `test_trades_<id>` / `test_orderbooks_<id>` and drops them on teardown; the other tests that
@@ -53,3 +55,25 @@ def test_trade_roundtrip(writer, mock_trade, wait_for_rows):
 ## Manual scripts
 
 Live-table checks are `make health` and `make test`; `utils/synthetic_feed.py` writes labelled test rows (see its docstring for the clean-up).
+`tests/ops/` (repository root, not here) holds the `scripts/stack_down.py` tests; CI runs it in the `cryptofeed-py313` job.
+
+## Pytest flags and troubleshooting
+
+```bash
+uvx ... pytest -x               # stop at the first failure
+uvx ... pytest --lf             # rerun the failures
+uvx ... pytest -vv -s unit/test_writer.py::test_name
+uvx ... pytest simulation/ --durations=10
+```
+
+(`...` = the `--with` flags of the Makefile's `pytest` target.)
+
+| Suite | Needs QuestDB | Purpose |
+|---|---|---|
+| `unit/` | no | component logic (SDK sender mocked) |
+| `integration/` | yes | writer to table to SQL |
+| `simulation/` | yes (10-30 s) | multi-exchange order book feed |
+
+- `ConnectionRefusedError` / "QuestDB is not running": start it (`docker compose up -d questdb`) and wait for its healthcheck.
+- `ModuleNotFoundError: questdb_writer`: the test module is missing the `sys.path.insert` of `docker/cryptofeed/src` (copy it from an existing test).
+- A test leaves `test_*` tables behind when it is killed: `DROP TABLE test_...` by hand.

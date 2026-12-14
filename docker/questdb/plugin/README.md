@@ -12,8 +12,7 @@ with db.query("SUBSCRIBE trades SNAPSHOT 15m") as result:
 ```
 
 **Why.** QuestDB has no way to wait for new rows: a client that wants a live view must poll with
-`count()` / range queries (the repository's TableDataService backend and `qdb_feed` do, at 50 ms to
-seconds). This plugin instead tails the WAL behind QuestDB's apply job and pushes each applied row
+`count()` / range queries (`qdb_feed` does, every ~0.25 s). This plugin instead tails the WAL behind QuestDB's apply job and pushes each applied row
 once, a few ms after it becomes visible to SQL. The consumer in this repository is
 [`qdb-deephaven-push.jar`](../../deephaven/plugin/README.md) (Deephaven tables); any QWP client works.
 
@@ -143,13 +142,13 @@ clients must skip `qdb_op = 4` rows as data (dedup, DataFrames, sinks) and use `
 watermark. The applied txn is not in the marker: a client gets it from QuestDB (a reader's seqTxn) and
 waits until a marker's `T >= A`.
 
-Client changes needed (none are made here): the Deephaven push client (`docker/deephaven/plugin`) appends
-` PROGRESS` to its `SUBSCRIBE`, drops `qdb_op = 4` rows before building the table and dedup, records `T` as
-the stream's caught-up txn and feeds the stall watchdog with every marker (so a quiet table is no longer
-"stalled", and the `SINCE` resume ignores markers). The Java TDS `PageReader` reads the applied txn `A` and
-waits for a marker with `T >= A` instead of timing out on a quiet or filtered table. Python
-`qdb_subscribe`-style clients add ` PROGRESS`, skip `qdb_op == 4` rows (check before the row hash/dedup)
-and expose `T` as a watermark.
+Clients: the Java TDS (`qdb-deephaven-tds.jar`) always asks for `PROGRESS`: its `PageReader` reads the
+applied txn `A` and waits for a marker with `T >= A` instead of timing out on a quiet or filtered table
+(it requires a plugin that has `PROGRESS` and `HISTOGRAM ... WHERE`; there is no fallback to an older
+plugin). The Deephaven push client (`qdb-deephaven-push.jar`) opts in with `-Dqdb.progress=true`
+(`ProgressMarkers` in `common/` drops `qdb_op = 4` rows before the table, dedup and the `SINCE`
+bookkeeping and feeds the stall watchdog, so a quiet table is not "stalled"). Any other client adds
+` PROGRESS`, skips `qdb_op == 4` rows (check before the row hash/dedup) and uses `T` as a watermark.
 
 ## Build
 
@@ -195,9 +194,9 @@ QuestDB it runs in). Outside Docker:
    and `cairo/security/` unchanged, nothing to override.
 5. Re-run the checks against a disposable container (never the live stack; each script takes
    `QDB_HTTP` / `QDB_PUBSUB`): `test/pubsub_checks.py` (SUBSCRIBE / SNAPSHOT / SINCE / WHERE /
-   HISTOGRAM / end-of-stream events), `test/e2e_live.py 60` (exactness under ingest),
+   HISTOGRAM / PROGRESS / end-of-stream events),
    `test/acl_checks.py` (REST, QWP, ILP/HTTP and pub/sub grants, revoke mid-stream, expired and
-   forged tokens; header has the `docker run`), `docker/cryptofeed/tests/unit/test_hybrid_core.py`,
+   forged tokens; header has the `docker run`), the Java TDS checks in `docker/deephaven/plugin/test/tds/`,
    and the portal's access matrix in `docker/portal/README.md`.
 
 10.1.0 -> 10.2.0 needed no plugin source change: every API above still exists with the same
@@ -336,14 +335,13 @@ All take `QDB_HTTP` / `QDB_PUBSUB` and create and drop throwaway tables; never p
 | `test/snapshot_limit.py` | a 3M-row `SNAPSHOT ALL` over `pubsub.max.pending.rows`: fails fast with the message, scan aborted, bystander gap, the ended subscriber not registered (hub closes idle with its client still connected) |
 | `test/acl_checks.py` | `qdb.acl`: REST, QWP, ILP/HTTP and pub/sub grants, column grants, revoke mid-stream, a stream ending at its token's `exp`, a removed group grant, expired and forged tokens, system-admin functions (`files()`, `glob()`, `reload_config()`) denied to non-admins |
 | `test/unit/run.sh <QuestDB runtime dir>` | pure logic (`Guards`: dropped-table decision, handshake cap/timeout, JWT `exp` from Bearer/Basic, PROGRESS emit rules and syntax); compiles the plugin, no server, JDK 25 on PATH |
-| `test/e2e_live.py` | exactness of the hybrid table under live ingest |
 | `test/tier/` | cold storage (`tier/README.md`) |
-| `docker/cryptofeed/tests/unit/test_hybrid_core.py` | hybrid-table logic |
+| `test/_qdb.py` | shared REST helper of these scripts (`QDB_HTTP`, or `QDB_HOST` + `QDB_HTTP_PORT`; default localhost:9000) |
 
 ## Deephaven
 
-`data/deephaven/notebooks/lib/qdb_hybrid.py` (`create_hybrid_table`) gives an exact, pushed Deephaven
-TableDataService table over a QuestDB table of any size. RAM holds only the live tail and
-the late rows, and everything else is re-read from QuestDB on demand. The logic lives in
-`qdb_hybrid_core.py`, which is unit tested in `docker/cryptofeed/tests/unit/test_hybrid_core.py`. `test/e2e_live.py` checks it
-end to end against a live server.
+The Deephaven side is [`docker/deephaven/plugin`](../../deephaven/plugin/README.md): push tables
+(`qdb_java.push_table`) and the Java TableDataService (`qdb_java.tds_table`, a whole table of any
+size paged from QuestDB with a pushed tail). The TDS counts history with `HISTOGRAM` (exact, pinned to one
+transaction) and relies on `PROGRESS`; `docs/history/README.md` points to the retired Python hybrid
+table.

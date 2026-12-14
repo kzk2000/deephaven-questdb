@@ -68,7 +68,7 @@ repository scripts. It contains six main entry points:
 - `perps_dashboard.py`: liquidity, prices, basis and flow.
 - `ingest_dashboard.py`: worker health and ingestion metrics.
 - `trades_live_java.py`: recent trades through Java push.
-- `orderbooks_live_via_questdb_wal.py`: paged live order books.
+- `orderbooks_live.py`: live order books through the Java TableDataService.
 - `trades_chart_live.py`: TradingView charts.
 - `crossarb_dashboard.py`: cross-exchange arbitrage board.
 
@@ -76,7 +76,7 @@ repository scripts. It contains six main entry points:
 
 `examples/` contains static snapshots and alternate trade-table demos. `lib/`
 contains support modules, available by their existing import names (`qdb`,
-`qdb_java`, `qdb_hybrid`, etc.). Run a dashboard from the File Explorer or with:
+`qdb_java`, `qdb_feed`, etc.). Run a dashboard from the File Explorer or with:
 
 ```python
 exec(open('/data/storage/notebooks/shared/perps_dashboard.py').read())
@@ -153,7 +153,7 @@ in the portal. One tool registry (`tools.py`) serves both entry points:
 - Not exposed: other users' servers or files, admin actions, QuestDB writes. Code Claude runs has the same
   power as code the user types in the Code Studio (the user's own container and grants), and every tool call
   is logged with its outcome (`tool <chat|mcp> <user> <tool> ... -> ok|error|unknown-tool|bad-arguments|exception ...`, arguments cut to 80 characters).
-- Tests: the full portal suite is `python -m unittest discover -s docker/portal/test` (55 tests: audit fixes, rotation, preview, publishing, claude; no Docker). `test_claude.py` alone covers OAuth, MCP protocol, tools and chat. Bad input to the portal's JSON endpoints returns 400. App keys rotate only when a user loses access, asynchronously, and the sweep retries (`rotate_pending`).
+- Tests: the full portal suite is `python -m unittest discover -s docker/portal/test` (79 test methods in 6 files at 2026-12-13: audit fixes, security, rotation, preview, publishing, claude; no Docker). `test_claude.py` alone covers OAuth, MCP protocol, tools and chat. Bad input to the portal's JSON endpoints returns 400. App keys rotate only when a user loses access, asynchronously, and the sweep retries (`rotate_pending`).
 
 ## Published apps (persistent queries for Community)
 
@@ -226,9 +226,20 @@ A user (or Claude, `app_publish`) publishes a notebook as an always-on app; view
   redirects, from a checked public address (the connection goes to the resolved IP, certificate
   verified for the host name), at most 64 KiB and 10 s.
 - Tool calls (chat and MCP) are all logged with their outcome, including errors and unknown tools.
-- Postgres wire (8812) is admin-only in this mode; notebooks use QWP and the push gateway.
+- Postgres wire (8812) is admin-only in this mode; notebooks use QWP (:9000) and the push gateway (:9010).
 - Without an IdP, `PORTAL_AUTH=local` runs the portal with its own users file (PBKDF2 passwords,
   `portal.py hash-password`), e.g. for a single-host trial; the compose setup uses SSO.
+
+## Environment variables of the portal (selection)
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PORTAL_QUESTDB_HOST` | `questdb` | Host of QuestDB for the portal's own REST calls (`tools_questdb.py`, read-only SQL with the user's token) and the `QDB_HOST` it sets in every user and app container (the notebook libs read it through `qdb_auth.host()`, default `questdb`) |
+| `PORTAL_VERBOSE` | unset | When set (any value), the MCP endpoint (`mcp_http.py`) writes its per-request access log lines; quiet otherwise |
+| `PORTAL_PIDS_LIMIT` | 1024 | `PidsLimit` of user and app containers |
+| `PORTAL_SESSION_HOURS` | 12 | A server whose owner was not seen for this long stops |
+
+The other `PORTAL_*` variables are described where they are used (setup, apps, Claude, MCP); the full list with defaults is `docker/portal/config.py`.
 
 ## Hardening (audit 2026-12)
 

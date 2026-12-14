@@ -87,13 +87,12 @@ has been built since, see "Current validation".
 - Non-WAL tables convert under the writer (an ILP writer waits for that one partition).
 - Without cold storage, the policy file is per node: set it on each node. With cold storage, the
   agent shares it through the bucket (COLD_STORAGE.md).
-- Hybrid tables (`qdb_hybrid.py`) count Parquet history over SQL (the plugin's `HISTOGRAM` reads
-  native partitions only); push subscriptions are unaffected (they read the WAL).
+- The plugin's `HISTOGRAM` (used by the Java TDS to count history) reads native partitions only, so
+  Parquet history is counted over SQL there; push subscriptions are unaffected (they read the WAL).
 
 ## Current validation
 
 10.2.0 (2026-12-05): all 31 checks of `questdb-patches/test/storage_policy.sh` pass on the
 `questdb-pubsub:10.2.0-test` image (the "status counts conversions" check now polls, see the
 lag above). The October 26 review passed all 31 functional checks on the 10.1.0 custom image.
-The script exits nonzero when a check fails. The older results above remain historical. See the
-[review report](../../docs/review-2026-10-26/report.txt).
+The script exits nonzero when a check fails. The older results above remain historical (the review report is retired, see `docs/history/README.md`).

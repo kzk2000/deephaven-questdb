@@ -1,6 +1,6 @@
 # Java TableDataService over QuestDB push (phase 1)
 
-Branch `java-tds/phase1` (on `java-tds/spike-ci`). Code: `docker/deephaven/plugin/tds/` (core: `LiveIndex`,
+Branches `java-tds/phase1` and `java-tds/phase1-fixes` (on `java-tds/spike-ci`), merged on the local integration branch `integration/all`; `cleanup/java-tds-default` makes it the default live table. Code: `docker/deephaven/plugin/tds/` (core: `LiveIndex`,
 `HistoryIndex`, `KeyStore`, `PageReader`, `TotalOrder`, `Chunks`; integration: `QuestDbTds`, `TdsLocations`,
 `ChunkBatch`, `Layout`, `Cells`, `QdbClients`, `TdsSchema`), `common/.../ProgressMarkers.java`, Python
 `data/deephaven/notebooks/lib/qdb_java.py` (`tds_table`).
@@ -10,8 +10,8 @@ Branch `java-tds/phase1` (on `java-tds/spike-ci`). Code: `docker/deephaven/plugi
 - Speed first. Rows from `SUBSCRIBE t SINCE w0` are folded into `LiveIndex` on the receiving thread, then
   `location.handleUpdate` + `UpdateGraph.requestRefresh()` on the same thread. The tail is served from RAM.
 - One location (`TdsLocations`, mirrors `PythonTableDataService`).
-- Settle: 0 for writer-stamped tables (`orderbooks`, `bbo`; `trades` and `perps_liquidity` once
-  `ingest/trades-writer` is deployed), at least the lateness (300 ms) for client-stamped ones. Python
+- Settle: 0 for writer-stamped tables (`qdb_java.WRITER_STAMPED`: `orderbooks`, `bbo`, `trades`, `perps_liquidity`
+  since the shared writer stamps all four), at least the lateness (300 ms) for others. Python
   `tds_table(settle_ms=None)` picks by `WRITER_STAMPED`.
 - Late rows (below the watermark) are appended at the end, kept in RAM, bounded by `max_late_rows`.
 - History below w0 is counted once, pinned to one transaction, and paged from QuestDB with range queries.
@@ -36,16 +36,15 @@ Branch `java-tds/phase1` (on `java-tds/spike-ci`). Code: `docker/deephaven/plugi
 | Stats: `tds_table(...).stats()` returns a dict (size, late_rows, unattributed, unresolved_keys, lag_ms, settle_ms, settle_raises, key store, progress_txn, reads, failure) | done |
 | Settle safety net: more than 100 late INSERT rows in 10 s raises the settle to max(2x, 1.25 x the largest lag), capped by `settle_cap_ms` (2 s). It is logged and never lowered. | done |
 | `max_late_rows` failure message names the settle, the raises, `settle_ms` / `max_late_rows` | done |
-| PROGRESS marker client (TDS default on, push tables `-Dqdb.progress=true`): markers are split off before decoding, dedup and SINCE bookkeeping. The marker txn feeds `LiveIndex.noteProgress`, so `PageReader` stops waiting as soon as T >= the applied txn. An older plugin is retried without PROGRESS. | done (against plugin branch `questdb-plugin/progress`, not run live) |
+| PROGRESS marker client (TDS default on, push tables `-Dqdb.progress=true`): markers are split off before decoding, dedup and SINCE bookkeeping. The marker txn feeds `LiveIndex.noteProgress`, so `PageReader` stops waiting as soon as T >= the applied txn. An older plugin is retried without PROGRESS. | done; the plugin side is merged (`questdb-plugin/progress`); not yet run live. The older-plugin fallback is being removed: the TDS requires a plugin with PROGRESS and `HISTOGRAM ... WHERE` |
 
-## Plugin change needed (`docker/questdb/plugin`, not done here)
+## Plugin change (done)
 
-`HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <w> WHERE <symbol col> IN ('a', ...)` (also `= 'a'`), with the
-same parser as SUBSCRIBE's WHERE. It counts only rows whose symbol key is in the set, as of the same pinned
-`TableReader`. Binary search is no longer enough: scan the symbol column (int keys) between the boundary
-indexes of each bucket, after resolving the values to keys once per reader. It returns the same columns
-(`bucket, n, seq_txn` + total row). Without it, a filtered table falls back to the unpinned count. That count
-is exact but can fail to start on a busy table whose filtered rows keep landing below w0.
+`HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <w> WHERE <symbol col> IN ('a', ...)` (also `= 'a'`) is implemented
+in the plugin (`questdb-plugin/histogram-where`, `-fixes`; see `docker/questdb/plugin/README.md`) with the same
+parser as SUBSCRIBE's WHERE, counted as of the same pinned `TableReader`. The client's unpinned SQL-count
+fallback (accepted by `HistoryIndex.acceptUnpinned` only when provably exact) is being removed together with the
+older-plugin fallback.
 
 ## Verified
 
@@ -55,16 +54,14 @@ is exact but can fail to start on a busy table whose filtered rows keep landing 
   splitting on a synthetic batch with NULL data cells, and a marker ending a cold read wait.
 - `ONLY=threads_stress REPEAT=50 ./run_loop.sh`: pass.
 - `build.sh` against Deephaven 43.1's server jars + questdb-client 1.3.13 (image
-  `deephaven-qdb:43.1-qdbclient1.3.13`): all three jars compile.
+  `deephaven-qdb:43.1-qdbclient1.3.13`): all three jars compile. `docker/deephaven/Dockerfile` pins 1.3.12 (`QDB_CLIENT_VERSION`).
 
 ## Left
 
 1. Live exactness and latency on a disposable stack (`test/tds/`: `feed.py`, `check.py`, `check_books.py`,
-   `browser_hop.js`). Cover trades (client and writer stamps), orderbooks (`double[][]`), a filtered `bbo`,
-   a QuestDB restart and a late-upsert replay.
-2. The PROGRESS marker against the real plugin: merge `questdb-plugin/progress`, check `read_wait_timeouts`
-   stays 0 on a filtered table, and check that the stall watchdog stays quiet on an idle one.
-3. The `HISTOGRAM ... WHERE` plugin change (above), then drop the unpinned fallback.
-4. Replace the Python backends (`qdb_backend.create_live_table`, `qdb_hybrid`) in the notebooks once 1 is
-   done. Deploy order: `ingest/trades-writer` first, then the TDS on `trades`. `perps_liquidity` comes only
-   after H3 (its lateness).
+   `browser_hop.js`). Cover trades, orderbooks (`double[][]`), a filtered `bbo`, a QuestDB restart and a
+   late-upsert replay (trades are writer-stamped now: settle 0).
+2. The PROGRESS marker against the real plugin: check `read_wait_timeouts` stays 0 on a filtered table, and that
+   the stall watchdog stays quiet on an idle one.
+3. Make it the default (`cleanup/java-tds-default`): notebooks use `tds_table`; the Python backends are removed.
+   `perps_liquidity` is writer-stamped too, so it needs no special settle.

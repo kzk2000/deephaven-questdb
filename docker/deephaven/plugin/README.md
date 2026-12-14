@@ -2,7 +2,7 @@
 
 QuestDB push subscriptions (the `qdb.pubsub` QuestDB plugin, see
 [../../questdb/plugin/README.md](../../questdb/plugin/README.md)) as Deephaven tables, ingested in Java.
-This is the Deephaven extension, three jars by function (below): `qdb-deephaven-push.jar` is the push-table part: it replaces polling with a push, and no Python is on the data path.
+This is the Deephaven extension, three jars by function (below): `qdb-deephaven-push.jar` is the push-table part (it replaces polling with a push, and no Python is on the data path) and `qdb-deephaven-tds.jar` the Java TableDataService (a whole table of any size, history paged from QuestDB, new rows pushed).
 
 ```
 QuestDB applies a txn -> qdb.pubsub pushes a QWP RESULT_BATCH -> QuestDbSubscription (Java thread)
@@ -63,11 +63,11 @@ resumes exactly (SINCE + row-hash dedup) when access returns.
 
 | Module (dir) | Jar | Package | Contents |
 |---|---|---|---|
-| `common/` | `qdb-deephaven-common.jar` | `qdb.deephaven.common` | shared public API: `PushStream` (connect, bearer token, `SUBSCRIBE`, reconnect backoff, stall watchdog; hands batches to a `Handler`), `QwpColumns` (QWP wire column -> Deephaven column), `ResumeDedup`, `QdbToken`, `ArrivalLatency`, `LatencyProbe` |
+| `common/` | `qdb-deephaven-common.jar` | `qdb.deephaven.common` | shared public API: `PushStream` (connect, bearer token, `SUBSCRIBE`, reconnect backoff, stall watchdog; hands batches to a `Handler`), `QwpColumns` (QWP wire column -> Deephaven column), `ResumeDedup`, `QdbToken`, `ProgressMarkers`, `StreamErrors`, `FailureTracker`, `ArrivalLatency` |
 | `push/` | `qdb-deephaven-push.jar` | `qdb.deephaven` | `QuestDb.blink/ring/appendOnly` and `QuestDbSubscription` (a `PushStream` feeding a `StreamToBlinkTableAdapter`); what `qdb_java.py` calls |
 | `tds/` | `qdb-deephaven-tds.jar` | `qdb.deephaven.tds` | the Java TableDataService (`QuestDbTds`) |
 
-`push` and `tds` depend on `common` only, never on each other. Nothing needed package-private
+`LatencyProbe` (a listener that measures row age in the test harness) is not in `common`: it lives in `test/src` and is built into the test-only `qdb-deephaven-testprobe.jar` (`build.sh` makes it, `test/run_dh.sh` adds it to the classpath; never on the production classpath). `push` and `tds` depend on `common` only, never on each other. Nothing needed package-private
 access across the split: the members `push` uses are public in `common`.
 
 ## Build
@@ -95,7 +95,7 @@ Run Deephaven with `EXTRA_CLASSPATH` listing the three jars plus `questdb-client
    - **Deephaven, `push` jar**: `StreamPublisher` / `StreamConsumer`, `StreamToBlinkTableAdapter`,
      `StreamChunkUtils`, `UpdateGraph.requestRefresh`, `ExecutionContext`, `RingTableTools`,
      `BlinkTableTools`, `ArrayBackedColumnSource.BLOCK_SIZE`.
-   - **Deephaven, `common` jar**: `InstrumentedTableUpdateListenerAdapter` (`LatencyProbe`), `ColumnDefinition` / `TableDefinition`,
+   - **Deephaven, `common` jar**: `InstrumentedTableUpdateListenerAdapter` (`ArrivalLatency`; the test-only `LatencyProbe` also uses it), `ColumnDefinition` / `TableDefinition`,
      chunk types (`WritableChunk`, `WritableObjectChunk`, ...), fastutil, HdrHistogram, the engine logger.
    - **QuestDB client** (`common`: `PushStream`, `QwpColumns`): `QwpQueryClient` (`newPlainText`, `withBearerToken`, `execute`, `cancel`),
      `QwpColumnBatchHandler`, `QwpColumnBatch` (typed getters, `arrayRowAddr`), `QwpConstants`
@@ -119,7 +119,7 @@ DEDUP keys, and 1 % exact re-sends.
 | cycle-paced, 250 ms | 100 ms | 55 / 104 ms | 182 / 335 ms |
 | cycle-paced, 100 ms | 100 ms | 54 / 105 ms | 111 / 190 ms |
 
-On 43.1 (QuestDB 10.1.0, a later run on the same harness, 300 rows/s, p50 / p99 seen in Deephaven, 43.1 vs 42.7 side by side): 58 / 108 ms vs 59 / 109 ms at a 100 ms flush, 10.4 / 31 ms vs 10.7 / 32 ms at a 10 ms flush.
+On 43.1 (2026-12-05, QuestDB 10.1.0, a later run on the same harness, 300 rows/s, p50 / p99 seen in Deephaven, 43.1 vs 42.7 side by side): 58 / 108 ms vs 59 / 109 ms at a 100 ms flush, 10.4 / 31 ms vs 10.7 / 32 ms at a 10 ms flush.
 
 Deephaven adds about 0.3–3 ms on top of the push.
 
@@ -139,47 +139,72 @@ dump files, default `/tmp`; the Groovy app reads it as `-Dqdb.work`, and `-Dqdb.
 select the subscription). To verify a disposable pair: mount `test/app.d` as the application dir and a host
 directory as `-Dqdb.work`, run `trades_ingest.py` with `QDB_HTTP` set, then `QDB_HTTP=... QDB_WORK=... python verify.py`.
 
-## Java TableDataService (`qdb-deephaven-tds.jar`, phase 1)
+## Java TableDataService (`qdb-deephaven-tds.jar`)
 
-Phase 1 (plan and status: [docs/plans/java-tds.md](../../../docs/plans/java-tds.md)):
+`qdb_java.tds_table(table, history_seconds=600, settle_ms=None, symbols=None, ...)` is the default live
+table for a whole QuestDB table. Plan and status: [docs/plans/java-tds.md](../../../docs/plans/java-tds.md).
 
-- Python: `qdb_java.tds_table(t, history_seconds=600, settle_ms=None, symbols=None, progress=True,
-  key_horizon_seconds=21600, ...)`. `.stats()` returns a dict.
-- `symbols=` filters the stream, the history counts, the key load and the pages.
-- Late upserts are decided by an in-RAM key store (`KeyStore`, about 11 bytes per row over 6 h). Older ones
-  fail the table with a resync error.
-- A settle safety net raises the settle when rows keep arriving late.
-- PROGRESS markers end cold-read waits. Push tables opt in with `-Dqdb.progress=true`.
+```python
+from qdb_java import tds_table
+trades = tds_table("trades", history_seconds=600, symbols=["BTC-USD"])
+trades.stats()   # dict: size, late_rows, missing_rows, settle_ms, lag_ms, ...
+```
 
-Phase 0 notes:
+**What it serves.** Deephaven's TableDataService addresses rows by position, fetches each column lazily at
+different moments, re-reads pages it dropped and ignores a size that shrinks. So the table is a sequence of
+positions that never move and never shrink (`LiveIndex`): history below the start watermark is counted once
+with `HISTOGRAM` (exact, pinned to one transaction) and cut into segments whose row counts are frozen when
+published; rows from `SUBSCRIBE t SINCE w0 [WHERE ...] PROGRESS` are folded into the index on the receiving
+thread, then `location.handleUpdate` + `UpdateGraph.requestRefresh()` run on the same thread (no executor hop).
+A page below the hot tail is one QuestDB range query trimmed to the frozen counts of its segments
+(`PageReader`: it reads the applied txn after the fetch, waits for the stream, refits). A newly visible row is
+always in RAM.
 
-`QuestDbTds.live(host, 9000, 9010, table, opts)` (Python: `qdb_java.tds_table`): history below the start
-watermark is counted once with `HISTOGRAM` (pinned to one txn) and paged from QuestDB with range queries; rows
-from `SUBSCRIBE t SINCE W0` go through `LiveIndex.push` on the receiving thread, then
-`location.handleUpdate(flat(size))` + `UpdateGraph.requestRefresh()` on the same thread (settle 0, no executor
-hop). Cold pages use `PageReader.read` (applied txn after the fetch, wait for the stream, refit; waits that
-time out count in `read_wait_timeouts`). The Deephaven side mirrors `PythonTableDataService`
-(`PartitionAwareSourceTable` + `AbstractTableLocationProvider` / `AbstractTableLocation` /
-`AbstractColumnLocation` + `AppendOnlyFixedSizePageRegion*`). Files: `QuestDbTds` (entry, start, page reads),
-`TdsLocations`, `ChunkBatch` (RowBatch over chunks), `Layout` / `Cells` (order, keys), `QdbClients` (pooled QWP
-query clients), `TdsSchema`, `TdsHops` (per-hop latency). Harness: `test/tds/` (`feed.py`, `app.d/tds.groovy` =
-TDS and `QuestDb.blink` side by side with listeners, `check.py` / `check_books.py` exactness, `browser_hop.js`).
+- **History.** `history_seconds` bounds how far back the table starts (`None` / negative = the whole table).
+  QuestDB's TTL can drop a partition under a published row: re-read, that row is served as a null row and
+  counted in `missing_rows` (only its own segment is affected). Keep `history_seconds` below the table's TTL
+  (`orderbooks` keeps 1-2 h).
+- **Settle.** Rows below the watermark `now - settle` are published. `settle_ms=None` picks 0 for tables in
+  `qdb_java.WRITER_STAMPED` (all four writer-stamped tables by default: `orderbooks`, `bbo`, `trades`,
+  `perps_liquidity`; env `QDB_WRITER_STAMPED` replaces the set) and 300 ms (`CLIENT_STAMPED_SETTLE_MS`, at
+  least the lateness of a client-stamped table) otherwise. A table stamped by something else (for example a
+  client or exchange clock) must keep a larger settle.
+- **Late rows** (a row arriving below the watermark) are appended at the end, kept in RAM, never evicted, and
+  bounded by `max_late_rows` (default 1,000,000); past it the table fails with an error that names the settle
+  and the raises. `late_rows` in `stats()` should stay near zero with one writer clock. A safety net raises the
+  settle (to max(2x, 1.25 x the largest lag), capped by `settle_cap_ms`, 2 s; logged, never lowered) when more
+  than 100 late INSERT rows arrive within 10 s.
+- **Updates and upserts** arrive as change-log rows (`qdb_op` 1 / 2): `last_by(keys)` gives current values. A
+  late UPSERT into an evicted range is decided locally by the key store (`KeyStore`: 64-bit key hashes per hour
+  bucket, ~11 bytes per row, `key_horizon_seconds` = 6 h); one older than its coverage fails the table with a
+  "Resync" error.
+- **Start order is an invariant** (`QuestDbTds.start`, `HistoryIndex.Counter`): SUBSCRIBE first (txn T0), then the
+  key load, then HISTOGRAM (f0 >= T0); pushed rows below w0 with `seq <= f0` are dropped as already counted.
+- `symbols=` filters the stream, the history counts (`HISTOGRAM ... WHERE`), the key load and the pages.
+- A dropped or recreated table ends the stream ("table dropped or recreated"): `QuestDbTds` fails the table
+  ("re-create the live table") instead of serving old positions.
+- **PROGRESS** markers end cold-read waits (`progress=True` is the default; `read_wait_timeouts` in stats counts
+  waits that still timed out). The TDS needs a `qdb.pubsub` that has `PROGRESS` and `HISTOGRAM ... WHERE`; there
+  is no older-plugin fallback.
+- `stats()` keys (`QuestDbTds.statsJson`): table, where, size, late_rows, unattributed, unresolved_keys,
+  extra_rows, missing_rows, lag_ms, settle_ms, settle_raises, pending_rows, hot_rows, segments, key store
+  counters, progress and read counters, failure.
+
+Files: core (no Deephaven or QuestDB types, tested by `tds/test.sh`): `LiveIndex`, `HistoryIndex`, `KeyStore`,
+`PageReader`, `TotalOrder`, `Chunks`; integration: `QuestDbTds` (entry, start, page reads), `TdsLocations`,
+`ChunkBatch`, `Layout` / `Cells`, `QdbClients` (pooled QWP query clients), `TdsSchema`, `TdsHops`. The Deephaven
+side mirrors `PythonTableDataService` (`PartitionAwareSourceTable` + `AbstractTableLocationProvider` /
+`AbstractTableLocation` / `AbstractColumnLocation` + `AppendOnlyFixedSizePageRegion*`). Tests: `tds/test.sh`
+(CI job `tds`; runs itself in `eclipse-temurin:25-jdk` when there is no JDK 25) and the live harness
+`test/tds/` (`feed.py`, `app.d/tds.groovy` = TDS and `QuestDb.blink` side by side with listeners, `check.py` /
+`check_books.py` exactness, `browser_hop.js`).
 
 ## Which Deephaven read path
 
 | Path | Use it for | Latency |
 |---|---|---|
-| `qdb_java.push_table` (this plugin) | recent rows of one table, ticking tables, filtered symbols | a few ms to tens of ms (table above) |
-| `qdb_backend.create_live_table` (TableDataService) | the whole table of any size, paged from QuestDB, exact | median ~0.4-0.6 s (polls every 50 ms, 0.3 s settle) |
-| `qdb_hybrid.create_hybrid_table` | larger-than-RAM history plus a pushed tail | push for the tail |
+| `qdb_java.push_table` (push jar) | recent rows of one table, ticking tables, filtered symbols | a few ms to tens of ms (table above) |
+| `qdb_java.tds_table` (tds jar) | the whole table of any size, paged from QuestDB, exact, new rows pushed | tail pushed like push tables (new rows are in RAM when visible); live latency and exactness figures are still to be recorded, see [docs/plans/java-tds.md](../../../docs/plans/java-tds.md) |
 | `qdb_feed.feed_query` / `feed_table` | views, `LATEST ON`, aggregates, dashboards (small state tables) | ~0.25 s, polls |
 
 Push needs the `qdb.pubsub` port (9010) and cannot read materialized views (they rewrite rows).
-
-## Java TDS settle
-
-The Java TDS core (`tds/`, `LiveIndex`) publishes rows below `now - settle`. A table with client-stamped
-timestamps (`trades`, receipt time) needs `settle >= its lateness` (0.3 s measured); a table stamped by the writer
-in commit order (`orderbooks`, `bbo`: server timestamps) runs at settle 0. Rows that still arrive late are kept in
-RAM and fail the table past `maxLateRows` (the error says so). Start the SUBSCRIBE before the HISTOGRAM that counts
-history. Tests: `tds/test.sh` (CI job `tds`).

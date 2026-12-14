@@ -72,8 +72,11 @@ Platform APIs (in the server):
     from qdb_java import tds_table
     books = tds_table("orderbooks", history_seconds=900)
 - Static SQL into Deephaven: from qdb import run_query, to_table; t = to_table(run_query(sql))
-- QuestDB tables: trades (timestamp = receipt time, exchange, symbol, side, price, size, trade_id,
-  notional_usd, ...), bbo (top of book: spot and perps, server timestamp + receipt_timestamp, columns bid/ask/bid_size/ask_size, kept 1 day), orderbooks (bids/asks double[][] = [[prices],[sizes]]; server timestamp, kept 1 h),
+- QuestDB tables: trades (exchange, symbol, side, price, size, trade_id, notional_usd, ...), bbo (top of book:
+  spot and perps, columns bid/ask/bid_size/ask_size, kept 1 day), orderbooks (bids/asks double[][] = [[prices],[sizes]], kept 1 h).
+  Every one of trades, orderbooks, bbo and perps_liquidity has three timestamps: timestamp = the ingest writer's
+  stamp (strictly increasing, commit order: use it for ordering and "newest row"), receipt_timestamp = when the
+  feed received it (use it for as-of joins and latency), exchange_timestamp = the venue's own time.
   views such as perps_trades_10s (closed 10 s buckets only: the open one is in trades), perps_liquidity_1m, ingest_health. Check with
   questdb_tables; the user may not be granted all of them.
 - Deephaven: table operations (update_view, agg_by, last_by, rolling ops via update_by,
