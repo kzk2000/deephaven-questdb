@@ -42,9 +42,11 @@ plugin() {  # every plugin / script test, against the e2e QuestDB (QDB_HTTP / QD
   run unit_misc bash -c 'python3 -m unittest discover -s tests/ops; python3 -m unittest discover -s docker/portal/test'
 }
 notebooks() { run notebooks "${PYDH[@]}" docker/e2e/run_notebooks.py --port 39100; }
-exact() {  # TDS + push exactness vs QuestDB: verify.py needs the test app of plugin/test (run_dh.sh JVM) -> disposable
-  # Deephaven; here: live tables of trades/orderbooks over 10 min, final tables compared to QuestDB (qdb_backend + qdb_java + qdb_pubsub + hybrid)
-  run exact "${PYDH[@]}" docker/e2e/exactness.py --port 39100 --minutes 10
+exact() {  # Java TDS + push tables vs QuestDB over a closed window (probe tables in the e2e Deephaven)
+  run exact_probe "${PYDH[@]}" docker/e2e/smooth_probe.py start
+  sleep 600
+  run exact "${PYDH[@]}" docker/e2e/smooth_exact.py --port 39100 --qdb "$Q" --minutes 8
+  run exact_report "${PYDH[@]}" docker/e2e/smooth_probe.py report
 }
 health() { run health "${PY[@]}" scripts/health_check.py --url $Q --pubsub; }  # also --set to check freshness fails when cryptofeed is stopped
 backup() {  # CHECKPOINT backup of the e2e data dir, then scripts/restore_drill.sh (own ports 39000 -> set DRILL_PORT_BASE=39200)
@@ -52,7 +54,7 @@ backup() {  # CHECKPOINT backup of the e2e data dir, then scripts/restore_drill.
   run restore_drill env DRILL_PORT_BASE=39200 QDB_IMAGE=${QDB_IMAGE:-e2e-questdb:final} scripts/restore_drill.sh "$E2E_DIR/backup.tar"
 }
 resilience() { run resilience bash docker/e2e/resilience.sh; }  # kill cryptofeed / books writer / restart questdb: counts, no duplicate trades
-switch() { run switch bash docker/e2e/switch.sh; }              # INGEST_ORDERBOOKS=0 and BOOKS_WRITER=per_worker end to end
+switch() { run switch bash docker/e2e/switch.sh; }              # INGEST_ORDERBOOKS=0 then back to 1, end to end
 speed() { run speed bash docker/e2e/crossarb_speed.sh; }       # see PLAN.md section "crossarb speed"
 all() { prepare; build; up; plugin; notebooks; exact; health; backup; resilience; switch; speed; down; }
 for s in "$@"; do "$s"; done

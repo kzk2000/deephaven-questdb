@@ -47,7 +47,6 @@ services:
     mem_limit: 3g
     environment:
       QUESTDB_AUTO_FLUSH_MS: 50
-      BOOKS_WRITER: ${BOOKS_WRITER:-}
       INGEST_ORDERBOOKS: ${INGEST_ORDERBOOKS:-1}   # the e2e stack runs with orderbooks ON
       QUESTDB_SF_DIR: ${E2E_SF_DIR-/var/spool/qdb}   # E2E_SF_DIR= (empty) = no spool
     volumes: !override

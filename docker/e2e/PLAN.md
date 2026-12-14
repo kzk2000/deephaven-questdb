@@ -5,7 +5,7 @@ Everything runs as compose project `e2e` (`docker/e2e/run.sh`), never the live s
 notebooks/bounded-state join once ready). Files here: `docker-compose.e2e.yml` (names, tags, ports 39000/39009/39010/39812/39100,
 own subnet 100.223.77.0/24, caps questdb 3 cpus, deephaven 3 / 6g (-Xmx4g), cryptofeed 2 / 3g, workers 2), `Dockerfile.questdb`
 (live patched runtime + plugin jar from this checkout; no 10 min source build), `run.sh` (steps, load gate < 10 before each step,
-sequential), `run_notebooks.py`, `resilience.sh`, `switch.sh`, `acl.sh`; stubs to write in phase 2: `exactness.py`, `probe/`, `crossarb_speed.sh`.
+sequential), `run_notebooks.py`, `resilience.sh`, `switch.sh`, `acl.sh`; `smooth_probe.py` + `smooth_exact.py` (Java TDS exactness), `probe/`, `crossarb_speed.sh`.
 Port 39000/39010/39812 equal the restore drill's defaults: the drill is run with DRILL_PORT_BASE=39200.
 
 | step | what | wall | cores (peak) |
@@ -14,11 +14,11 @@ Port 39000/39010/39812 equal the restore drill's defaults: the drill is run with
 | up + warm-up | real ingest all venues, orderbooks ON | 5 min | ~8 caps, typically 4-5 |
 | plugin | pytest integration+simulation, pubsub_checks, e2e_live, hub_multiwal, snapshot_race/limit, storage_policy, dh resume, acl, cold tier e2e, tds core | 45-60 min | 4-6 (tier: 4) |
 | notebooks | every notebook + example, ticking, log scan | 10 min | 4 |
-| exactness | TDS/push tables vs QuestDB, 10 min + diff | 20 min | 4 |
+| exact | Java TDS + push tables vs QuestDB, 10 min + closed-window diff | 20 min | 4 |
 | health | against the stack, plus a stop-cryptofeed negative case | 5 min | <1 |
 | backup | CHECKPOINT tar (hold seconds only) + restore drill | 10 min | 2 |
 | resilience | SIGKILL books writer / cryptofeed, questdb restart, graceful stop: no loss, 0 duplicate trades | 15 min | 5 |
-| switch | INGEST_ORDERBOOKS=0, BOOKS_WRITER=per_worker, back | 10 min | 5 |
+| switch | INGEST_ORDERBOOKS=0, back to 1 | 10 min | 5 |
 | speed | crossarb speed (below), 3 configs x 20 min | 75 min | 6 |
 Total about 3.5-4 h wall, 8 cores cap (never more than the caps), steps sequential, `nice -n 15`.
 
