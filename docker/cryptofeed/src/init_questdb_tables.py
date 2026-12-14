@@ -666,7 +666,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
     print()
     print("📊 Ready for crypto data ingestion!")
     print("   - trades: individual trade events (DEDUP on timestamp, exchange, symbol, trade_id)")
-    print("   - orderbooks: DOUBLE[][] bid/ask levels, server-assigned timestamps")
+    print("   - orderbooks: DOUBLE[][] bid/ask levels, stamped by the shared writer (DEDUP)")
     print("   - orderbooks_1s: 1-second sampled orderbook snapshots")
     print()
 

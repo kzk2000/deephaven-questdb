@@ -19,18 +19,20 @@ orderbooks = tds_table("orderbooks", history_seconds=HISTORY_SECONDS).sort_desce
 
 # bids / asks arrive as double[][]. The grid shows a nested array as "[[D@3343baa0,[D@3e14f421]"
 # (Java's default toString), so split each into two double[] columns, the same shape
-# qdb.get_orderbooks() returns, and add best bid/ask and latency.
+# qdb.get_orderbooks() returns, and add best bid/ask and latency. Null-safe: once the hourly TTL drops a
+# partition under published rows, those rows are served as null rows (stats() missing_rows), and an
+# unguarded bids[0][0] then throws, so the grid could no longer open the table.
 orderbooks = orderbooks.view(
     [
         "timestamp",
         "exchange",
         "symbol",
-        "best_bid = bids[0][0]",
-        "best_ask = asks[0][0]",
-        "bid_prices = bids[0]",
-        "bid_sizes = bids[1]",
-        "ask_prices = asks[0]",
-        "ask_sizes = asks[1]",
+        "best_bid = bids == null ? NULL_DOUBLE : bids[0][0]",
+        "best_ask = asks == null ? NULL_DOUBLE : asks[0][0]",
+        "bid_prices = bids == null ? null : bids[0]",
+        "bid_sizes = bids == null ? null : bids[1]",
+        "ask_prices = asks == null ? null : asks[0]",
+        "ask_sizes = asks == null ? null : asks[1]",
         # `timestamp` is the writer's stamp; receipt_timestamp (cryptofeed's own clock, NULL on
         # rows from before that column existed) includes the client flush delay
         "latency_seconds = diffNanos(isNull(receipt_timestamp) ? timestamp : receipt_timestamp, now()) / 1e9",

@@ -43,6 +43,7 @@ PASS = FAIL = 0
 
 def ok(cond, what):
     global PASS, FAIL
+    cond = bool(cond)
     PASS += cond
     FAIL += not cond
     print(("PASS  " if cond else "FAIL  ") + what)

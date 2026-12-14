@@ -331,7 +331,9 @@ for tbl in (HT, HT2):
 sql(
     f"create table {HT} (ts timestamp, sym symbol, id long) timestamp(ts) partition by hour wal"
 )
-N, STEP = 4_000_000, 3_000  # 4M rows, one per 3 ms: 3.3 h = 4-5 hourly partitions
+# QDB_HIST_ROWS: fewer rows on a small host (same 3.3 h span, so still 4-5 hourly partitions)
+N = int(os.environ.get("QDB_HIST_ROWS", "4000000"))
+STEP = 12_000_000_000 // N  # 4M rows: one per 3 ms
 base = (NOW // 1000 // 3_600_000_000) * 3_600_000_000 - 6 * 3_600_000_000
 sql(
     f"insert into {HT} select cast({base} + (x - 1) * {STEP} as timestamp), "
