@@ -546,7 +546,10 @@ burst.read(quiet=0.5)
 nm = len(burst.rows) - n0
 # at most one marker per pubsub.progress.min.millis (100) while the txns pass, whatever the burst took
 cap = int(t_burst / 0.1) + 3
-ok(0 < nm <= min(cap, 30), f"60 filtered txns in {t_burst:.2f} s -> {nm} markers, rate limited (<= {cap})")
+ok(
+    0 < nm <= min(cap, 30),
+    f"60 filtered txns in {t_burst:.2f} s -> {nm} markers, rate limited (<= {cap})",
+)
 # SNAPSHOT + PROGRESS and SINCE + PROGRESS parse and start with the snapshot rows, then markers
 snap = Stream(f"SUBSCRIBE {PT} SNAPSHOT ALL PROGRESS 200")
 rows = snap.read(quiet=1.0, timeout=3)  # every snapshot row, then heartbeat markers (200 ms idle)
