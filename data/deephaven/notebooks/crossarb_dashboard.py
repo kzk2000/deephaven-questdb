@@ -23,7 +23,7 @@ Other top-level names are prefixed `ca_` so they do not collide with other noteb
 
 Data flow (why the push path): an arbitrage window can last tens of milliseconds, so the board
 reads the `orderbooks` and `bbo` tables (bbo = Hyperliquid's 1-level top of book, whose full
-book channel updates only every ~10 s) through QuestDB push subscriptions (qdb_java.push_table, rows
+book channel updates only every ~10 s) through QuestDB push subscriptions (qdb_live.push_table, rows
 reach Deephaven ~ms after the commit) instead of a polled feed (0.25 s+) or the position
 addressed TableDataService table (~0.4 s). Only the best level is needed, so the book arrays
 are reduced to scalars at once and Deephaven keeps small state:
@@ -52,7 +52,7 @@ import crossarb_lib
 import deephaven.plot.express as dx
 import deephaven.ui as ui
 import qdb_feed
-import qdb_java
+import qdb_live
 from deephaven import DynamicTableWriter, agg, dtypes, merge, new_table, time_table
 from deephaven.column import double_col, long_col, string_col
 from deephaven.execution_context import get_exec_ctx
@@ -138,12 +138,12 @@ with _ca_persist.open():
     _ca_book_syms = ca_lib.book_symbols()
     if _ca_registry.get("book_syms") != _ca_book_syms:
         if "books_q" in _ca_registry:
-            qdb_java._QuestDb.close("orderbooks")  # only this notebook subscribes to orderbooks
+            qdb_live._QuestDb.close("orderbooks")  # only this notebook subscribes to orderbooks
             del _ca_registry["books_q"]
         _ca_registry["book_syms"] = _ca_book_syms
     if "books_q" not in _ca_registry:
         # a new subscription: one made before receipt_timestamp existed lacks that column
-        _ca_push = qdb_java.push_table(
+        _ca_push = qdb_live.push_table(
             "orderbooks", snapshot=CA_SNAPSHOT, capacity=0, symbols=_ca_book_syms
         )
         _ca_registry["books_q"] = (
@@ -161,11 +161,11 @@ with _ca_persist.open():
     _ca_bbo_syms = ca_lib.bbo_symbols()
     if _ca_registry.get("bbo_syms") != _ca_bbo_syms:
         if "bbo_q" in _ca_registry:
-            qdb_java._QuestDb.close("bbo")  # only this notebook subscribes to bbo
+            qdb_live._QuestDb.close("bbo")  # only this notebook subscribes to bbo
             del _ca_registry["bbo_q"]
         _ca_registry["bbo_syms"] = _ca_bbo_syms
     if "bbo_q" not in _ca_registry:
-        _ca_bbo_push = qdb_java.push_table(
+        _ca_bbo_push = qdb_live.push_table(
             "bbo", snapshot=CA_SNAPSHOT, capacity=0, symbols=_ca_bbo_syms
         )
         _ca_registry["bbo_q"] = (

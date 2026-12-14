@@ -51,7 +51,7 @@ window functions. `ingest_stats` is the only DAY table. Per-table notes: [docs/o
   storage policies and cold tier: `docker/questdb/STORAGE_POLICY.md`, `COLD_STORAGE.md`.
 - `docker/deephaven/plugin/` (`common` / `push` / `tds` jars; `QuestDb.blink/ring/appendOnly`, Java TableDataService):
   [README](docker/deephaven/plugin/README.md).
-- `data/deephaven/notebooks/` (`lib/qdb.py` QWP static reads, `qdb_java.py` push + TDS, `qdb_feed.py` polled views,
+- `data/deephaven/notebooks/` (`lib/qdb.py` QWP static reads, `qdb_live.py` push + TDS, `qdb_feed.py` polled views,
   dashboards): [docs/notebooks.md](docs/notebooks.md).
 - `docker/portal/` (multi-tenant mode: SSO, per-user servers, apps, Claude/MCP): [README](docker/portal/README.md).
 - Tests: `docker/cryptofeed/tests/` ([README](docker/cryptofeed/tests/README.md)), `tests/ops`, portal
@@ -110,5 +110,5 @@ window functions. `ingest_stats` is the only DAY table. Per-table notes: [docs/o
   `src/bybit_ws.py` are cryptofeed subclasses with static symbol lists; Binance has only 20 levels, so deeper depth
   buckets are lower bounds.
 - **Period views write closed buckets only**; poll views with `qdb_feed.feed_query` (never push or TDS them).
-- **Live tables**: `qdb_java.tds_table` (whole table, Java TDS), `push_table` (recent rows), `qdb_feed` (views);
+- **Live tables**: `qdb_live.tds_table` (whole table, Java TDS), `push_table` (recent rows), `qdb_feed` (views);
   `history_seconds` below the table's TTL; the TDS needs the current `qdb.pubsub` plugin.

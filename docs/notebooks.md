@@ -7,8 +7,8 @@ server `notebooks/shared`, read-only). Short list: [notebooks README](../data/de
 
 | Need | Use |
 |---|---|
-| Recent rows, lowest latency | `qdb_java.push_table(table, snapshot="15m", capacity=200_000, symbols=None)`; `capacity=None` append-only, `0` blink |
-| A whole table of any size, exact, paged from QuestDB, new rows pushed | `qdb_java.tds_table(table, history_seconds=600, ...)`: the Java TableDataService ([design](../docker/deephaven/plugin/README.md#java-tabledataservice-qdb-deephaven-tdsjar)) |
+| Recent rows, lowest latency | `qdb_live.push_table(table, snapshot="15m", capacity=200_000, symbols=None)`; `capacity=None` append-only, `0` blink |
+| A whole table of any size, exact, paged from QuestDB, new rows pushed | `qdb_live.tds_table(table, history_seconds=600, ...)`: the Java TableDataService ([design](../docker/deephaven/plugin/README.md#java-tabledataservice-qdb-deephaven-tdsjar)) |
 | A view, `LATEST ON`, aggregate | `qdb_feed.feed_query` (polled) |
 | Raw rows, polled and bounded | `qdb_feed.feed_table` |
 | One-off analysis | `qdb.run_query` / `get_trades` / `get_candles` / `get_orderbooks` (static, QWP) |
@@ -28,10 +28,8 @@ cannot read materialized views (views rewrite buckets).
   `qdb_qwp.schema()` reads the true dimensions from `table_columns()` and adds a `deephaven:type="double[][]"` field
   hint (a zero-row QWP result cannot tell `DOUBLE[]` from `DOUBLE[][]`). `QwpReader(flatten_arrays=True)` gives
   JSON strings.
-- `qdb_java.py`: `push_table`, `tds_table`, `stats()`, `tds_stats(table)`, `close_all()`. `WRITER_STAMPED` (env
-  `QDB_WRITER_STAMPED`, comma separated, replaces the default set `orderbooks,bbo,trades,perps_liquidity`) lists the
-  tables whose designated timestamp comes from the shared writer, for which `tds_table(settle_ms=None)` uses
-  settle 0; others use `CLIENT_STAMPED_SETTLE_MS` (300 ms).
+- `qdb_live.py`: `push_table`, `tds_table`, `stats()`, `tds_stats(table)`, `close_all()`. `tds_table(settle_ms=0)`: settle 0
+  for every table (the shared writer stamps them all); pass `settle_ms=` for a table stamped by another clock.
 - `qdb_feed.py`: polls QuestDB and publishes each row once through a table publisher.
   `feed_table(name, history_seconds=900, capacity=100_000, where=...)` for raw rows (a bounded `ring_table` by
   default; `capacity=None` opts into unbounded append-only; rows appear within ~0.25 s and late rows are appended,
@@ -47,7 +45,7 @@ cannot read materialized views (views rewrite buckets).
 
 ## Notebooks
 
-Top level: `trades_live_java.py` (Java push), `orderbooks_live.py` (Java TDS: binds `orderbooks`,
+Top level: `trades_live_push.py` (Java push), `orderbooks_live.py` (Java TDS: binds `orderbooks`,
 `history_seconds=900`, adds `latency_seconds` from `receipt_timestamp`), `ingest_dashboard.py` (worker health from
 `ingest_health`), `trades_chart_live.py` (TradingView candles + volume, tick lines; `tds_table("trades",
 history_seconds=600)`; the `tvl` plugin 0.0.1 has no `tvl.legend`; candles are binned with `agg_by` because the
@@ -76,7 +74,7 @@ deephaven/deephaven-plugins); the only code-side fix would be not re-keying, whi
 
 `crossarb_dashboard.py` (+ `lib/crossarb_lib.py`, tests `docker/cryptofeed/tests/unit/test_crossarb_lib.py`): gross
 and net edge per ordered venue pair for linear perps on the 5 venues for BTC/ETH/SOL, on the `orderbooks` + `bbo`
-push feeds (`qdb_java.push_table`, ms latency, not polled). STALE pairs are never counted; USDC venues (Deribit,
+push feeds (`qdb_live.push_table`, ms latency, not polled). STALE pairs are never counted; USDC venues (Deribit,
 Hyperliquid) vs USDT venues include the USDT/USDC basis (not FX-adjusted). Quote time = `receipt_timestamp`; the
 per-venue latest quote is `agg sorted_last` on it (merging the `orderbooks` and `bbo` subscriptions: newest
 `receipt_timestamp` per venue wins).

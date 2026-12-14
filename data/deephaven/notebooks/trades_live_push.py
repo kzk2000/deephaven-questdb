@@ -5,9 +5,9 @@
 # (row created -> Deephaven listener): p50 ~3-7 ms with a 2-10 ms client flush; with a 100 ms
 # flush the flush itself dominates (p50 ~60 ms). cryptofeed flushes every 50 ms.
 #
-#   exec(open('/data/storage/notebooks/trades_live_java.py').read())
+#   exec(open('/data/storage/notebooks/trades_live_push.py').read())
 
-from qdb_java import push_table, stats
+from qdb_live import push_table, stats
 
 trades_log = push_table("trades", snapshot="15m", capacity=500_000)
 

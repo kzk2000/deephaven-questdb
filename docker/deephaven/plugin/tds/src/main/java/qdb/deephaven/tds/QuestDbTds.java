@@ -801,7 +801,7 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
     }
 
     /**
-     * Per-table counters as JSON (Python: {@code qdb_java.tds_table(...).stats()}): size (published rows),
+     * Per-table counters as JSON (Python: {@code qdb_live.tds_table(...).stats()}): size (published rows),
      * late_rows, unattributed (extra rows no exclusion explained), unresolved_keys, lag_ms (now minus the
      * watermark: how far behind real time the published rows are), ms_since_last_batch, settle_ms (current, after
      * safety-net raises), key store size, progress (caught-up txn from markers), read counters, failure.

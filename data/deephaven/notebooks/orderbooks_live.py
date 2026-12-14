@@ -1,4 +1,4 @@
-# Live Orderbooks from QuestDB - Java TableDataService (qdb_java.tds_table)
+# Live Orderbooks from QuestDB - Java TableDataService (qdb_live.tds_table)
 #
 # History is paged from QuestDB, every new row is pushed over QuestDB's pub/sub port (:9010) and
 # appended as it arrives. bids/asks are double[][] ([[prices], [sizes]]).
@@ -8,7 +8,7 @@
 #
 # Usage: run this file; it creates an 'orderbooks' table that keeps ticking.
 
-from qdb_java import tds_table
+from qdb_live import tds_table
 
 # orderbooks has TTL 1 HOUR: QuestDB drops whole hour partitions, so start 15 min back.
 HISTORY_SECONDS = globals().get("HISTORY_SECONDS", 900)

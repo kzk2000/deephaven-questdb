@@ -22,11 +22,11 @@ sees the table through Barrage, whose minimum update interval is 100 ms in compo
   `where` is a symbol filter from `QuestDb.symbolFilter(column, values...)`, applied in QuestDB.
   `snapshot` is `"15m"` (s|m|h|d), `"ALL"`, `"SINCE <ticks>"` or null (live only).
   - blink: only the rows of the current cycle; ring: the last `capacity` rows; append-only: every row (grows).
-- Python: `data/deephaven/notebooks/lib/qdb_java.py`, `push_table(table, snapshot="15m", capacity=200_000, symbols=None)`:
+- Python: `data/deephaven/notebooks/lib/qdb_live.py`, `push_table(table, snapshot="15m", capacity=200_000, symbols=None)`:
   `capacity=0` is a blink table, `N` a ring table, `None` append-only.
 
   ```python
-  from qdb_java import push_table
+  from qdb_live import push_table
   trades = push_table("trades")                                  # ring, last 200k rows
   bbo = push_table("bbo", symbols=["BTC-USD"], capacity=50_000)
   last = trades.last_by(["exchange", "symbol"])                  # updates arrive as new rows (qdb_op = 1)
@@ -45,7 +45,7 @@ sees the table through Barrage, whose minimum update interval is 100 ms in compo
   table` in `lastProblem` and the log.
 - **Stall watchdog.** A stream silent for `-Dqdb.stall.seconds` (default 30; 0 disables) is cancelled and
   resubscribed (hub stuck, half-open socket). Counters: `stalls`, `resubscribes`, `lastProblem`,
-  `millisSinceLastBatch()` are fields / methods of `QuestDbSubscription`; `qdb_java.stats()` prints
+  `millisSinceLastBatch()` are fields / methods of `QuestDbSubscription`; `qdb_live.stats()` prints
   rows, batches, resubscribes and skippedOnResume per subscription.
 - **Retries** back off 1, 2, 4, 8 s and stay at 8 s (`QuestDbSubscription.java`); the log gets an error line
   every 2^n consecutive failures from 16 (16, 32, 64, ...), otherwise a warning per failure.
@@ -64,7 +64,7 @@ resumes exactly (SINCE + row-hash dedup) when access returns.
 | Module (dir) | Jar | Package | Contents |
 |---|---|---|---|
 | `common/` | `qdb-deephaven-common.jar` | `qdb.deephaven.common` | shared public API: `PushStream` (connect, bearer token, `SUBSCRIBE`, reconnect backoff, stall watchdog; hands batches to a `Handler`), `QwpColumns` (QWP wire column -> Deephaven column), `ResumeDedup`, `QdbToken`, `ProgressMarkers`, `StreamErrors`, `FailureTracker`, `ArrivalLatency` |
-| `push/` | `qdb-deephaven-push.jar` | `qdb.deephaven` | `QuestDb.blink/ring/appendOnly` and `QuestDbSubscription` (a `PushStream` feeding a `StreamToBlinkTableAdapter`); what `qdb_java.py` calls |
+| `push/` | `qdb-deephaven-push.jar` | `qdb.deephaven` | `QuestDb.blink/ring/appendOnly` and `QuestDbSubscription` (a `PushStream` feeding a `StreamToBlinkTableAdapter`); what `qdb_live.py` calls |
 | `tds/` | `qdb-deephaven-tds.jar` | `qdb.deephaven.tds` | the Java TableDataService (`QuestDbTds`) |
 
 `LatencyProbe` (a listener that measures row age in the test harness) is not in `common`: it lives in `test/src` and is built into the test-only `qdb-deephaven-testprobe.jar` (`build.sh` makes it, `test/run_dh.sh` adds it to the classpath; never on the production classpath). `push` and `tds` depend on `common` only, never on each other. Nothing needed package-private
@@ -141,11 +141,11 @@ directory as `-Dqdb.work`, run `trades_ingest.py` with `QDB_HTTP` set, then `QDB
 
 ## Java TableDataService (`qdb-deephaven-tds.jar`)
 
-`qdb_java.tds_table(table, history_seconds=600, settle_ms=None, symbols=None, ...)` is the default live
+`qdb_live.tds_table(table, history_seconds=600, settle_ms=None, symbols=None, ...)` is the default live
 table for a whole QuestDB table. Plan and status: [docs/plans/java-tds.md](../../../docs/plans/java-tds.md).
 
 ```python
-from qdb_java import tds_table
+from qdb_live import tds_table
 trades = tds_table("trades", history_seconds=600, symbols=["BTC-USD"])
 trades.stats()   # dict: size, late_rows, missing_rows, settle_ms, lag_ms, ...
 ```
@@ -164,10 +164,8 @@ always in RAM.
   QuestDB's TTL can drop a partition under a published row: re-read, that row is served as a null row and
   counted in `missing_rows` (only its own segment is affected). Keep `history_seconds` below the table's TTL
   (`orderbooks` keeps 1-2 h).
-- **Settle.** Rows below the watermark `now - settle` are published. `settle_ms=None` picks 0 for tables in
-  `qdb_java.WRITER_STAMPED` (all four writer-stamped tables by default: `orderbooks`, `bbo`, `trades`,
-  `perps_liquidity`; env `QDB_WRITER_STAMPED` replaces the set) and 300 ms (`CLIENT_STAMPED_SETTLE_MS`, at
-  least the lateness of a client-stamped table) otherwise. A table stamped by something else (for example a
+- **Settle.** Rows below the watermark `now - settle` are published. `qdb_live.tds_table` defaults to
+  `settle_ms=0` for every table (the shared writer stamps `orderbooks`, `bbo`, `trades` and `perps_liquidity`). A table stamped by something else (for example a
   client or exchange clock) must keep a larger settle.
 - **Late rows** (a row arriving below the watermark) are appended at the end, kept in RAM, never evicted, and
   bounded by `max_late_rows` (default 1,000,000); past it the table fails with an error that names the settle
@@ -203,8 +201,8 @@ side mirrors `PythonTableDataService` (`PartitionAwareSourceTable` + `AbstractTa
 
 | Path | Use it for | Latency |
 |---|---|---|
-| `qdb_java.push_table` (push jar) | recent rows of one table, ticking tables, filtered symbols | a few ms to tens of ms (table above) |
-| `qdb_java.tds_table` (tds jar) | the whole table of any size, paged from QuestDB, exact, new rows pushed | tail pushed like push tables (new rows are in RAM when visible); live latency and exactness figures are still to be recorded, see [docs/plans/java-tds.md](../../../docs/plans/java-tds.md) |
+| `qdb_live.push_table` (push jar) | recent rows of one table, ticking tables, filtered symbols | a few ms to tens of ms (table above) |
+| `qdb_live.tds_table` (tds jar) | the whole table of any size, paged from QuestDB, exact, new rows pushed | tail pushed like push tables (new rows are in RAM when visible); live latency and exactness figures are still to be recorded, see [docs/plans/java-tds.md](../../../docs/plans/java-tds.md) |
 | `qdb_feed.feed_query` / `feed_table` | views, `LATEST ON`, aggregates, dashboards (small state tables) | ~0.25 s, polls |
 
 Push needs the `qdb.pubsub` port (9010) and cannot read materialized views (they rewrite rows).

@@ -1,6 +1,6 @@
 """Static QuestDB snapshots as Deephaven tables: run_query, get_trades, get_candles, get_orderbooks.
 
-Live tables are in qdb_java (push / Java TDS) and qdb_feed (polled queries). Static reads go over
+Live tables are in qdb_live (push / Java TDS) and qdb_feed (polled queries). Static reads go over
 QWP only (qdb_qwp).
 """
 

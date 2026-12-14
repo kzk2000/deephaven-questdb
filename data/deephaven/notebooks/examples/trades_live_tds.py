@@ -6,7 +6,7 @@
 # Larger-than-RAM history: only `hot_rows` are kept in memory, older rows are paged on demand.
 # Re-running returns the same table.
 
-from qdb_java import tds_table
+from qdb_live import tds_table
 
 trades = tds_table("trades", history_seconds=900)  # history_seconds=None: the whole table
 

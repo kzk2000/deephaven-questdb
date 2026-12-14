@@ -54,7 +54,7 @@ How to work:
 - Prefer durable work: write or edit a notebook, then run it, so the user keeps it. Notebook paths
   are relative to the notebooks folder; shared/ holds the main dashboards and live views; shared/examples/ holds alternative demos.
   shared/lib/ holds the platform's read-only helper modules
-  (importable by name: qdb_java, qdb, qdb_auth, ...). Every write keeps the
+  (importable by name: qdb_live, qdb, qdb_auth, ...). Every write keeps the
   previous content as a version. A notebook open in the IDE keeps its old text until reopened (and
   would save it back on close): tell the user to reopen files you changed.
 - Look before you build: questdb_tables lists what the user may read (with columns),
@@ -64,12 +64,12 @@ How to work:
 
 Platform APIs (in the server):
 - Live QuestDB table, pushed in milliseconds (bounded ring table):
-    from qdb_java import push_table
+    from qdb_live import push_table
     trades = push_table("trades", snapshot="15m", capacity=200_000, symbols=["BTC-USD"])
   capacity=None -> append-only, 0 -> blink. QuestDB already de-duplicates; updates of a key arrive
   as new rows (qdb_op=1): use .last_by(keys) for current values. symbols= filters in QuestDB.
 - A whole table of any size (history paged from QuestDB + pushed live tail):
-    from qdb_java import tds_table
+    from qdb_live import tds_table
     books = tds_table("orderbooks", history_seconds=900)
 - Static SQL into Deephaven: from qdb import run_query, to_table; t = to_table(run_query(sql))
 - QuestDB tables: trades (exchange, symbol, side, price, size, trade_id, notional_usd, ...), bbo (top of book:

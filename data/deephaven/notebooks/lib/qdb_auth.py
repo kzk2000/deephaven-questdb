@@ -49,7 +49,7 @@ def symbol_filter(values, column="symbol"):
     (QuestDB filters before sending). None/empty -> "" (all rows).
 
     Python subscribers build the statement text
-    here; the Java path (qdb_java) passes the symbols to the plugin's `QuestDb.symbolFilter`,
+    here; the Java path (qdb_live) passes the symbols to the plugin's `QuestDb.symbolFilter`,
     which builds the same clause in Java because the plugin writes the statement itself and
     re-issues it on every resubscribe. Keep the two in step when the clause changes."""
     if not values:

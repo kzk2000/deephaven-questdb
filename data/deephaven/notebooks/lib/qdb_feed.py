@@ -1,7 +1,7 @@
 """
 Append-only ticking Deephaven tables fed from QuestDB.
 
-How it differs from the Java TableDataService live table (qdb_java.tds_table): that one addresses
+How it differs from the Java TableDataService live table (qdb_live.tds_table): that one addresses
 rows by position over a settled, exact prefix. This module needs no positions: a background thread
 polls QuestDB for rows at or after a rolling watermark, de-duplicates them, and publishes each
 new row exactly once through a Deephaven table publisher. Rows are owned by the engine and never

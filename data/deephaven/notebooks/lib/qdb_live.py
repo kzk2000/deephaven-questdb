@@ -1,7 +1,7 @@
 """
 QuestDB push subscriptions as Deephaven tables, ingested in Java (qdb-deephaven-push plugin).
 
-    from qdb_java import push_table
+    from qdb_live import push_table
     trades = push_table("trades")                           # last 200k rows, ticking
     log = push_table("trades", capacity=None)               # append-only, everything since start
     blink = push_table("trades", capacity=0)                # blink: only this cycle's rows
@@ -14,7 +14,6 @@ dropped exact re-sends; updates arrive as new rows (qdb_op = 1): use last_by(key
 """
 
 import json
-import os
 
 import jpy
 import qdb_auth
@@ -64,21 +63,6 @@ def close_all():
     _QuestDb.closeAll()
 
 
-# Tables whose designated timestamp comes from one writer clock in commit order: settle 0. On this tree all
-# four tables below are writer-stamped. Override without editing: `qdb_java.WRITER_STAMPED |= {...}` before
-# create, or env QDB_WRITER_STAMPED (comma separated, replaces the default set).
-WRITER_STAMPED = set(
-    t.strip()
-    for t in os.environ.get("QDB_WRITER_STAMPED", "orderbooks,bbo,trades,perps_liquidity").split(
-        ","
-    )
-    if t.strip()
-)
-CLIENT_STAMPED_SETTLE_MS = (
-    300  # >= the measured lateness of client-stamped tables (trades: ~0.1 s max)
-)
-
-
 class TdsTable(Table):
     """A Java TDS table; `.stats()` returns the per-table counters as a dict."""
 
@@ -93,7 +77,7 @@ class TdsTable(Table):
 def tds_table(
     table_name,
     history_seconds=600,
-    settle_ms=None,
+    settle_ms=0,
     hot_rows=200_000,
     host=DEFAULT_HOST,
     http_port=9000,
@@ -110,7 +94,7 @@ def tds_table(
     counted once (pinned to one QuestDB transaction) and paged from QuestDB, then every pushed row appended
     the moment it is received (folded on the receiving thread, tail served from RAM).
 
-    settle_ms: None = 0 for WRITER_STAMPED tables, CLIENT_STAMPED_SETTLE_MS otherwise. A safety net raises it
+    settle_ms: 0 by default (every table is stamped by the one writer, in commit order). A safety net raises it
         (up to settle_cap_ms, logged) when rows keep arriving late.
     symbols: only these values of `symbol_column` (filtered in QuestDB: stream, history counts, pages).
     progress: ask for PROGRESS markers (cold page reads stop waiting as soon as the stream caught up; ignored
@@ -119,8 +103,6 @@ def tds_table(
         with a "resync" error.
     Needs `qdb-deephaven-tds.jar`. Returns the same table on a re-run. `.stats()` gives size, late_rows,
     unattributed, unresolved_keys, lag_ms, settle_ms, ... as a dict."""
-    if settle_ms is None:
-        settle_ms = 0 if table_name in WRITER_STAMPED else CLIENT_STAMPED_SETTLE_MS
     Long = jpy.get_type("java.lang.Long")
     opts = jpy.get_type("java.util.HashMap")()
     opts.put("history_seconds", Long(-1 if history_seconds is None else int(history_seconds)))

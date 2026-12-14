@@ -67,7 +67,7 @@ repository scripts. It contains six main entry points:
 
 - `perps_dashboard.py`: liquidity, prices, basis and flow.
 - `ingest_dashboard.py`: worker health and ingestion metrics.
-- `trades_live_java.py`: recent trades through Java push.
+- `trades_live_push.py`: recent trades through Java push.
 - `orderbooks_live.py`: live order books through the Java TableDataService.
 - `trades_chart_live.py`: TradingView charts.
 - `crossarb_dashboard.py`: cross-exchange arbitrage board.
@@ -76,7 +76,7 @@ repository scripts. It contains six main entry points:
 
 `examples/` contains static snapshots and alternate trade-table demos. `lib/`
 contains support modules, available by their existing import names (`qdb`,
-`qdb_java`, `qdb_feed`, etc.). Run a dashboard from the File Explorer or with:
+`qdb_live`, `qdb_feed`, etc.). Run a dashboard from the File Explorer or with:
 
 ```python
 exec(open('/data/storage/notebooks/shared/perps_dashboard.py').read())

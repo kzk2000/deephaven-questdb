@@ -21,7 +21,7 @@ Widgets created:
 import deephaven.plot.tradingview_lightweight as tvl
 import deephaven.ui as ui
 from deephaven import agg
-from qdb_java import tds_table
+from qdb_live import tds_table
 
 # =============================================================================
 # Configuration

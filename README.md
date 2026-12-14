@@ -117,13 +117,13 @@ stack, these files are directly under `notebooks/`.
 |---|---|
 | `perps_dashboard.py` | Perps liquidity, prices, basis, volume and flow |
 | `ingest_dashboard.py` | Worker health and ingestion metrics |
-| `trades_live_java.py` | Recent live trades from the Java push client |
+| `trades_live_push.py` | Recent live trades from the Java push client |
 | `orderbooks_live.py` | Live order books (Java TableDataService) |
 | `trades_chart_live.py` | Interactive TradingView candles and tick charts |
 | `crossarb_dashboard.py` | Cross-exchange arbitrage board (gross/net edge, size, profit) |
 
 `examples/` holds the static and alternative demos (including `portal_publish_demo.py` and
-`trades_live_tds.py`); `lib/` holds the support modules (`qdb`, `qdb_java`, `qdb_feed`, ...). Shared
+`trades_live_tds.py`); `lib/` holds the support modules (`qdb`, `qdb_live`, `qdb_feed`, ...). Shared
 files are read-only in personal servers; save your own notebooks outside `shared/`. Details:
 [notebooks guide](docs/notebooks.md).
 
@@ -134,7 +134,7 @@ exec(open('/data/storage/notebooks/shared/perps_dashboard.py').read())
 # Static query and bounded live subscription, in either deployment.
 import qdb
 snapshot = qdb.get_trades(last_nticks=1000)
-from qdb_java import push_table
+from qdb_live import push_table
 bbo = push_table('bbo', symbols=['BTC-USD'], capacity=200_000)
 ```
 
@@ -172,8 +172,8 @@ Which Deephaven read path to use:
 
 | Need | Use |
 |---|---|
-| Recent rows, lowest latency (a few ms to Deephaven) | `qdb_java.push_table` (`qdb-deephaven-push.jar`) |
-| A whole table of any size, exact, paged from QuestDB, new rows pushed | `qdb_java.tds_table` (Java TableDataService, `qdb-deephaven-tds.jar`; needs the current `qdb.pubsub` plugin: `HISTOGRAM ... WHERE` and `PROGRESS`) |
+| Recent rows, lowest latency (a few ms to Deephaven) | `qdb_live.push_table` (`qdb-deephaven-push.jar`) |
+| A whole table of any size, exact, paged from QuestDB, new rows pushed | `qdb_live.tds_table` (Java TableDataService, `qdb-deephaven-tds.jar`; needs the current `qdb.pubsub` plugin: `HISTOGRAM ... WHERE` and `PROGRESS`) |
 | Results of a view, `LATEST ON` or aggregate (dashboards) | `qdb_feed.feed_query` (polls, small state tables) |
 | One-off analysis | `qdb.get_trades` / `qdb.run_query` (static Arrow over QWP) |
 

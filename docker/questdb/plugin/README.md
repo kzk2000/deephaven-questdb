@@ -357,7 +357,7 @@ All take `QDB_HTTP` / `QDB_PUBSUB` and create and drop throwaway tables; never p
 ## Deephaven
 
 The Deephaven side is [`docker/deephaven/plugin`](../../deephaven/plugin/README.md): push tables
-(`qdb_java.push_table`) and the Java TableDataService (`qdb_java.tds_table`, a whole table of any
+(`qdb_live.push_table`) and the Java TableDataService (`qdb_live.tds_table`, a whole table of any
 size paged from QuestDB with a pushed tail). The TDS counts history with `HISTOGRAM` (exact, pinned to one
 transaction) and relies on `PROGRESS`; `docs/history/README.md` points to the retired Python hybrid
 table.

@@ -52,6 +52,6 @@ RUN pip install --no-cache-dir -c /tmp/constraints.txt \
 
 COPY ./config/deephaven.prop /opt/deephaven/config/deephaven.prop
 
-# QuestDB push subscriptions ingested in Java (qdb_java.py): the plugin plus QuestDB's Java client
+# QuestDB push subscriptions ingested in Java (qdb_live.py): the plugin plus QuestDB's Java client
 COPY --from=build /qdb/qdb-deephaven-common.jar /qdb/qdb-deephaven-push.jar /qdb/qdb-deephaven-tds.jar /qdb/questdb-client.jar /opt/qdb/
 ENV EXTRA_CLASSPATH=/opt/qdb/qdb-deephaven-common.jar:/opt/qdb/qdb-deephaven-push.jar:/opt/qdb/qdb-deephaven-tds.jar:/opt/qdb/questdb-client.jar

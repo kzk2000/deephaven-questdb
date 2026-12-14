@@ -9,7 +9,7 @@ These are merged on the local integration branches `integration/all` and `integr
 it) but not yet on `master`:
 
 - **Java TableDataService** (`java-tds/spike`, `java-tds/spike-ci`, `java-tds/core*`, `java-tds/phase1`,
-  `java-tds/phase1-fixes`): `qdb_java.tds_table` over `qdb-deephaven-tds.jar`, driven by the pub/sub push
+  `java-tds/phase1-fixes`): `qdb_live.tds_table` over `qdb-deephaven-tds.jar`, driven by the pub/sub push
   stream instead of polling. Design and status: [plans/java-tds.md](plans/java-tds.md).
 - **Deephaven plugin split into jars** (`common`, `push`, `tds`).
 - **Pub/sub `PROGRESS` marker** (`questdb-plugin/progress`) and **`HISTOGRAM ... WHERE`**

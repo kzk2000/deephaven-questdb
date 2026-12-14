@@ -3,16 +3,15 @@
 Branches `java-tds/phase1` and `java-tds/phase1-fixes` (on `java-tds/spike-ci`), merged on the local integration branch `integration/all`; `cleanup/java-tds-default` makes it the default live table. Code: `docker/deephaven/plugin/tds/` (core: `LiveIndex`,
 `HistoryIndex`, `KeyStore`, `PageReader`, `TotalOrder`, `Chunks`; integration: `QuestDbTds`, `TdsLocations`,
 `ChunkBatch`, `Layout`, `Cells`, `QdbClients`, `TdsSchema`), `common/.../ProgressMarkers.java`, Python
-`data/deephaven/notebooks/lib/qdb_java.py` (`tds_table`).
+`data/deephaven/notebooks/lib/qdb_live.py` (`tds_table`).
 
 ## Design (decided)
 
 - Speed first. Rows from `SUBSCRIBE t SINCE w0` are folded into `LiveIndex` on the receiving thread, then
   `location.handleUpdate` + `UpdateGraph.requestRefresh()` on the same thread. The tail is served from RAM.
 - One location (`TdsLocations`, mirrors `PythonTableDataService`).
-- Settle: 0 for writer-stamped tables (`qdb_java.WRITER_STAMPED`: `orderbooks`, `bbo`, `trades`, `perps_liquidity`
-  since the shared writer stamps all four), at least the lateness (300 ms) for others. Python
-  `tds_table(settle_ms=None)` picks by `WRITER_STAMPED`.
+- Settle: 0 for every table (the shared writer stamps `orderbooks`, `bbo`, `trades`, `perps_liquidity`); a table
+  stamped by another clock needs `tds_table(settle_ms=...)` of at least its lateness.
 - Late rows (below the watermark) are appended at the end, kept in RAM, bounded by `max_late_rows`.
 - History below w0 is counted once, pinned to one transaction, and paged from QuestDB with range queries.
 
