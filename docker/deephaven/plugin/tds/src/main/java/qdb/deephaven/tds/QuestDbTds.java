@@ -91,6 +91,8 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
     private int[] bc; // our column -> batch column
     private int opCol = -1, seqCol = -1;
     private volatile boolean verifyShape = true;
+    /** the first page with rows QuestDB no longer has logs one WARN */
+    private volatile boolean missingWarned;
     private LiveIndex index; // after install
     private final PreBuffer pre; // batches received before the index exists (bounded)
     private boolean installed;
@@ -745,10 +747,18 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
                 if (index.maxSeq() < target[0]) {
                     readWaitTimeouts.incrementAndGet(); // the newest txns produced no pushed rows (no PROGRESS marker yet)
                 }
-                index.recordRead(p);
+                // PageReader.read already recorded the page's extra / missing counts
             }
         } else {
             hotReads.incrementAndGet();
+        }
+        if (p.missing() > 0 && !missingWarned) {
+            missingWarned = true;
+            log.warn().append("questdb tds ").append(tableName).append(": ").append(p.missing())
+                    .append(" published rows are no longer in QuestDB (a TTL partition drop or a DELETE)")
+                    .append("; they are served as null rows from now on (stats missing_rows): keep formulas")
+                    .append(" null-safe (e.g. bids == null ? NULL_DOUBLE : bids[0][0]) and history_seconds")
+                    .append(" below the table's TTL").endl();
         }
         return p;
     }

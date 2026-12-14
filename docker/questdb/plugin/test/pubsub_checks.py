@@ -325,6 +325,7 @@ print("--- HISTOGRAM ... WHERE: large range off the pub/sub thread, cap, column 
 # QDB_HIST_CAP = the server's pubsub.histogram.max.rows (QDB_PUBSUB_HISTOGRAM_MAX_ROWS) when the
 # disposable container sets a small one; unset = the 50,000,000 default (the over-cap check is skipped)
 HIST_CAP = int(os.environ.get("QDB_HIST_CAP", "0"))
+BASELINE_S = 10.0  # bystander gap measured without a HISTOGRAM first
 HT, HT2 = "ps_hist", "ps_hist_top"
 for tbl in (HT, HT2):
     sql(f"drop table if exists {tbl}")
@@ -389,6 +390,12 @@ def collect():
 threading.Thread(target=feed, daemon=True).start()
 threading.Thread(target=collect, daemon=True).start()
 time.sleep(1.0)
+# baseline: the same subscriber and feed without a HISTOGRAM, so a CPU-capped or busy server (whose
+# scheduler alone makes gaps) is judged by what the HISTOGRAM adds, not by an absolute number
+b_start = time.time()
+time.sleep(BASELINE_S)
+b_arr = [a for a in arrivals if b_start <= a <= time.time()]
+b_gap = max((b - a for a, b in zip(b_arr, b_arr[1:])), default=9.9)
 span_hi = hhi if not HIST_CAP else hlo + (HIST_CAP // 2) * STEP  # under the cap when one is set
 t_start = time.time()
 got, end = hist_rows(HT, hlo, span_hi, hw, "WHERE sym IN ('A', 'C')")
@@ -406,8 +413,9 @@ inside = [a for a in arrivals if t_start <= a <= t_end]
 gaps = [b - a for a, b in zip(inside, inside[1:])]
 mx = max(gaps) if gaps else 9.9
 ok(
-    len(inside) >= 5 and mx < 0.050,
-    f"bystander subscriber max gap {mx * 1000:.0f} ms < 50 ms during the query ({len(inside)} rows)",
+    len(inside) >= 5 and len(b_arr) >= 5 and mx <= b_gap + 0.050,
+    f"bystander subscriber max gap {mx * 1000:.0f} ms during the query ({len(inside)} rows) <= "
+    f"baseline {b_gap * 1000:.0f} ms without it ({len(b_arr)} rows, {BASELINE_S:.0f} s) + 50 ms",
 )
 bys_end = bys.ended
 ok(bys_end is None, f"bystander still subscribed ({bys_end})")

@@ -162,8 +162,12 @@ always in RAM.
 
 - **History.** `history_seconds` bounds how far back the table starts (`None` / negative = the whole table).
   QuestDB's TTL can drop a partition under a published row: re-read, that row is served as a null row and
-  counted in `missing_rows` (only its own segment is affected). Keep `history_seconds` below the table's TTL
-  (`orderbooks` keeps 1-2 h).
+  counted in `missing_rows` (only its own segment is affected; the first such page logs one WARN). The table
+  keeps all rows since it started, so on `orderbooks` (TTL 1 hour) this happens about an hour after start
+  whatever `history_seconds` is: formulas over object / array columns must be null-safe, e.g.
+  `best_bid = bids == null ? NULL_DOUBLE : bids[0][0]` (an unguarded `bids[0][0]` throws a
+  NullPointerException and the grid cannot open the table). Regression check: `test/tds/ttl_drop.py`; a clean
+  head (one location per partition, removed with it) is an open item in `docs/plans/java-tds.md`.
 - **Watermark and settle.** Rows below the watermark W are published, W = min(`now - settle`, newest pushed
   timestamp + 1) (`LiveIndex.Config.streamWatermark`, on by default). The second term matters: the shared writer
   stamps `trades`, `orderbooks`, `bbo` and `perps_liquidity` from one clock in commit order, so a later commit never

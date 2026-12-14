@@ -67,6 +67,14 @@ older-plugin fallback.
 
 1. Done 2026-12-13 on the e2e stack: exactness of trades, orderbooks (`double[][]`) and a filtered `bbo` over a
    closed 15 min window, latency, late rows, PROGRESS (`read_wait_timeouts` 0 on the filtered table), a 15 min
-   soak. Still open: a QuestDB restart and a late-upsert replay against the TDS, and the stall watchdog on an idle
-   table (markers should keep it quiet).
+   soak. Done 2026-12-14 (final e2e of `integration/release`): a QuestDB restart and a cryptofeed SIGKILL (spool
+   replay) under live TDS tables (resubscribed by themselves, exact, 0 late / missing), and an idle filtered table
+   (0 resubscribes in 75 s, PROGRESS markers keep the stall watchdog quiet).
 2. Default: done (`cleanup/java-tds-default`, notebooks use `tds_table`, Python backends removed).
+3. Open: rows under a TTL partition drop. The TDS is one append-only `TableLocation` (positions never move or
+   shrink), so rows QuestDB's TTL drops after they were published stay in the table as null rows
+   (`missing_rows`, one WARN per table); formulas over object / array columns must be null-safe
+   (`orderbooks_live.py`). A clean head needs one location per QuestDB partition with
+   `TableUpdateMode.ADD_REMOVE` and location removal when the partition is dropped (`LiveIndex` segments per
+   location, page reads per location, the history count per partition): a redesign, not done in the release.
+   Regression check of the current behaviour: `docker/deephaven/plugin/test/tds/ttl_drop.py`.

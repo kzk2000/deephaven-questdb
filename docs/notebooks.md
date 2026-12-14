@@ -109,6 +109,8 @@ per-venue latest quote is `agg sorted_last` on it (merging the `orderbooks` and 
 ## Java TDS in notebooks
 
 `history_seconds` bounds how far back a table starts; keep it below the table's TTL (`orderbooks` keeps 1-2 h, the
-notebook uses 900 s). Counters: `table.stats()` (late_rows, missing_rows, settle_ms, lag_ms, ...). A refused
+notebook uses 900 s). A table keeps every row since it started, so once QuestDB's TTL drops a partition under
+published rows (orderbooks: about an hour after start) those rows read as null rows (`missing_rows`, one WARN):
+keep formulas over array / object columns null-safe (`orderbooks_live.py`: `bids == null ? NULL_DOUBLE : bids[0][0]`). Counters: `table.stats()` (late_rows, missing_rows, settle_ms, lag_ms, ...). A refused
 `SUBSCRIBE ... PROGRESS` or `HISTOGRAM ... WHERE` fails `tds_table` at start ("the QuestDB pub/sub plugin (qdb.pubsub) is too old"): the QuestDB image
 must carry the current plugin. A DH editor closing a notebook writes its buffer back to the file (see CLAUDE.md).
