@@ -62,6 +62,17 @@ def books_writer_env(settings):
     return env
 
 
+def per_worker_env(env=None):
+    """books_writer: per_worker: several processes stamp orderbooks / bbo from their own
+    clocks, so commits interleave out of order and readers (TDS settle, `LATEST ON`) that
+    assume commit-ordered stamps see late rows. Unless QUESTDB_SERVER_TS is set explicitly,
+    those two tables then use QuestDB's server stamp (commit order; trades never do)."""
+    env = os.environ if env is None else env
+    if not env.get("QUESTDB_SERVER_TS"):
+        env["QUESTDB_SERVER_TS"] = "1"
+    return env
+
+
 def init_tables():
     host = default_host()
     subprocess.run([sys.executable, "src/init_questdb_tables.py", host], check=False)
@@ -75,6 +86,10 @@ def main():
     print(f"[supervisor] {cfg_path}: {len(plan.workers)} workers\n{plan.summary()}", flush=True)
     if os.environ.get("INGEST_SKIP_INIT") != "1":
         init_tables()
+    # every child (workers, books writer, perps) inherits the flush mode; the env var wins
+    os.environ["QUESTDB_FLUSH_MODE"] = os.environ.get("QUESTDB_FLUSH_MODE") or plan.settings.get(
+        "flush_mode", "adaptive"
+    )
     mode = (os.environ.get("BOOKS_WRITER") or plan.settings.get("books_writer", "shared")).lower()
     if mode not in BOOKS_WRITER_MODES:
         sys.exit(f"BOOKS_WRITER must be one of {BOOKS_WRITER_MODES}, got {mode!r}")
@@ -92,6 +107,8 @@ def main():
         ]
     else:
         os.environ.pop("BOOKS_SOCKET", None)
+        per_worker_env()
+        print(f"[supervisor] QUESTDB_SERVER_TS={os.environ['QUESTDB_SERVER_TS']}", flush=True)
     print(f"[supervisor] books_writer: {mode}", flush=True)
     children = (
         shared

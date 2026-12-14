@@ -33,6 +33,7 @@ def test_trades_has_contract_and_notional_columns():
         "contract_type",
         "notional_usd",
         "exchange_timestamp",
+        "receipt_timestamp",
     ]
 
 

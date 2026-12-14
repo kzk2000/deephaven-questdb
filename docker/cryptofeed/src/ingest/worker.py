@@ -81,7 +81,9 @@ async def amain(plan, index):
         auto_flush_interval_ms=plan.settings.get("flush_ms"),
         sender_id=f"ingest-w{index}",
     )
-    writer = route_books(writer, label=f"w{index}")  # orderbooks + bbo -> the shared writer
+    writer = route_books(
+        writer, label=f"w{index}"
+    )  # trades + orderbooks + bbo -> the shared writer
     trade_venues = sorted(
         {s.exchange.split(":")[-1].upper() for s in shards if s.channel == "trades"}
     )

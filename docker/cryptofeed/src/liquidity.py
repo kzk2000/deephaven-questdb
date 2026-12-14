@@ -107,27 +107,58 @@ class DeepBooks:
         self._clock = clock
         self._lock = threading.Lock()
         self._books: Dict[tuple, tuple] = {}
+        self._receipts: Dict[tuple, float] = {}
 
-    def update(self, symbol, n_sig_figs, bid_prices, bid_sizes, ask_prices, ask_sizes):
+    def update(
+        self, symbol, n_sig_figs, bid_prices, bid_sizes, ask_prices, ask_sizes, receipt=None
+    ):
         with self._lock:
             self._books[(symbol, n_sig_figs)] = (
                 self._clock(),
                 (bid_prices, bid_sizes, ask_prices, ask_sizes),
             )
+            if receipt is not None:
+                self._receipts[(symbol, n_sig_figs)] = receipt
+            else:  # a receipt of an older book must not describe this one
+                self._receipts.pop((symbol, n_sig_figs), None)
+
+    def newest_receipt(self, symbol):
+        """Receipt time (epoch s) of the newest fresh aggregated book of `symbol`, or None:
+        what `extend` adds is as recent as this."""
+        with self._lock:
+            now = self._clock()
+            found = [
+                self._receipts[key]
+                for key, (stamp, _) in self._books.items()
+                if key[0] == symbol and key in self._receipts and now - stamp <= self._max_age
+            ]
+        return max(found) if found else None
 
     def extend(self, symbol, bid_prices, bid_sizes, ask_prices, ask_sizes):
         """The raw book with every fresh aggregated book appended beyond its edge (finest first)."""
+        return self.extend_with_receipt(symbol, bid_prices, bid_sizes, ask_prices, ask_sizes)[:4]
+
+    def extend_with_receipt(self, symbol, bid_prices, bid_sizes, ask_prices, ask_sizes):
+        """`extend` plus the newest receipt time (epoch s, None if none was given) of the
+        aggregated books it appended, read under the same lock as the books: an update
+        arriving in between cannot make the receipt newer than the data."""
         with self._lock:
-            levels = sorted((n, entry) for (sym, n), entry in self._books.items() if sym == symbol)
             now = self._clock()
-        for n_sig_figs, (stamp, (bp, bs, ap, a_s)) in sorted(levels, reverse=True):
-            if now - stamp > self._max_age:
-                continue
+            levels = [
+                (n, entry, self._receipts.get((sym, n)))
+                for (sym, n), entry in self._books.items()
+                if sym == symbol and now - entry[0] <= self._max_age
+            ]
+        used = [r for _, _, r in levels if r is not None]
+        receipt = max(used) if used else None
+        for n_sig_figs, (stamp, (bp, bs, ap, a_s)), _ in sorted(
+            levels, key=lambda x: x[0], reverse=True
+        ):
             mid_price = (np.max(bid_prices) + np.min(ask_prices)) / 2.0
             step = bucket_step(mid_price, n_sig_figs)
             bid_prices, bid_sizes = extend_side(bid_prices, bid_sizes, bp, bs, step, is_bid=True)
             ask_prices, ask_sizes = extend_side(ask_prices, ask_sizes, ap, a_s, step, is_bid=False)
-        return bid_prices, bid_sizes, ask_prices, ask_sizes
+        return bid_prices, bid_sizes, ask_prices, ask_sizes, receipt
 
 
 def compute_liquidity(
