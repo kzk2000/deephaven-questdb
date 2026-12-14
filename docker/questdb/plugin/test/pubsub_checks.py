@@ -17,9 +17,8 @@ import time
 
 import pyarrow as pa
 import questdb
-from _qdb import HTTP, ilp, sql  # noqa: F401
+from _qdb import HTTP, PUBSUB, ilp, sql  # noqa: F401
 
-PUBSUB = os.environ.get("QDB_PUBSUB", "localhost:9010")
 PASS = FAIL = 0
 
 

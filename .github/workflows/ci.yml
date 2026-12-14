@@ -241,6 +241,7 @@ jobs:
         env:
           QDB_HTTP: http://127.0.0.1:9000
           QDB_PUBSUB: 127.0.0.1:9010
+          QDB_TEST_ALLOW_DEFAULT_PORTS: "1"  # CI's throwaway QuestDB on the default ports
         run: python docker/questdb/plugin/test/pubsub_checks.py
       - name: qdb.acl checks (second container with access control)
         env:

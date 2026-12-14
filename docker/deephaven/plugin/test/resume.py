@@ -15,7 +15,7 @@ against a running stack (Deephaven :10000 anonymous, QuestDB :9000/:9009) or, wi
 against disposable containers (Deephaven whose host `questdb` is the disposable QuestDB):
 
     uv run --no-project --with pydeephaven --with pandas python resume.py
-    DH_PORT=18000 QDB_HTTP_PORT=19000 QDB_ILP_PORT=19009 uv run ... python resume.py
+    DH_PORT=18000 QDB_HTTP_PORT=19000 uv run ... python resume.py   (ILP: the HTTP port + 9, or QDB_ILP_PORT)
 """
 
 import os
@@ -28,11 +28,11 @@ from pydeephaven import Session
 
 # shared REST helper of the QuestDB plugin tests (QDB_HTTP / QDB_HOST + QDB_HTTP_PORT)
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "questdb/plugin/test"))
-from _qdb import sql  # noqa: E402
+from _qdb import ILP_PORT, require_disposable, sql  # noqa: E402
 
 T = "test_dh_resume"
 DH_PORT = int(os.environ.get("DH_PORT", "10000"))
-ILP_PORT = int(os.environ.get("QDB_ILP_PORT", "9009"))
+require_disposable(DH_PORT)  # (_qdb already refused the default QuestDB ports; ILP = HTTP port + 9)
 
 
 def send(sock, lo, hi):

@@ -4,6 +4,11 @@ plus ~1% exact re-sends (must not reach Deephaven twice)."""
 import os, random, sys, time, urllib.request
 
 QDB_HTTP = os.environ.get("QDB_HTTP", "http://localhost:9000")  # QuestDB REST base URL
+# refuse the stack's default (live) ports: see docker/questdb/plugin/test/_qdb.py
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../questdb/plugin/test"))
+from _qdb import require_disposable  # noqa: E402
+
+require_disposable(QDB_HTTP)
 
 
 def post(body):

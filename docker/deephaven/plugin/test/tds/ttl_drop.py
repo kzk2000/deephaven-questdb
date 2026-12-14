@@ -15,11 +15,17 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 from pydeephaven import Session
 
 QDB = os.environ.get("QDB_HTTP", "http://localhost:9000")
 DH_PORT = int(os.environ.get("DH_PORT", "10000"))
+# refuse the stack's default (live) ports: see docker/questdb/plugin/test/_qdb.py
+sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "questdb/plugin/test"))
+from _qdb import require_disposable  # noqa: E402
+
+require_disposable(QDB, DH_PORT)
 T = "test_tds_ttl"
 
 

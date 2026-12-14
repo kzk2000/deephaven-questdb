@@ -22,11 +22,10 @@ import time
 
 import numpy as np
 import questdb
-from _qdb import HTTP  # noqa: F401
+from _qdb import HTTP, PUBSUB  # noqa: F401
 from _qdb import ilp as _ilp
 from _qdb import sql as _sql
 
-PUBSUB = os.environ.get("QDB_PUBSUB", "localhost:9010")
 PRELOAD = int(sys.argv[1]) if len(sys.argv) > 1 else 300_000
 T = "test_snap_race"
 

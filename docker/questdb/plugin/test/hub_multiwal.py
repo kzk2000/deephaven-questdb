@@ -20,11 +20,10 @@ import threading
 import time
 
 import questdb
-from _qdb import sql
+from _qdb import HOST, ILP_PORT, PUBSUB, require_disposable, sql
 
-HOST = os.environ.get("QDB_HOST", "localhost")
-ILP_PORT = int(os.environ.get("QDB_ILP_PORT", "9009"))
-PUBSUB_PORT = os.environ.get("QDB_PUBSUB_PORT", "9010")
+PUBSUB_PORT = os.environ.get("QDB_PUBSUB_PORT") or PUBSUB.rsplit(":", 1)[1]
+require_disposable(PUBSUB_PORT)
 T = "test_hub_multiwal"
 SECONDS = float(sys.argv[1]) if len(sys.argv) > 1 else 20
 WRITERS = int(sys.argv[2]) if len(sys.argv) > 2 else 8

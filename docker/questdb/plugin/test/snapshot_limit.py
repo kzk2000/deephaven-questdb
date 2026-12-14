@@ -28,10 +28,9 @@ import threading
 import time
 
 import questdb
-from _qdb import HTTP  # noqa: F401
+from _qdb import HTTP, PUBSUB  # noqa: F401
 from _qdb import sql as _sql
 
-PUBSUB = os.environ.get("QDB_PUBSUB", "localhost:9010")
 CONTAINER = os.environ.get("QDB_CONTAINER")
 ROWS = int(sys.argv[1]) if len(sys.argv) > 1 else 3_000_000
 BIG, BY = "test_snap_big", "test_snap_by"
