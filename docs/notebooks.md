@@ -88,8 +88,18 @@ per-venue latest quote is `agg sorted_last` on it (merging the `orderbooks` and 
   `DynamicTableWriter` tables the pair formulas join against, so a switch or parameter edit rebuilds nothing.
 - Episode state is bounded: the tracker keeps closed episodes 24 h / 5,000 (`KEEP_HOURS` / `KEEP_EPISODES` in
   `crossarb_lib`); episode changes go through a table publisher into a `ring_table` of 20,000 rows; the log and
-  stats read a per-second snapshot cut to the same window; the `time_table` triggers are blink tables; both push
-  subscriptions carry `symbols=`.
+  stats read the newest 5,000 episodes snapshotted on the 0.2 s pair-sample trigger (same cycle as the samples),
+  cut to the same window; the `time_table` triggers are blink tables; both push subscriptions carry `symbols=`.
+- Browser path of the KPI tiles and the matrix: one "board" table per underlying (its pairs + the 6-minute max +
+  the episode statistics joined on as columns) and one table listener per underlying (`CaLive`, shared by every
+  browser tab) that runs in the update cycle, builds the displayed text (`crossarb_lib.live_model`) and sets the
+  components' state only when that text changed: one render and one document patch per visible change. They used
+  `ui.use_table_data` on four tables: each update copied its table to pandas on deephaven.ui's single executor
+  thread (`deephaven.server.executors`: "serial" and "concurrent" share ONE server thread for every widget and
+  tab), after waiting for the update graph's shared lock, and re-rendered once per table, so a sample cost several
+  renders and whole-document patches per tab (the browser rebuilds the whole element tree per patch). Measured
+  before (e2e, loaded host): KPI sample -> tile in the browser p50 1061 / p90 1742 ms. Measure with
+  `docker/e2e/crossarb_tile_latency.py --url <deephaven>` (read-only, Playwright + Chrome).
 - `ca_hist_raw` is `ring_table(blink tick view .join(pairs, on=[]))`: `snapshot_when(blink_trigger, history=True)`
   throws `AssertionFailure updateToSend.removed.empty()` (removals reach the append-only result), and a
   `ring_table` of an append-only parent never frees it.

@@ -303,3 +303,63 @@ def test_kpi_summary():
     assert k["profit"] == 12.5 and k["best_basis"] is True and k["n_basis"] == 1
     empty = lib.kpi_summary([], [], [], 0.5)
     assert empty["best"] is None and empty["n_episodes"] == 0 and empty["profit"] == 0.0
+
+
+def _board(buy, sell, net, status="OPEN", **kw):
+    r = {
+        "BuyEx": buy, "SellEx": sell, "Pair": f"{buy} > {sell}", "NetBps": net, "GrossBps": net + 4,
+        "SizeUsd": 5000.0, "Age": 0.1, "Status": status, "Stale": status == "STALE",
+        "Open": status == "OPEN", "ThrBps": 0.5, "MaxPair": "OKX (USDT) > Bybit (USDT)",
+        "MaxNet": 6.0, "N": 3, "TotalProfit": 42.0,
+    }  # fmt: skip
+    r.update(kw)
+    return r
+
+
+def _cols(rows):
+    return {c: [r[c] for r in rows] for c in rows[0]} if rows else {}
+
+
+def test_row_cache_applies_listener_updates():
+    np = pytest.importorskip("numpy")
+    cache = lib.RowCache()
+    a, b = _board("OKX (USDT)", "Bybit (USDT)", 1.0), _board("Bybit (USDT)", "OKX (USDT)", -2.0)
+    cache.apply(added=_cols([a, b]))
+    assert len(cache.values()) == 2
+    # a modified row whose key changed: the previous key goes away
+    c = _board("Deribit (USDC)", "OKX (USDT)", 3.0)
+    cache.apply(modified=_cols([c]), modified_prev=_cols([b]))
+    assert {(r["BuyEx"], r["SellEx"]) for r in cache.values()} == {
+        ("OKX (USDT)", "Bybit (USDT)"),
+        ("Deribit (USDC)", "OKX (USDT)"),
+    }
+    cache.apply(removed=_cols([a]))
+    assert [r["NetBps"] for r in cache.values()] == [3.0]
+    # numpy columns (as TableUpdate gives them) become plain Python values
+    cache.apply(modified={k: np.array(v) for k, v in _cols([c]).items()})
+    v = cache.values()[0]
+    assert type(v["NetBps"]) is float and type(v["Stale"]) is bool and type(v["N"]) is int
+
+
+def test_live_model_text_and_change_detection():
+    rows = [
+        _board("OKX (USDT)", "Bybit (USDT)", 2.0),
+        _board("Bybit (USDT)", "OKX (USDT)", -3.0, status="-"),
+    ]
+    tiles, venues, cells = lib.live_model(rows)
+    assert tiles[0][:3] == ("Best live net edge", "+2.00 bp", "OKX (USDT) > Bybit (USDT)")
+    assert tiles[0][3] == lib.UP  # 2.0 > ThrBps 0.5
+    assert tiles[1][1] == "1 / 2" and "net > 0.50 bp" in tiles[1][2]
+    assert tiles[2][1] == "+6.00 bp" and tiles[3][1] == "3" and "$42" in tiles[3][2]
+    assert venues == ("OKX (USDT)", "Bybit (USDT)") and len(cells) == 2
+    assert cells[0][:3] == ("OKX (USDT)", "Bybit (USDT)", "+2.00") and cells[0][-1] is False
+    # same display -> equal model (no render); a changed edge -> different model
+    same = [dict(r, Age=0.15) for r in rows]
+    assert lib.live_model(same) == (tiles, venues, cells)
+    assert lib.live_model([dict(rows[0], NetBps=2.5), rows[1]]) != (tiles, venues, cells)
+    # nulls from the joins (no history yet, no episodes) and no rows at all
+    null = [dict(r, MaxNet=-1.7976931348623157e308, MaxPair=None, N=-(2**63)) for r in rows]
+    t = lib.live_model(null)[0]
+    assert t[2][1:3] == ("-", "fresh quotes only") and t[3][1] == "0"
+    empty = lib.live_model([], 0.5)
+    assert empty[0][0][1:3] == ("-", "waiting for quotes") and empty[1] == () and empty[2] == ()
