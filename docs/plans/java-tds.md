@@ -10,8 +10,12 @@ Branches `java-tds/phase1` and `java-tds/phase1-fixes` (on `java-tds/spike-ci`),
 - Speed first. Rows from `SUBSCRIBE t SINCE w0` are folded into `LiveIndex` on the receiving thread, then
   `location.handleUpdate` + `UpdateGraph.requestRefresh()` on the same thread. The tail is served from RAM.
 - One location (`TdsLocations`, mirrors `PythonTableDataService`).
-- Settle: 0 for every table (the shared writer stamps `orderbooks`, `bbo`, `trades`, `perps_liquidity`); a table
-  stamped by another clock needs `tds_table(settle_ms=...)` of at least its lateness.
+- Watermark: W = min(now - settle, newest pushed timestamp + 1) (`LiveIndex.Config.streamWatermark`). The shared
+  writer stamps `orderbooks`, `bbo`, `trades`, `perps_liquidity` from one clock in commit order, so the stream term
+  never passes a row still in flight; W = now alone made the rows stamped since the writer's last flush late in
+  every next commit (fixed 2026-12-13, see Verified).
+- Settle: 0 for every table; a table stamped by another clock needs `tds_table(settle_ms=...)` of at least its
+  lateness.
 - Late rows (below the watermark) are appended at the end, kept in RAM, bounded by `max_late_rows`.
 - History below w0 is counted once, pinned to one transaction, and paged from QuestDB with range queries.
 
@@ -33,7 +37,7 @@ Branches `java-tds/phase1` and `java-tds/phase1-fixes` (on `java-tds/spike-ci`),
 | `double[][]` columns (orderbooks bids/asks): definition from `table_columns()`, total order and key hash by raw bits | done (compiled; live check pending) |
 | `history_seconds` (None/-1 = whole table), `settle_ms`, `max_late_rows` | done |
 | Stats: `tds_table(...).stats()` returns a dict (size, late_rows, unattributed, unresolved_keys, lag_ms, settle_ms, settle_raises, key store, progress_txn, reads, failure) | done |
-| Settle safety net: more than 100 late INSERT rows in 10 s raises the settle to max(2x, 1.25 x the largest lag), capped by `settle_cap_ms` (2 s). It is logged and never lowered. | done |
+| Settle safety net: more than 100 late INSERT rows in 10 s raises the settle to max(2x, 1.25 x the largest lag), capped by `settle_cap_ms` (2 s), a WARN line. Lowered back to `settle_ms` after 60 s without a late row (INFO, `settle_lowers`); a raise after a lowering doubles that wait (up to 64x). | done |
 | `max_late_rows` failure message names the settle, the raises, `settle_ms` / `max_late_rows` | done |
 | PROGRESS marker client (TDS default on, push tables `-Dqdb.progress=true`): markers are split off before decoding, dedup and SINCE bookkeeping. The marker txn feeds `LiveIndex.noteProgress`, so `PageReader` stops waiting as soon as T >= the applied txn. An older plugin is retried without PROGRESS. | done; the plugin side is merged (`questdb-plugin/progress`); not yet run live. The older-plugin fallback is being removed: the TDS requires a plugin with PROGRESS and `HISTOGRAM ... WHERE` |
 
@@ -54,13 +58,15 @@ older-plugin fallback.
 - `ONLY=threads_stress REPEAT=50 ./run_loop.sh`: pass.
 - `build.sh` against Deephaven 43.1's server jars + questdb-client 1.3.13 (image
   `deephaven-qdb:43.1-qdbclient1.3.13`): all three jars compile. `docker/deephaven/Dockerfile` pins 1.3.12 (`QDB_CLIENT_VERSION`).
+- 2026-12-13, e2e stack (QuestDB 2 cpus, Deephaven 2 cpus / -Xmx4g, cryptofeed 1.5 cpus, all 8 venues, orderbooks
+  on), branch `java-tds/smooth`: numbers in [../performance.md](../performance.md) "Java TDS". PROGRESS markers reach
+  the TDS (`markers` > 0, `progress_txn` advances, `read_wait_timeouts` 0) after the plugin's NULL-cell fix; late_rows
+  0 at settle 0 on trades / orderbooks / bbo (filtered); receipt -> listener equal to the push tables.
 
 ## Left
 
-1. Live exactness and latency on a disposable stack (`test/tds/`: `feed.py`, `check.py`, `check_books.py`,
-   `browser_hop.js`). Cover trades, orderbooks (`double[][]`), a filtered `bbo`, a QuestDB restart and a
-   late-upsert replay (trades are writer-stamped now: settle 0).
-2. The PROGRESS marker against the real plugin: check `read_wait_timeouts` stays 0 on a filtered table, and that
-   the stall watchdog stays quiet on an idle one.
-3. Make it the default (`cleanup/java-tds-default`): notebooks use `tds_table`; the Python backends are removed.
-   `perps_liquidity` is writer-stamped too, so it needs no special settle.
+1. Done 2026-12-13 on the e2e stack: exactness of trades, orderbooks (`double[][]`) and a filtered `bbo` over a
+   closed 15 min window, latency, late rows, PROGRESS (`read_wait_timeouts` 0 on the filtered table), a 15 min
+   soak. Still open: a QuestDB restart and a late-upsert replay against the TDS, and the stall watchdog on an idle
+   table (markers should keep it quiet).
+2. Default: done (`cleanup/java-tds-default`, notebooks use `tds_table`, Python backends removed).

@@ -104,5 +104,25 @@ Receipt -> as-of lookahead of the old `perps_liquidity` stamp (venue book time v
 | whole-orderbooks table lost to the hourly TTL | 385,052 published rows lost within the hour by an unbounded backend: why `orderbooks_live.py` bounds `history_seconds` | undated |
 | deephaven.ui coin switch + preset click | 4 `KeyError: 'Key 0 not initialized'` tracebacks (cosmetic, upstream), 0 per minute idle | undated |
 
-Java TDS exactness and latency on a live stack are not yet recorded (see [plans/java-tds.md](plans/java-tds.md)).
+## Java TDS (`qdb_live.tds_table`)
+
+2026-12-13, disposable e2e stack (branch `java-tds/smooth`; QuestDB 2 cpus / 4 GB, Deephaven 2 cpus / -Xmx4g,
+cryptofeed 1.5 cpus, all 8 venues, orderbooks on, shared writer, 50 ms flush), harness `docker/e2e/smooth_probe.py`
+(Python listeners on `receipt_timestamp`, `TdsHops`, push ring tables of the same tables side by side).
+Host load 9-16 during the runs.
+
+| What | Result |
+|---|---|
+| late rows, same stream, 345 s: clock watermark W = now (before) vs stream watermark (now) | trades 1,785 vs 0, orderbooks 356 vs 0, bbo (4 symbols) 331 vs 0; the clock variant's safety net raised the settle 3-8 times to 100-160 ms (on the earlier e2e run: 512 ms orderbooks, 155 ms bbo); the stream variant stays at settle 0, 0 raises, unattributed / missing / extra 0 |
+| receipt -> Python listener p50 / p90 / p99 / max (before: e2e 2026-12-13 morning, settle raised) | trades 303 / - / 364 -> 46 / 79 / 109 / 317 ms; orderbooks 515 / - / 564 -> 42 / 77 / 110 / 328 ms; bbo 158 / - / 234 -> 43 / 79 / 111 / 325 ms |
+| same, push ring table of the same table (reference) | trades 48 / 80 / 111, orderbooks 43 / 78 / 112, bbo 44 / 80 / 115 ms |
+| TdsHops trades / orderbooks / bbo p50 (p99) | arrive (row stamp -> plugin) 43 (103) / 38 (100) / 39 (94) ms, plugin (index + handleUpdate + requestRefresh) 0.11 (1.1) / 0.04 (0.35) / 0.03 (0.3) ms, cycle (-> listener) 1.3 (12) / 0.9 (7.6) / 1.0 (9.1) ms: the time is the writer flush + QuestDB + push, the TDS adds ~1-2 ms |
+| inter-update gaps of the listener (mean / std / p99 / max) | trades 57 / 30 / 147 / 315 ms, orderbooks 51 / 25 / 101 / 317, bbo 114 / 75 / 349 / 489: identical to the push tables (57 / 30 / 146 / 310, 51 / 25 / 102 / 308, 115 / 75 / 350 / 490); 0 gaps > 500 ms |
+| startup `tds_table` (history counted with HISTOGRAM, key store loaded) | trades 600 s = 131,436 rows: 1.0 s (130k keys); orderbooks 900 s = 149,274 rows: 0.20 s; bbo 600 s filtered = 15,880 rows: 0.11 s |
+| first full read of the history (cold pages from QuestDB) | trades `agg_by(count, sum(size))` 131k rows 0.51 s; orderbooks `bids[0][0]` of every row 149k rows 1.4 s; bbo 16k rows 0.10 s |
+| full read while live rows arrive (mostly hot) | trades 171k rows 0.13 s; orderbooks 181k rows (`double[][]`) 0.85 s |
+| a 100 s `docker pause` of the whole stack | 0 late rows after it; orderbooks / bbo resubscribed once (stall watchdog, SINCE resume), trades caught up on its stream |
+| 15 min soak (22:15-22:30 local; the host watchdog paused the stack twice for 80-90 s inside it) | late_rows 0, settle 0, 0 raises, unattributed / missing / extra / read_wait_timeouts 0 on all three; JVM threads 62 flat, QuestDB connections 8 flat, heap after `GC.run` 774 MB with 382k trades + 344k orderbooks + 44k bbo TDS rows (grows with the tables, hot budget 200k rows each); 0 ERROR lines; every WARN is a stall-watchdog reconnect or a `subscription ended` of the pauses; p50 latency and gaps as above, tails dominated by the pauses (push tables identical) |
+| exactness, closed 15 min window after the soak | trades 189,756 rows, notional / price sums equal to QuestDB (1e-6 relative), 189,756 distinct trade ids, 0 duplicate keys; orderbooks 141,953 rows, sums of `bids[0][0]` / `asks[0][0]` equal; bbo (4 symbols) 20,688 rows, bid / ask sums equal |
+
 The retired Python TableDataService measurements are in `git show fbe544c:CLAUDE.md` ([history](history/README.md)).

@@ -91,7 +91,9 @@ problem.
 - Free disk < 20 GB / 10 %, `data/questdb` > 10 GB; with `--pubsub` (`make health` does) a `SUBSCRIBE bbo`
   batch within 8 s (needs the questdb SDK, skipped without).
 - `--orderbooks on|off|auto` (auto: `INGEST_ORDERBOOKS` from the environment, else from
-  `docker inspect cryptofeed`, best effort; off = no `orderbooks` freshness checks, one INFO line instead).
+  `docker inspect cryptofeed`, best effort; off = no `orderbooks` freshness checks, one INFO line instead);
+  `--cryptofeed-container NAME` (env `CRYPTOFEED_CONTAINER`) names the container auto inspects, e.g.
+  `e2e-cryptofeed` for a side stack, which otherwise reads the live one.
 - `--json`, `--webhook URL` (POSTs only when unhealthy; nothing is sent by default).
 
 ## Upgrading QuestDB or Deephaven (runbook)

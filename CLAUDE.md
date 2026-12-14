@@ -111,4 +111,5 @@ window functions. `ingest_stats` is the only DAY table. Per-table notes: [docs/o
   buckets are lower bounds.
 - **Period views write closed buckets only**; poll views with `qdb_feed.feed_query` (never push or TDS them).
 - **Live tables**: `qdb_live.tds_table` (whole table, Java TDS), `push_table` (recent rows), `qdb_feed` (views);
-  `history_seconds` below the table's TTL; the TDS needs the current `qdb.pubsub` plugin.
+  `history_seconds` below the table's TTL; the TDS needs the current `qdb.pubsub` plugin. TDS watermark =
+  min(now - settle, newest pushed stamp + 1): W = now alone made in-flight rows late on every commit.
