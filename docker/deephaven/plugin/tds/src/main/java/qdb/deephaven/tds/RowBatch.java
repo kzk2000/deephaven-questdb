@@ -28,6 +28,17 @@ public interface RowBatch {
      */
     Object key(int i);
 
+    /**
+     * 64-bit hash of {@link #key} for the {@link KeyStore} (called for every pushed row when the store is on, so
+     * implementations should hash the key cells directly, without boxing). Must be equal for equal keys across
+     * batches and across the stream / query paths. The default spreads {@code key(i).hashCode()}, which has only
+     * 32 bits of entropy: fine for tests, not for millions of keys.
+     */
+    default long keyHash(int i) {
+        long h = key(i).hashCode() * 0x9E3779B97F4A7C15L;
+        return h ^ (h >>> 29);
+    }
+
     /** rows [off, off + n): a view or a copy */
     RowBatch slice(int off, int n);
 

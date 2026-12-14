@@ -649,6 +649,284 @@ public final class TdsCoreTests {
         check(TotalOrder.sorted(s, ORDER) == s, "sorted batch is returned as is");
     }
 
+    // ---- phase 1: key store, horizon, pinned history, symbol filter, safety net, progress ----------------
+
+    static long hashOf(long i) {
+        long h = i * 0x9E3779B97F4A7C15L;
+        return h ^ (h >>> 31);
+    }
+
+    static void key_store_add_contains_expire_seal() {
+        KeyStore k = new KeyStore(100, 10, 0);
+        for (long ts = 0; ts < 50; ts++) k.add(ts, hashOf(ts));
+        k.add(-5, 1); // below coveredFrom: ignored
+        check(k.size() == 50 && k.bucketCount() == 5, "size " + k.size() + " buckets " + k.bucketCount());
+        for (long ts = 0; ts < 50; ts++) check(k.contains(ts, hashOf(ts)), "contains " + ts);
+        check(!k.contains(13, hashOf(4)) && !k.contains(3, hashOf(1000)), "other bucket / other key");
+        check(!k.contains(-5, 1) && !k.covers(-5) && k.covers(0), "coverage");
+        k.add(7, 0); // hash 0 is a valid key
+        check(k.contains(7, 0) && !k.contains(17, 0), "zero hash");
+        k.expire(125); // cut 25: buckets [0,10) and [10,20) end at or before it
+        check(k.bucketCount() == 3 && !k.covers(19) && k.covers(20) && !k.contains(5, hashOf(5)), "expired");
+        check(k.contains(20, hashOf(20)) && k.contains(49, hashOf(49)), "kept");
+    }
+
+    /** the brief's sizing case: 300 rows/s for 6 h = 6.48 M keys in 1 h buckets, 8-16 bytes per row */
+    static void key_store_300_rows_per_second_for_6_hours() {
+        long sec = 1_000_000_000L, hour = 3600 * sec;
+        KeyStore k = new KeyStore(6 * hour, hour, 0);
+        long n = 300L * 6 * 3600, step = sec / 300;
+        long t0 = System.nanoTime();
+        for (long i = 0; i < n; i++) k.add(i * step, hashOf(i));
+        long addMs = (System.nanoTime() - t0) / 1_000_000;
+        check(k.size() == n && k.bucketCount() == 6, "size " + k.size());
+        double perRow = (double) k.bytes() / n;
+        check(perRow >= 8 && perRow <= 16, "bytes per row " + perRow);
+        Random rnd = new Random(1);
+        for (int q = 0; q < 200_000; q++) {
+            long i = (rnd.nextLong() & Long.MAX_VALUE) % n;
+            check(k.contains(i * step, hashOf(i)), "member " + i);
+        }
+        int fp = 0;
+        for (int q = 0; q < 200_000; q++) {
+            long i = n + q; // never added
+            if (k.contains((q % n) * step, hashOf(i))) fp++;
+        }
+        check(fp == 0, "false positives " + fp);
+        k.expire(6 * hour + hour + 1); // one hour later: the first bucket goes
+        check(k.bucketCount() == 5 && !k.covers(hour - 1) && k.covers(hour), "horizon");
+        System.out.printf("  key store: %d keys, %.1f MB, %.2f bytes/row, add %d ms%n", n, k.bytes() / 1e6, perRow, addMs);
+    }
+
+    /** a late upsert into an evicted RANGE is decided at once by the key store: nothing waits, re-reads exact */
+    static void late_upsert_answered_by_the_key_store() throws Exception {
+        FakeTable t = new FakeTable();
+        LiveIndex.Config cf = cfg(t, 0, 0, 0, false);
+        cf.keys = new KeyStore(1_000_000, 10, 0);
+        LiveIndex idx = new LiveIndex(cf);
+        for (long now = 1; now <= 60; now++) idx.push(t.commit(r(now - 1, now)), now);
+        idx.push(t.commit(r(0, 500)), 100);
+        idx.setHotBudget(0);
+        List<Long> before = view(idx, t);
+        idx.push(asUpsert(t.commit(r(10, 7001))), 200); // new key
+        idx.push(asUpsert(t.commit(new long[] {20, 21, 5})), 201); // replaces the counted (20, 21)
+        LiveIndex.Stats st = idx.stats();
+        check(st.unresolvedKeys() == 0 && st.keysAnsweredLocally() == 2 && st.keyStoreKeys() == 62,
+                "answered locally: " + st);
+        Page p = idx.read(0, (int) idx.size(), t::fetch);
+        eq(TestBatch.ids(p).subList(0, before.size()), before);
+        check(p.extra() == 0 && p.missing() == 0 && p.unattributed() == 0, "exact: extra " + p.extra());
+        eq(TestBatch.ids(p).subList(before.size(), before.size() + 2), List.of(7001L, 21L));
+    }
+
+    /** an upsert older than the key horizon cannot be decided: the table fails with a resync message */
+    static void upsert_older_than_the_key_horizon_fails_the_table() throws Exception {
+        FakeTable t = new FakeTable();
+        LiveIndex.Config cf = cfg(t, 0, 0, 0, false);
+        cf.keys = new KeyStore(30, 10, 0); // keep 30 ticks of keys
+        LiveIndex idx = new LiveIndex(cf);
+        for (long now = 1; now <= 60; now++) idx.push(t.commit(r(now - 1, now)), now);
+        idx.setHotBudget(0);
+        check(!cf.keys.covers(5) && cf.keys.covers(40), "horizon moved: covered from " + cf.keys.coveredFrom());
+        long size = idx.size();
+        try {
+            idx.push(asUpsert(t.commit(r(5, 9001))), 61);
+            check(false, "must fail");
+        } catch (LiveIndex.TableFailedException e) {
+            check(e.getMessage().contains("Resync") && e.getMessage().contains("key_horizon_seconds"), e.getMessage());
+        }
+        check(idx.size() == size && idx.lateRows() == 0, "nothing added");
+        try {
+            idx.push(t.commit(r(61, 9002)), 62);
+            check(false, "stays failed");
+        } catch (LiveIndex.TableFailedException expected) {
+            // ok
+        }
+        // inside the horizon the same thing is answered
+        FakeTable t2 = new FakeTable();
+        LiveIndex.Config c2 = cfg(t2, 0, 0, 0, false);
+        c2.keys = new KeyStore(30, 10, 0);
+        LiveIndex i2 = new LiveIndex(c2);
+        for (long now = 1; now <= 60; now++) i2.push(t2.commit(r(now - 1, now)), now);
+        i2.setHotBudget(0);
+        i2.push(asUpsert(t2.commit(r(35, 9001))), 61);
+        check(i2.stats().keysAnsweredLocally() == 1 && i2.failure() == null, "covered");
+    }
+
+    /**
+     * History counted at the HISTOGRAM's seqTxn (f0) while the stream was already running (SUBSCRIBE first):
+     * buffered rows committed before the count are dropped, rows after it are late rows, each row once.
+     */
+    static void pinned_history_with_subscribe_before_histogram() throws Exception {
+        FakeTable t = new FakeTable();
+        for (long i = 0; i < 40; i++) t.commit(r(i, 1000 + i));
+        TestBatch snap = t.snapshot(40); // SUBSCRIBE SINCE 40 started: its snapshot (empty) and then the tail
+        TestBatch beforeCount = t.commit(r(12, 77), r(41, 78)); // committed after SUBSCRIBE, before HISTOGRAM
+        long f0 = t.txn;
+        HistoryIndex.Bounds b = t.history(40);
+        long[] starts = Arrays.copyOf(b.bounds(), b.bounds().length - 1), counts = new long[starts.length];
+        for (int k = 0; k < counts.length; k++) counts[k] = b.cum()[k + 1] - b.cum()[k];
+        HistoryIndex.Frozen fr = HistoryIndex.fromPinnedBuckets(0, 40, starts, counts, f0);
+        TestBatch afterCount = t.commit(r(13, 88)); // after HISTOGRAM: late
+        LiveIndex.Config c = new LiveIndex.Config(ORDER, 40, fr.f(), fr.history());
+        c.alignTicks = 1;
+        c.segmentTicks = 20;
+        LiveIndex idx = new LiveIndex(c);
+        idx.push(snap, 41);
+        idx.push(beforeCount, 42);
+        idx.push(afterCount, 43);
+        idx.fold(60);
+        List<Long> v = view(idx, t);
+        check(Collections_count(v, 77) == 1 && Collections_count(v, 88) == 1 && Collections_count(v, 78) == 1, "once");
+        eq(new HashSet<>(v), tableIds(t));
+        check(unique(v) && idx.lateRows() == 1, "late " + idx.lateRows());
+    }
+
+    static void unpinned_count_accepted_only_when_nothing_landed_in_range() {
+        HistoryIndex.Bounds b = HistoryIndex.Bounds.EMPTY_AT_ZERO;
+        check(HistoryIndex.acceptUnpinned(b, 5, 5, -1, new long[0], 0).f() == 5, "still");
+        check(HistoryIndex.acceptUnpinned(b, 5, 9, 8, new long[0], 0) == null, "stream not caught up");
+        check(HistoryIndex.acceptUnpinned(b, 5, 9, 9, new long[] {3, 10}, 2).f() == 9, "rows outside (5, 9]");
+        check(HistoryIndex.acceptUnpinned(b, 5, 9, 12, new long[] {3, 7}, 2) == null, "a row in range at 7");
+        check(HistoryIndex.acceptUnpinned(b, 5, 9, 12, new long[] {7}, 0).f() == 9, "n = 0 ignores the array");
+    }
+
+    /**
+     * Symbol filter: QuestDB filters the stream, the history counts and the page queries alike, so the index and
+     * its key store only ever see the subscribed symbol. Rows of other symbols (val 2 here) land in QuestDB
+     * without a push and must not show up as extra rows; DEDUP keys include the symbol, so an upsert of the
+     * subscribed symbol is judged against its own keys only.
+     */
+    static void symbol_filter_keys_history_and_pages() throws Exception {
+        FakeTable t = new FakeTable();
+        java.util.function.Predicate<TestBatch.Row> mine = x -> x.val() == 1;
+        long id = 1;
+        for (long ts = 0; ts < 30; ts++) {
+            t.commit(new long[] {ts, id++, 1});
+            t.commit(new long[] {ts, id++, 2});
+        }
+        RangeFetcher filtered = (lo, hi) -> {
+            List<TestBatch.Row> o = new ArrayList<>();
+            for (TestBatch.Row x : t.fetch(lo, hi).rowsForTest()) if (mine.test(x)) o.add(x);
+            return TestBatch.of(o);
+        };
+        HistoryIndex.Bounds b = HistoryIndex.fromBuckets(0, 30, new long[] {0, 10, 20}, new long[] {
+                t.all().stream().filter(mine).filter(x -> x.ts() < 10).count(),
+                t.all().stream().filter(mine).filter(x -> x.ts() >= 10 && x.ts() < 20).count(),
+                t.all().stream().filter(mine).filter(x -> x.ts() >= 20 && x.ts() < 30).count()});
+        KeyStore keys = new KeyStore(1_000_000, 10, 0);
+        RowBatch hist = filtered.fetch(0, 30); // the history key load, filtered like everything else
+        for (int i = 0; i < hist.size(); i++) keys.add(hist.ts(i), hist.keyHash(i));
+        LiveIndex.Config c = new LiveIndex.Config(ORDER, 30, t.txn, b);
+        c.alignTicks = 1;
+        c.segmentTicks = 20;
+        c.keys = keys;
+        LiveIndex idx = new LiveIndex(c);
+        check(idx.size() == 30, "only the subscribed symbol is counted: " + idx.size());
+        TestBatch.Row counted = t.all().stream().filter(mine).filter(x -> x.ts() == 5).findFirst().orElseThrow();
+        TestBatch.Row other = t.all().stream().filter(mine.negate()).filter(x -> x.ts() == 6).findFirst().orElseThrow();
+        List<Long> before = TestBatch.ids(idx.read(0, (int) idx.size(), filtered));
+        // replacement of a counted key (same ts, id, symbol): not new
+        // (the plugin sends an UPSERT for any key older than its dedup window, even when QuestDB kept the row as is)
+        idx.push(TestBatch.of(List.of(new TestBatch.Row(5, counted.id(), 1, t.txn + 1, Op.UPSERT))), 40);
+        // the other symbol's row moves into our symbol? no: different symbol = different DEDUP key; a new key of
+        // ours at ts 6 is new even though the other symbol has a row there
+        idx.push(asUpsert(t.commit(new long[] {6, 9001, 1})), 41);
+        t.commit(new long[] {7, other.id() + 100_000, 2}); // other symbol: in QuestDB, never pushed, filtered out
+        check(idx.stats().keysAnsweredLocally() == 2 && idx.stats().unresolvedKeys() == 0, "answered " + idx.stats());
+        Page p = idx.read(0, (int) idx.size(), filtered);
+        eq(TestBatch.ids(p).subList(0, before.size()), before);
+        check(p.extra() == 0 && p.missing() == 0, "exact under the filter: extra " + p.extra() + " missing " + p.missing());
+        eq(TestBatch.ids(p).subList(before.size(), before.size() + 2), List.of(counted.id(), 9001L));
+    }
+
+    /** settle 0 on a table whose rows turn out late: the safety net raises the settle (capped) and says so */
+    static void safety_net_raises_settle_on_late_rows() throws Exception {
+        FakeTable t = new FakeTable(false);
+        LiveIndex.Config c = cfg(t, 0, 0, 0, false);
+        c.safetyNet = true;
+        c.safetyWindowTicks = 100;
+        c.safetyLateRows = 5;
+        c.safetyMaxSettle = 12;
+        List<long[]> told = new ArrayList<>();
+        c.onSettleRaised = (o, nw, late, lag) -> told.add(new long[] {o, nw, late, lag});
+        LiveIndex idx = new LiveIndex(c);
+        long id = 1;
+        for (long now = 1; now <= 10; now++) idx.push(t.commit(r(now - 3, id++)), now); // 3 ticks behind
+        check(idx.settle() >= 3 && idx.settleRaises() == 1 && told.size() == 1, "raised to " + idx.settle());
+        check(told.get(0)[0] == 0 && told.get(0)[1] == idx.settle() && told.get(0)[2] == 6, Arrays.toString(told.get(0)));
+        long lateAfterRaise = idx.lateRows();
+        for (long now = 11; now <= 40; now++) idx.push(t.commit(r(now - 3, id++)), now);
+        check(idx.lateRows() == lateAfterRaise, "no more late rows once settle covers the lag: " + idx.lateRows());
+        for (long now = 41; now <= 80; now++) idx.push(t.commit(r(now - 30, id++)), now); // much later rows
+        check(idx.settle() == 12, "capped at 12: " + idx.settle());
+        idx.fold(200);
+        List<Long> v = view(idx, t);
+        check(unique(v) && v.size() == t.all().size(), "every row once");
+        // an UPSERT / UPDATE flood never raises it (they are below W by nature)
+        LiveIndex.Config c2 = cfg(new FakeTable(), 0, 0, 0, false);
+        c2.safetyNet = true;
+        c2.safetyLateRows = 1;
+        LiveIndex i2 = new LiveIndex(c2);
+        for (long now = 1; now <= 20; now++) i2.push(TestBatch.of(List.of(new TestBatch.Row(-1, now, 0, now, Op.UPSERT))), now + 10);
+        check(i2.settle() == 0 && i2.settleRaises() == 0, "upserts do not count");
+    }
+
+    /** PROGRESS markers: split off before decoding (every column of a marker row is NULL), T taken as caught up */
+    static void progress_markers_are_split_before_decoding() {
+        // a synthetic pushed batch: op, seq and one nullable data column; rows 2 and 5 are markers
+        int[] op = {0, 0, 4, 0, 3, 4, 0};
+        long[] seq = {7, 7, 9, 10, 10, 12, 13};
+        Long[] price = {1L, 2L, null, 4L, 5L, null, 7L};
+        long[] maxT = {-1};
+        int[] data = qdb.deephaven.common.ProgressMarkers.dataRows(op.length, r -> op[r], r -> seq[r], maxT);
+        eq(Arrays.toString(data), "[0, 1, 3, 4, 6]");
+        check(maxT[0] == 12, "marker txn " + maxT[0]);
+        int[] runs = qdb.deephaven.common.ProgressMarkers.runs(data, op.length);
+        eq(Arrays.toString(runs), "[0, 2, 3, 5, 6, 7]");
+        long sum = 0;
+        for (int k = 0; k < runs.length; k += 2) {
+            for (int r = runs[k]; r < runs[k + 1]; r++) sum += price[r]; // NPE if a marker row were decoded
+        }
+        check(sum == 19, "decoded data rows only");
+        long[] none = {-1};
+        check(qdb.deephaven.common.ProgressMarkers.dataRows(3, r -> 0, r -> 1, none) == null && none[0] == -1,
+                "no marker: no allocation, no txn");
+        long[] all = {-1};
+        eq(Arrays.toString(qdb.deephaven.common.ProgressMarkers.dataRows(2, r -> 4, r -> 5 + r, all)), "[]");
+        check(all[0] == 6, "marker-only batch");
+        eq(Arrays.toString(qdb.deephaven.common.ProgressMarkers.runs(null, 4)), "[0, 4]");
+        eq(qdb.deephaven.common.ProgressMarkers.clause(0), " PROGRESS");
+        eq(qdb.deephaven.common.ProgressMarkers.clause(5), " PROGRESS 10");
+        eq(qdb.deephaven.common.ProgressMarkers.clause(100), " PROGRESS 100");
+    }
+
+    /** a cold read waits for the applied txn; a PROGRESS marker (no rows) ends the wait long before the timeout */
+    static void progress_marker_ends_the_page_read_wait() throws Exception {
+        FakeTable t = new FakeTable();
+        Object lock = new Object();
+        LiveIndex idx = coldIndex(t, null);
+        long applied = t.txn + 50; // QuestDB applied 50 more txns of other symbols: no rows for us
+        Thread marker = new Thread(() -> {
+            try {
+                Thread.sleep(30);
+            } catch (InterruptedException e) {
+                return;
+            }
+            synchronized (lock) {
+                idx.noteProgress(applied);
+            }
+        });
+        long t0 = System.nanoTime();
+        marker.start();
+        Page p = PageReader.read(lock, idx, 0, 10, t::fetch, ORDER, () -> applied, 10_000_000_000L);
+        long ms = (System.nanoTime() - t0) / 1_000_000;
+        marker.join();
+        check(ms < 5_000 && idx.maxSeq() >= applied, "waited " + ms + " ms for the marker");
+        check(p.rows() == 10 && p.extra() == 0, "page");
+        check(idx.stats().progressTxn() == applied, "progress stat");
+    }
+
     public static void main(String[] args) throws Exception {
         int failed = 0, run = 0;
         String only = System.getenv("ONLY"); // name filter

@@ -107,6 +107,23 @@ public final class LiveIndex {
         public long settleWindow = -1;
         public int samplesPerBatch = 32;
         public int maxSamples = 4096;
+        /**
+         * Key store answering late upserts into evicted RANGEs at once (see {@link KeyStore}); null = off (they
+         * wait for a {@link KeyProbe} via {@link #resolveUnknownKeys}). With a store, an upsert below
+         * {@link KeyStore#covers} (older than the key horizon or the history key load) fails the table: resync.
+         */
+        public KeyStore keys = null;
+        /**
+         * Settle safety net: when more than {@code safetyLateRows} INSERT rows arrive late (below the watermark)
+         * within {@code safetyWindowTicks}, the settle is raised (to max(2 x settle, 1.25 x the largest lag of
+         * those rows), at most {@code safetyMaxSettle}) and {@code onSettleRaised} is told. It never lowers the
+         * settle again. Off by default (the integration turns it on).
+         */
+        public boolean safetyNet = false;
+        public long safetyWindowTicks = 10_000_000_000L;
+        public long safetyLateRows = 100;
+        public long safetyMaxSettle = 2_000_000_000L;
+        public SettleListener onSettleRaised = null;
 
         /**
          * @param w0 first live watermark: the subscription's SINCE (history below it is in {@code history})
@@ -121,11 +138,18 @@ public final class LiveIndex {
         }
     }
 
+    /** Told when the safety net raises the settle (called under the index lock: log, do not block). */
+    @FunctionalInterface
+    public interface SettleListener {
+        void raised(long oldSettle, long newSettle, long lateRowsInWindow, long maxLagTicks);
+    }
+
     /** Counters ({@link #stats()}). */
     public record Stats(
             long size, int segments, long watermark, long settle, long pendingRows, long hotRows, long lateRows,
             long extraRows, long missingRows, long updatedInPlace, long upsertUnknown, long unattributedExtra,
-            long unresolvedKeys, long metadataBytes) {}
+            long unresolvedKeys, long metadataBytes, long keyStoreKeys, long keyStoreBytes, long keysAnsweredLocally,
+            long settleRaises, long progressTxn, long maxSeq) {}
 
     /** What a page needs, captured under the caller's lock (references to immutable rows, copied exclusions). */
     public record Plan(List<Item> items) {}
@@ -154,7 +178,14 @@ public final class LiveIndex {
     private final int anchorRows;
     private long hotBudget;
     private final boolean adaptive;
-    private final long minSettle, maxSettle, settleWindow;
+    private long minSettle;
+    private final long maxSettle, settleWindow;
+    private final KeyStore keys;
+    private final boolean safetyNet;
+    private final long safetyWindow, safetyLateRows, safetyMaxSettle;
+    private final SettleListener onSettleRaised;
+    private long safeStart = Long.MIN_VALUE / 4, safeCount, safeMaxLag, settleRaises, keysAnsweredLocally;
+    private long progressTxn = -1;
     private final double settleQuantile;
     private final int samplesPerBatch, maxSamples;
 
@@ -206,6 +237,12 @@ public final class LiveIndex {
         samplesPerBatch = c.samplesPerBatch;
         maxSamples = c.maxSamples;
         maxSeq = c.f0;
+        keys = c.keys;
+        safetyNet = c.safetyNet;
+        safetyWindow = c.safetyWindowTicks;
+        safetyLateRows = c.safetyLateRows;
+        safetyMaxSettle = c.safetyMaxSettle;
+        onSettleRaised = c.onSettleRaised;
         long[] b = c.history.bounds(), cum = c.history.cum();
         for (int k = 0; k + 1 < cum.length; k++) {
             long n = cum[k + 1] - cum[k];
@@ -314,7 +351,7 @@ public final class LiveIndex {
      * must exclude it) or a replacement? A hot RANGE is exactly what was counted: decided at once. An evicted
      * one cannot be asked here: the key waits for {@link KeyProbe} ({@link #resolveUnknownKeys}).
      */
-    private void classifyUpsert(int s, long ts, Object key, long seq) {
+    private void classifyUpsert(int s, long ts, Object key, long hash, long seq) {
         if (excluded(s, key)) return; // replaces a late row, already excluded
         List<PendingKey> p = pendingOf(s);
         if (p != null) {
@@ -322,6 +359,11 @@ public final class LiveIndex {
         }
         if (rows[s] != null) {
             if (!rows[s].contains(ts, key)) addExclusion(s, key);
+            return;
+        }
+        if (keys != null) { // covered (checked before any mutation in push): answered locally, exactly
+            keysAnsweredLocally++;
+            if (!keys.contains(ts, hash)) addExclusion(s, key);
             return;
         }
         if (p == null) unres[s] = p = new ArrayList<PendingKey>();
@@ -413,13 +455,16 @@ public final class LiveIndex {
                 below = dropCounted(below);
                 int nl = below == null ? 0 : below.size();
                 if (nl > 0) {
+                    if (keys != null) checkKeyHorizon(below, nl);
                     if (lateRows + nl > maxLateRows) {
                         failed = new TableFailedException("more than " + maxLateRows + " late rows (rows that arrived "
                                 + "after their segment was published; they are kept in RAM and never evicted): "
-                                + (lateRows + nl) + " so far. The writer's timestamps are not in commit order, or "
-                                + "the settle is too small (a client-stamped table needs settle >= its lateness, e.g. "
-                                + "0.3 s; only a writer-stamped table runs at settle 0); raise the settle or "
-                                + "maxLateRows, or fix the stamping.");
+                                + (lateRows + nl) + " so far, settle " + settle + " ticks (" + settleRaises
+                                + " safety-net raises). Either the writer's timestamps are not in commit order or the "
+                                + "settle is below the table's lateness: a client-stamped table needs settle >= its "
+                                + "lateness (e.g. settle_ms=300), only a writer-stamped table runs at settle 0. "
+                                + "Re-create the live table with a larger settle_ms (or max_late_rows if the RAM is "
+                                + "there), or fix the stamping.");
                         throw failed;
                     }
                     grew = true;
@@ -433,10 +478,11 @@ public final class LiveIndex {
                         } else if (op == Op.UPSERT) {
                             upsertUnknown++;
                             int s = rangeOf(below.ts(i));
-                            if (s >= 0) classifyUpsert(s, below.ts(i), below.key(i), below.seq(i));
+                            if (s >= 0) classifyUpsert(s, below.ts(i), below.key(i), below.keyHash(i), below.seq(i));
                         }
                     }
                     lateRows += nl;
+                    if (safetyNet) noteLate(below, nl, receivedTicks);
                     int last = nSeg - 1;
                     if (last >= 0 && kind[last] == LATE) {
                         rows[last].add(below);
@@ -454,8 +500,71 @@ public final class LiveIndex {
                 pendingRows += above.size();
                 pendingUpdates |= updates;
             }
+            if (keys != null) { // after classification: an upsert is judged against the keys before it
+                for (int i = 0; i < n; i++) keys.add(batch.ts(i), batch.keyHash(i));
+                keys.expire(nowTicks);
+            }
         }
         return fold(nowTicks) | grew;
+    }
+
+    /** fails the table (before any mutation) on a late upsert into an evicted RANGE the key store cannot answer */
+    private void checkKeyHorizon(RowBatch below, int nl) {
+        for (int i = 0; i < nl; i++) {
+            if (below.op(i) != Op.UPSERT) continue;
+            long ts = below.ts(i);
+            int s = rangeOf(ts);
+            if (s < 0 || rows[s] != null || keys.covers(ts)) continue;
+            failed = new TableFailedException("late upsert at ts " + ts + " is older than the key store covers (from "
+                    + keys.coveredFrom() + "): it cannot be told from a replacement, so positions of its segment "
+                    + "could shift. Resync: re-create the live table (it counts history again), or raise "
+                    + "key_horizon_seconds to cover how far back the writer upserts.");
+            throw failed;
+        }
+    }
+
+    /** safety net: too many late INSERT rows in the window raise the settle (never lowered again) */
+    private void noteLate(RowBatch below, int nl, long now) {
+        if (now - safeStart > safetyWindow) {
+            safeStart = now;
+            safeCount = 0;
+            safeMaxLag = 0;
+        }
+        for (int i = 0; i < nl; i++) {
+            int op = below.op(i);
+            if (op != Op.INSERT && op != Op.SNAPSHOT) continue; // updates / upserts are below W by nature
+            safeCount++;
+            safeMaxLag = Math.max(safeMaxLag, now - below.ts(i));
+        }
+        if (safeCount <= safetyLateRows) return;
+        long target = Math.max(2 * settle, safeMaxLag + safeMaxLag / 4);
+        target = Math.max(target, alignTicks);
+        target += Math.floorMod(-target, alignTicks);
+        target = Math.min(target, safetyMaxSettle);
+        long lateInWindow = safeCount, lag = safeMaxLag;
+        safeStart = now;
+        safeCount = 0;
+        safeMaxLag = 0;
+        if (target <= settle) return;
+        long old = settle;
+        settle = target;
+        minSettle = Math.max(minSettle, target);
+        settleRaises++;
+        if (onSettleRaised != null) onSettleRaised.raised(old, target, lateInWindow, lag);
+    }
+
+    /**
+     * A progress marker (or any proof) that the stream delivered every row up to {@code txn}: page reads waiting
+     * for QuestDB's applied transaction ({@link PageReader}) stop waiting once it is reached.
+     */
+    public void noteProgress(long txn) {
+        if (txn > maxSeq) maxSeq = txn;
+        if (txn > progressTxn) progressTxn = txn;
+    }
+
+    /** number of safety-net settle raises */
+    public long settleRaises() {
+        return settleRaises;
     }
 
     /** rows of a ts-ordered batch already counted in history (ts < w0 and seq <= f0) removed */
@@ -977,6 +1086,8 @@ public final class LiveIndex {
 
     public Stats stats() {
         return new Stats(size, nSeg, w, settle, pendingRows, hotRows, lateRows, extraRows, missingRows,
-                updatedInPlace, upsertUnknown, unattributedExtra, unresolvedKeys, metadataBytes());
+                updatedInPlace, upsertUnknown, unattributedExtra, unresolvedKeys, metadataBytes(),
+                keys == null ? 0 : keys.size(), keys == null ? 0 : keys.bytes(), keysAnsweredLocally, settleRaises,
+                progressTxn, maxSeq);
     }
 }
