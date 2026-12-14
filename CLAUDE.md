@@ -12,7 +12,7 @@ QuestDB -> QWP queries :9000 (static, polled) + qdb.pubsub push :9010 -> Deephav
 Optional: portal + Traefik + oauth2-proxy (docker-compose.tenants.yml), cold tier (docker-compose.cold.yml)
 ```
 
-Postgres wire :8812 stays exposed by QuestDB (admin/quest); no client of this repo uses it. Services `deephaven`,
+Postgres wire :8812 stays exposed by QuestDB (admin/quest), kept on purpose for external SQL tools and future services; no client in this repo uses it today. Services `deephaven`,
 `questdb`, `cryptofeed` on network `quest_ntw`; limits, JVM options and QuestDB env: [docs/operations.md](docs/operations.md).
 `./data/deephaven` = `/data/storage` (notebooks on PYTHONPATH), `./data/questdb` = QuestDB data (gitignored).
 
