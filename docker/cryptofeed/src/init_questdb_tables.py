@@ -17,6 +17,86 @@ from rest_sql import rest_sql
 # downsampled history), bbo 1 DAYS, perps_trades_10s 2 DAYS, ingest_stats 30 DAYS.
 RETENTION = os.environ.get("QUESTDB_RETENTION", "3 DAYS")
 
+# Partition size of every table and materialized view, fixed at CREATE: QuestDB cannot change it
+# later (an existing table keeps its own; init only warns, see warn_partitions). QuestDB 10.3.0
+# adds 5, 10, 15, 20 and 30 MINUTES (a 10.2.0 server cannot write such a table). A TTL must be a
+# whole number of partitions; its smallest unit is 1 HOUR, so every TTL fits a minute partition.
+# Override per table: QUESTDB_PARTITIONS="orderbooks=5 MINUTES,bbo=15 MINUTES".
+DEFAULT_PARTITIONS = {
+    "trades": "HOUR",
+    "orderbooks": "HOUR",
+    "bbo": "HOUR",
+    "perps_liquidity": "HOUR",
+    "ingest_stats": "DAY",
+    "orderbooks_1s": "HOUR",
+    "perps_liquidity_1m": "HOUR",
+    "perps_trades_10s": "HOUR",
+}
+_PARTITION_UNITS = ("HOUR", "DAY", "WEEK", "MONTH", "YEAR")
+_PARTITION_MINUTES = (5, 10, 15, 20, 30)
+_MINUTES_RE = re.compile(r"^(\d+)\s*MINUTES?$")
+
+
+def normalize_partition(value):
+    """'hour' -> 'HOUR', '5 minute' / '5MINUTES' -> '5 MINUTES' (QuestDB's own spelling in
+    tables()); ValueError for anything QuestDB 10.3.0 does not accept for a WAL table."""
+    text = " ".join(str(value).strip().upper().split())
+    if text in _PARTITION_UNITS:
+        return text
+    m = _MINUTES_RE.match(text)
+    if m and int(m.group(1)) in _PARTITION_MINUTES:
+        return f"{int(m.group(1))} MINUTES"
+    raise ValueError(
+        f"unsupported partition size {value!r}: HOUR, DAY, WEEK, MONTH, YEAR or "
+        f"{', '.join(map(str, _PARTITION_MINUTES))} MINUTES"
+    )
+
+
+def parse_partitions(spec):
+    """'orderbooks=5 MINUTES, bbo=HOUR' -> {'orderbooks': '5 MINUTES', 'bbo': 'HOUR'}."""
+    out = {}
+    for part in (spec or "").split(","):
+        if not part.strip():
+            continue
+        table, sep, size = part.partition("=")
+        table = table.strip()
+        if not sep or table not in DEFAULT_PARTITIONS:
+            raise ValueError(
+                f"QUESTDB_PARTITIONS entry {part.strip()!r}: expected <table>=<size>, "
+                f"table one of {', '.join(DEFAULT_PARTITIONS)}"
+            )
+        out[table] = normalize_partition(size)
+    return out
+
+
+PARTITIONS = {**DEFAULT_PARTITIONS, **parse_partitions(os.environ.get("QUESTDB_PARTITIONS"))}
+
+
+def partition_by(table):
+    """The PARTITION BY clause value of a table or view of this stack."""
+    return PARTITIONS[table]
+
+
+_TTL_HOURS = {"HOUR": 1, "DAY": 24, "WEEK": 24 * 7}
+
+
+def ttl_fits_partition(ttl, partition):
+    """Whether QuestDB accepts TTL `ttl` ('3 DAYS') on a table partitioned by `partition`: the TTL
+    must be a whole number of partitions (PartitionBy.validateTtlGranularity)."""
+    n, unit = ttl.split()
+    n, unit = int(n), unit.upper().rstrip("S")
+    partition = normalize_partition(partition)
+    if partition == "HOUR" or partition.endswith("MINUTES"):
+        return True  # the smallest TTL unit is 1 HOUR, a whole number of any of these
+    if unit in ("MONTH", "YEAR"):
+        months = n * (12 if unit == "YEAR" else 1)
+        return partition != "YEAR" or months % 12 == 0
+    hours = n * _TTL_HOURS[unit]
+    if partition in ("MONTH", "YEAR"):
+        return False
+    return hours % _TTL_HOURS[partition] == 0
+
+
 # Idempotent trades: a replayed trade (Coinbase re-sends its last match on every subscribe, a
 # restart or a QWP reconnect replay) overwrites itself instead of adding a row. The trade id
 # must be part of the key: thousands of timestamps hold several distinct trades. A NULL id
@@ -68,7 +148,7 @@ def _liquidity_ddl():
     body = ",\n        ".join(columns)
     return (
         f"CREATE TABLE IF NOT EXISTS perps_liquidity (\n        {body}\n"
-        ") TIMESTAMP(timestamp) PARTITION BY HOUR WAL"
+        f") TIMESTAMP(timestamp) PARTITION BY {partition_by('perps_liquidity')} WAL"
     )
 
 
@@ -85,7 +165,8 @@ def _liquidity_1m_view_ddl():
     return (
         "CREATE MATERIALIZED VIEW IF NOT EXISTS perps_liquidity_1m AS (\n"
         f"    SELECT timestamp, exchange, symbol,\n        {select}\n"
-        f"    FROM perps_liquidity\n    SAMPLE BY 1m\n) PARTITION BY HOUR TTL {RETENTION}"
+        f"    FROM perps_liquidity\n    SAMPLE BY 1m\n) PARTITION BY {partition_by('perps_liquidity_1m')}"
+        f" TTL {RETENTION}"
     )
 
 
@@ -109,7 +190,7 @@ def _perps_trades_view_ddl(name, interval):
     FROM trades
     WHERE contract_type <> 'spot'
     SAMPLE BY {interval}
-    ) PARTITION BY HOUR
+    ) PARTITION BY {partition_by(name)}
 """
 
 
@@ -258,9 +339,11 @@ def drop_retired_views(host, http_port):
         execute_sql(host, http_port, f"DROP MATERIALIZED VIEW IF EXISTS {view}")
 
 
-def ensure_trades_table(host, http_port, table="trades"):
+def ensure_trades_table(host, http_port, table="trades", partition=None):
     """Create `table` with the trades schema and bring it up to date; no ALTER when nothing differs.
-    `table` is a parameter so tests can run this against a throwaway test_* table."""
+    `table` is a parameter so tests can run this against a throwaway test_* table; `partition`
+    defaults to the trades table's (PARTITIONS)."""
+    partition = normalize_partition(partition or partition_by("trades"))
     ddl = f"""
         CREATE TABLE IF NOT EXISTS {table} (
             timestamp TIMESTAMP_NS,
@@ -277,7 +360,7 @@ def ensure_trades_table(host, http_port, table="trades"):
             notional_usd DOUBLE,
             exchange_timestamp TIMESTAMP_NS,
             receipt_timestamp TIMESTAMP_NS
-        ) TIMESTAMP(timestamp) PARTITION BY HOUR TTL {RETENTION} WAL
+        ) TIMESTAMP(timestamp) PARTITION BY {partition} TTL {RETENTION} WAL
     """
     result = execute_sql(host, http_port, ddl)
     if not (result and "error" not in result):
@@ -316,7 +399,62 @@ ORDERBOOKS_EXTRA_COLUMNS = (
 BBO_TTL = os.environ.get("QUESTDB_BBO_TTL", "1 DAYS")
 
 
+def table_ttls():
+    """The TTL init gives every table and view (keys as in PARTITIONS)."""
+    return {
+        "trades": RETENTION,
+        "orderbooks": "1 HOURS",
+        "bbo": BBO_TTL,
+        "perps_liquidity": RETENTION,
+        "ingest_stats": "30 DAYS",
+        "orderbooks_1s": RETENTION,
+        "perps_liquidity_1m": RETENTION,
+        "perps_trades_10s": "2 DAYS",
+    }
+
+
+def check_partitions():
+    """ValueError when a configured TTL is not a whole number of its table's partitions (QuestDB
+    would refuse the CREATE or the ALTER ... SET TTL)."""
+    bad = [
+        f"{t}: TTL {ttl} is not a whole number of {partition_by(t)} partitions"
+        for t, ttl in table_ttls().items()
+        if not ttl_fits_partition(ttl, partition_by(t))
+    ]
+    if bad:
+        raise ValueError("; ".join(bad))
+
+
+def partition_mismatches(tables_rows):
+    """[(table, actual, configured)] for existing tables whose partitioning differs from
+    PARTITIONS; tables_rows = (table_name, partitionBy) rows of tables()."""
+    out = []
+    for name, actual in tables_rows:
+        if name in PARTITIONS and actual and normalize_partition_quiet(actual) != PARTITIONS[name]:
+            out.append((name, actual, PARTITIONS[name]))
+    return out
+
+
+def normalize_partition_quiet(value):
+    try:
+        return normalize_partition(value)
+    except ValueError:
+        return value
+
+
+def warn_partitions(host, http_port):
+    """Partitioning is fixed at CREATE: print a warning for every existing table or view whose size
+    differs from PARTITIONS (drop it, and its views, to change it). Never alters."""
+    rows = _rows(host, http_port, "SELECT table_name, partitionBy FROM tables()") or []
+    for name, actual, wanted in partition_mismatches(rows):
+        print(
+            f"    ⚠️  {name} is partitioned by {actual}, configured {wanted}: partitioning cannot "
+            "be changed, drop and recreate the table (and its views) to apply it"
+        )
+
+
 def _bbo_ddl(table="bbo"):
+    partition = partition_by("bbo")
     return f"""
         CREATE TABLE IF NOT EXISTS {table} (
             timestamp TIMESTAMP_NS,
@@ -328,7 +466,7 @@ def _bbo_ddl(table="bbo"):
             ask_size DOUBLE,
             exchange_timestamp TIMESTAMP_NS,
             receipt_timestamp TIMESTAMP_NS
-        ) TIMESTAMP(timestamp) PARTITION BY HOUR TTL {BBO_TTL} WAL
+        ) TIMESTAMP(timestamp) PARTITION BY {partition} TTL {BBO_TTL} WAL
     """
 
 
@@ -416,7 +554,7 @@ SYMBOL_CAPACITY = int(os.environ.get("QUESTDB_SYMBOL_CAPACITY", "16384"))
 
 
 # one row per worker and channel every ~10 s (src/ingest/stats.py)
-INGEST_STATS_SQL = """
+INGEST_STATS_SQL = f"""
     CREATE TABLE IF NOT EXISTS ingest_stats (
         timestamp TIMESTAMP,
         worker SYMBOL CAPACITY 1024 CACHE,
@@ -436,7 +574,7 @@ INGEST_STATS_SQL = """
         rss_mb DOUBLE,
         discarded LONG,
         resent LONG
-    ) TIMESTAMP(timestamp) PARTITION BY DAY TTL 30 DAYS WAL
+    ) TIMESTAMP(timestamp) PARTITION BY {partition_by("ingest_stats")} TTL 30 DAYS WAL
 """
 
 # the newest stats row per worker and channel: the ingest dashboard's main table
@@ -517,6 +655,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
         wait_for_db: Wait for database to be ready (default: True)
         max_retries: Maximum connection retry attempts (default: 30)
     """
+    check_partitions()  # a TTL that does not fit its partition size fails here, not mid-init
 
     if wait_for_db:
         print(f"Waiting for QuestDB at {host}:{http_port}...")
@@ -539,7 +678,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
 
     # orderbooks: bids/asks as DOUBLE[][]; receipt_timestamp is added by ensure_columns below
     print("  Creating table: orderbooks")
-    orderbooks_sql = """
+    orderbooks_sql = f"""
         CREATE TABLE IF NOT EXISTS orderbooks (
             timestamp TIMESTAMP_NS,
             exchange SYMBOL CAPACITY 256 CACHE,
@@ -547,7 +686,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
             bids DOUBLE[][],  -- 2D array: [[prices...], [volumes...]]
             asks DOUBLE[][],  -- 2D array: [[prices...], [volumes...]]
             exchange_timestamp TIMESTAMP_NS
-        ) TIMESTAMP(timestamp) PARTITION BY HOUR WAL
+        ) TIMESTAMP(timestamp) PARTITION BY {partition_by("orderbooks")} WAL
     """
     result = execute_sql(host, http_port, orderbooks_sql)
     if result and (result.get("ddl") == "OK" or result.get("dataset") is not None):
@@ -603,7 +742,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
             last(asks) AS asks
         FROM orderbooks
         SAMPLE BY 1s
-        ) PARTITION BY HOUR TTL {RETENTION}
+        ) PARTITION BY {partition_by("orderbooks_1s")} TTL {RETENTION}
     """
     result = execute_sql(host, http_port, mv_sql)
     if result and result.get("ddl") == "OK":
@@ -651,6 +790,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
 
     init_perps_liquidity(host, http_port)
     init_scale_tables(host, http_port)
+    warn_partitions(host, http_port)
 
     print("\n✅ QuestDB initialization complete!\n")
 
@@ -658,11 +798,15 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
     print("📋 Table Configuration Summary:")
     print(f"  {'Table':<25} {'Type':<25} {'Partition':<10} {'TTL':<15}")
     print(f"  {'-' * 25} {'-' * 25} {'-' * 10} {'-' * 15}")
-    print(f"  {'trades':<25} {'DEDUP on trade_id':<25} {'HOUR':<10} {RETENTION:<15}")
-    print(f"  {'orderbooks':<25} {'DOUBLE[][] Arrays':<25} {'HOUR':<10} {'1 HOURS':<15}")
-    print(f"  {'orderbooks_1s':<25} {'Materialized View':<25} {'HOUR':<10} {RETENTION:<15}")
-    print(f"  {'bbo':<25} {'top of book (spot + perps)':<25} {'HOUR':<10} {BBO_TTL:<15}")
-    print(f"  {'ingest_stats':<25} {'worker health':<25} {'DAY':<10} {'30 DAYS':<15}")
+    ttls = table_ttls()
+    for name, kind in (
+        ("trades", "DEDUP on trade_id"),
+        ("orderbooks", "DOUBLE[][] Arrays"),
+        ("orderbooks_1s", "Materialized View"),
+        ("bbo", "top of book (spot + perps)"),
+        ("ingest_stats", "worker health"),
+    ):
+        print(f"  {name:<25} {kind:<25} {partition_by(name):<10} {ttls[name]:<15}")
     print()
     print("📊 Ready for crypto data ingestion!")
     print("   - trades: individual trade events (DEDUP on timestamp, exchange, symbol, trade_id)")

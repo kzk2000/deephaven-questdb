@@ -1,8 +1,8 @@
-From 6a924e184561e88d95c686fe6d2b311173e16390 Mon Sep 17 00:00:00 2001
+From c5bcc9391f961aac90e2d4c314fa10ae3cd59a62 Mon Sep 17 00:00:00 2001
 From: kzk2000 <kzk2000@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 13:33:14 -0500
 Subject: [PATCH] Storage policies and remote partitions, rebased onto QuestDB
- 10.2.0
+ 10.3.0
 
 ---
  .../io/questdb/PropServerConfiguration.java   |  21 +
@@ -38,10 +38,10 @@ Subject: [PATCH] Storage policies and remote partitions, rebased onto QuestDB
  create mode 100644 core/src/main/java/io/questdb/griffin/engine/functions/catalogue/StoragePoliciesFunctionFactory.java
 
 diff --git a/core/src/main/java/io/questdb/PropServerConfiguration.java b/core/src/main/java/io/questdb/PropServerConfiguration.java
-index f253e8b256..06a6555dab 100644
+index 1054609d..ce81a179 100644
 --- a/core/src/main/java/io/questdb/PropServerConfiguration.java
 +++ b/core/src/main/java/io/questdb/PropServerConfiguration.java
-@@ -708,6 +708,9 @@ public class PropServerConfiguration implements ServerConfiguration {
+@@ -735,6 +735,9 @@ public class PropServerConfiguration implements ServerConfiguration {
      private final int textLexerStringPoolCapacity;
      private final int timestampAdapterPoolCapacity;
      private final boolean ttlUseWallClock;
@@ -51,7 +51,7 @@ index f253e8b256..06a6555dab 100644
      private final boolean useLegacyStringDefault;
      private final int utf8SinkSize;
      private final PropertyValidator validator;
-@@ -1821,6 +1824,9 @@ public class PropServerConfiguration implements ServerConfiguration {
+@@ -1897,6 +1900,9 @@ public class PropServerConfiguration implements ServerConfiguration {
              this.inactiveWalWriterTTL = getMillis(properties, env, PropertyKey.CAIRO_WAL_INACTIVE_WRITER_TTL, 120_000);
              this.inactiveViewWalWriterTTL = getMillis(properties, env, PropertyKey.CAIRO_VIEW_WAL_INACTIVE_WRITER_TTL, 60_000);
              this.ttlUseWallClock = getBoolean(properties, env, PropertyKey.CAIRO_TTL_USE_WALL_CLOCK, true);
@@ -61,7 +61,7 @@ index f253e8b256..06a6555dab 100644
              this.indexValueBlockSize = Numbers.ceilPow2(getIntSize(properties, env, PropertyKey.CAIRO_INDEX_VALUE_BLOCK_SIZE, 256));
              int jsonUnnestMaxValueSizeRaw = getInt(properties, env, PropertyKey.CAIRO_JSON_UNNEST_MAX_VALUE_SIZE, 4096);
              if (jsonUnnestMaxValueSizeRaw < 1) {
-@@ -6421,6 +6427,21 @@ public class PropServerConfiguration implements ServerConfiguration {
+@@ -6866,6 +6872,21 @@ public class PropServerConfiguration implements ServerConfiguration {
              return ttlUseWallClock;
          }
  
@@ -84,10 +84,10 @@ index f253e8b256..06a6555dab 100644
          public boolean isValidateSampleByFillType() {
              return sqlSampleByValidateFillType;
 diff --git a/core/src/main/java/io/questdb/PropertyKey.java b/core/src/main/java/io/questdb/PropertyKey.java
-index 95e3360748..931e3647c4 100644
+index e2415ebd..74af2b2c 100644
 --- a/core/src/main/java/io/questdb/PropertyKey.java
 +++ b/core/src/main/java/io/questdb/PropertyKey.java
-@@ -815,6 +815,9 @@ public enum PropertyKey implements ConfigPropertyKey {
+@@ -839,6 +839,9 @@ public enum PropertyKey implements ConfigPropertyKey {
      CAIRO_RMDIR_MAX_DEPTH("cairo.rmdir.max.depth"),
      CAIRO_RESOURCE_POOL_TRACING_ENABLED("cairo.resource.pool.tracing.enabled"),
      CAIRO_TTL_USE_WALL_CLOCK("cairo.ttl.use.wall.clock"),
@@ -98,7 +98,7 @@ index 95e3360748..931e3647c4 100644
      DEBUG_MAT_VIEW_REFRESH_MISSING_WAL_FILES_FATAL("debug.mat.view.refresh.missing.wal.files.fatal", false, true),
      CAIRO_QUERY_MEMORY_LIMIT_BYTES("cairo.query.memory.limit.bytes"),
 diff --git a/core/src/main/java/io/questdb/ServerMain.java b/core/src/main/java/io/questdb/ServerMain.java
-index 16c63cbec5..76cdf8d273 100644
+index a9e23a7c..eda2b6c7 100644
 --- a/core/src/main/java/io/questdb/ServerMain.java
 +++ b/core/src/main/java/io/questdb/ServerMain.java
 @@ -35,6 +35,7 @@ import io.questdb.cairo.TableToken;
@@ -123,10 +123,10 @@ index 16c63cbec5..76cdf8d273 100644
                          // Own single thread, never the shared write pool: a composite partition's REWRITE copies the
                          // whole partition inline on the worker that picked the job up, and on sharedPoolWrite that
 diff --git a/core/src/main/java/io/questdb/cairo/CairoConfiguration.java b/core/src/main/java/io/questdb/cairo/CairoConfiguration.java
-index 0f270129bc..01d4ebdbcc 100644
+index 1ab4f379..d14586f7 100644
 --- a/core/src/main/java/io/questdb/cairo/CairoConfiguration.java
 +++ b/core/src/main/java/io/questdb/cairo/CairoConfiguration.java
-@@ -1717,6 +1717,27 @@ public interface CairoConfiguration {
+@@ -1850,6 +1850,27 @@ public interface CairoConfiguration {
          return true;
      }
  
@@ -155,10 +155,10 @@ index 0f270129bc..01d4ebdbcc 100644
       * A compatibility switch that controls validation of sample-by fill type.
       * <p>
 diff --git a/core/src/main/java/io/questdb/cairo/CairoConfigurationWrapper.java b/core/src/main/java/io/questdb/cairo/CairoConfigurationWrapper.java
-index 78c3087c1d..7258da42d5 100644
+index c67214f3..ad5af037 100644
 --- a/core/src/main/java/io/questdb/cairo/CairoConfigurationWrapper.java
 +++ b/core/src/main/java/io/questdb/cairo/CairoConfigurationWrapper.java
-@@ -1232,6 +1232,21 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
+@@ -1254,6 +1254,21 @@ public class CairoConfigurationWrapper implements CairoConfiguration {
          return getDelegate().getSpinLockTimeout();
      }
  
@@ -181,10 +181,10 @@ index 78c3087c1d..7258da42d5 100644
      public int getSqlAsOfJoinLookAhead() {
          return getDelegate().getSqlAsOfJoinLookAhead();
 diff --git a/core/src/main/java/io/questdb/cairo/CairoEngine.java b/core/src/main/java/io/questdb/cairo/CairoEngine.java
-index 30ff273082..c8dc36910d 100644
+index 9dc605cb..8b3714ca 100644
 --- a/core/src/main/java/io/questdb/cairo/CairoEngine.java
 +++ b/core/src/main/java/io/questdb/cairo/CairoEngine.java
-@@ -49,6 +49,7 @@ import io.questdb.cairo.mig.EngineMigration;
+@@ -53,6 +53,7 @@ import io.questdb.cairo.mig.EngineMigration;
  import io.questdb.cairo.mv.DependentViewGraph;
  import io.questdb.cairo.mv.MatViewDefinition;
  import io.questdb.cairo.mv.MatViewRefreshTask;
@@ -192,7 +192,7 @@ index 30ff273082..c8dc36910d 100644
  import io.questdb.cairo.mv.MatViewState;
  import io.questdb.cairo.mv.MatViewStateReader;
  import io.questdb.cairo.mv.MatViewStateStore;
-@@ -376,6 +377,7 @@ public class CairoEngine implements Closeable, WriterSource {
+@@ -386,6 +387,7 @@ public class CairoEngine implements Closeable, WriterSource {
      // setDurableAckRegistry.
      private volatile @NotNull DurableAckRegistry durableAckRegistry;
      private FrameFactory frameFactory;
@@ -200,7 +200,7 @@ index 30ff273082..c8dc36910d 100644
      private volatile boolean isCompleteInitDone;
      private boolean isSqlExecutionCooperativePollingEnabled;
      private @NotNull LiveViewStateStore liveViewStateStore = NoOpLiveViewStateStore.INSTANCE;
-@@ -2650,6 +2652,14 @@ public class CairoEngine implements Closeable, WriterSource {
+@@ -2792,6 +2794,14 @@ public class CairoEngine implements Closeable, WriterSource {
          return sqlCompilerPool.get();
      }
  
@@ -216,20 +216,20 @@ index 30ff273082..c8dc36910d 100644
          return SqlCompilerFactoryImpl.INSTANCE;
      }
 diff --git a/core/src/main/java/io/questdb/cairo/O3PartitionJob.java b/core/src/main/java/io/questdb/cairo/O3PartitionJob.java
-index 02c4102a0d..1d030e771a 100644
+index fee3e95f..323a7f0b 100644
 --- a/core/src/main/java/io/questdb/cairo/O3PartitionJob.java
 +++ b/core/src/main/java/io/questdb/cairo/O3PartitionJob.java
-@@ -2342,6 +2342,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
-                 isRewrite = hasSchemaChange
+@@ -2523,6 +2523,8 @@ public class O3PartitionJob extends AbstractQueueConsumerJob<O3PartitionTask> {
+                 final boolean isRewriteForced = hasSchemaChange
                          || forceFullReencode
                          || hasStaleColumnTops
 +                        // a remote file (cold storage) is read-only: write a new local version
 +                        || tableWriter.getTxWriter().isPartitionRemote(partitionIndex)
                          || rowGroupCount == 1
                          || hasCoalescableTie
-                         || (parquetSize > 0 && (double) unusedBytes / parquetSize > cairoConfiguration.getPartitionEncoderParquetO3RewriteUnusedRatio())
+                         || hasForeignParquetIndex(tableWriter, tableWriterMetadata, partitionTimestamp, txn)
 diff --git a/core/src/main/java/io/questdb/cairo/TableReader.java b/core/src/main/java/io/questdb/cairo/TableReader.java
-index 37523c6afd..47c38f8516 100644
+index 7a0c6e25..60a3e255 100644
 --- a/core/src/main/java/io/questdb/cairo/TableReader.java
 +++ b/core/src/main/java/io/questdb/cairo/TableReader.java
 @@ -29,6 +29,7 @@ import io.questdb.cairo.idx.IndexBwdNullReader;
@@ -238,32 +238,32 @@ index 37523c6afd..47c38f8516 100644
  import io.questdb.cairo.idx.IndexReader;
 +import io.questdb.cairo.policy.StoragePolicy;
  import io.questdb.cairo.sql.PartitionFormat;
- import io.questdb.cairo.sql.StaticSymbolTable;
- import io.questdb.cairo.sql.SymbolTableSource;
-@@ -1688,13 +1689,17 @@ public class TableReader implements Closeable, SymbolTableSource {
+ import io.questdb.cairo.sql.PartitionFrameSource;
+ import io.questdb.cairo.sql.PartitionFrameState;
+@@ -2206,13 +2207,17 @@ public class TableReader implements Closeable, SymbolTableSource {
                                      parquetPartitions.setQuick(partitionIndex, parquetMem);
                                  }
                              } catch (CairoException e) {
--                                if (!txFile.isPartitionRemote(partitionIndex)) {
+-                                if (!isRemoteSource) {
 +                                // a file-backed cold store (qdb.tier) has no fallback decoder: fail the
 +                                // query instead of stubbing, which would hand the decoder a null address
-+                                if (!txFile.isPartitionRemote(partitionIndex) || StoragePolicy.getRemoteStagesProvider() != null) {
++                                if (!isRemoteSource || StoragePolicy.getRemoteStagesProvider() != null) {
                                      throw e;
                                  }
                                  LOG.error().$("could not open parquet partition [path=").$(path).$(", err=").$safe(e.getFlyweightMessage()).I$();
                                  Misc.free(parquetPartitions.getQuick(partitionIndex));
                                  parquetPartitions.setQuick(partitionIndex, NullMemoryCMR.INSTANCE);
                              }
-+                        } else if (txFile.isPartitionRemote(partitionIndex) && StoragePolicy.getRemoteStagesProvider() != null) {
++                        } else if (state == 0 && isRemoteSource && StoragePolicy.getRemoteStagesProvider() != null) {
 +                            throw CairoException.nonCritical().put("remote partition is not readable, check the cold storage mount [path=").put(path).put(']');
-                         } else if (txFile.isPartitionRemote(partitionIndex)) {
+                         } else if (isRemoteSource || (state != 0 && PartitionFrameState.getParquetAddr(state) != 0)) {
                              Misc.free(parquetPartitions.getQuick(partitionIndex));
                              parquetPartitions.setQuick(partitionIndex, NullMemoryCMR.INSTANCE);
 diff --git a/core/src/main/java/io/questdb/cairo/TableWriter.java b/core/src/main/java/io/questdb/cairo/TableWriter.java
-index 7696c1b09f..1a279771b2 100644
+index 928a2c19..2a31786e 100644
 --- a/core/src/main/java/io/questdb/cairo/TableWriter.java
 +++ b/core/src/main/java/io/questdb/cairo/TableWriter.java
-@@ -208,6 +208,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
+@@ -224,6 +224,9 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
      public static final int COVERING_INDEX_PUBLISHED = 1;
      // The write left rows [oldPartitionSize, newPartitionSize) unindexed; the sweep publishes them.
      public static final int COVERING_INDEX_DEFERRED = 2;
@@ -273,7 +273,7 @@ index 7696c1b09f..1a279771b2 100644
      public static final long TIMESTAMP_EPOCH = 0L;
      public static final int TIMESTAMP_MERGE_ENTRY_BYTES = Long.BYTES * 2;
      // Staging memory per row of a sorted WAL apply block on top of the row itself: o3TimestampMem and
-@@ -5522,6 +5525,205 @@ public class TableWriter implements TableWriterAPI, MetadataService, Closeable {
+@@ -6262,6 +6265,205 @@ public class TableWriter implements TableWriterAPI, MetadataService, PostingSeal
          );
      }
  
@@ -481,7 +481,7 @@ index 7696c1b09f..1a279771b2 100644
       * Does not accept structure changes, e.g., equivalent to tick(false)
 diff --git a/core/src/main/java/io/questdb/cairo/policy/RemotePartitions.java b/core/src/main/java/io/questdb/cairo/policy/RemotePartitions.java
 new file mode 100644
-index 0000000000..e6d7cd8094
+index 00000000..e6d7cd80
 --- /dev/null
 +++ b/core/src/main/java/io/questdb/cairo/policy/RemotePartitions.java
 @@ -0,0 +1,138 @@
@@ -625,7 +625,7 @@ index 0000000000..e6d7cd8094
 +}
 diff --git a/core/src/main/java/io/questdb/cairo/policy/StoragePolicy.java b/core/src/main/java/io/questdb/cairo/policy/StoragePolicy.java
 new file mode 100644
-index 0000000000..153914c55e
+index 00000000..153914c5
 --- /dev/null
 +++ b/core/src/main/java/io/questdb/cairo/policy/StoragePolicy.java
 @@ -0,0 +1,292 @@
@@ -923,7 +923,7 @@ index 0000000000..153914c55e
 +}
 diff --git a/core/src/main/java/io/questdb/cairo/policy/StoragePolicyJob.java b/core/src/main/java/io/questdb/cairo/policy/StoragePolicyJob.java
 new file mode 100644
-index 0000000000..c86d297d69
+index 00000000..c86d297d
 --- /dev/null
 +++ b/core/src/main/java/io/questdb/cairo/policy/StoragePolicyJob.java
 @@ -0,0 +1,409 @@
@@ -1338,7 +1338,7 @@ index 0000000000..c86d297d69
 +}
 diff --git a/core/src/main/java/io/questdb/cairo/policy/StoragePolicySql.java b/core/src/main/java/io/questdb/cairo/policy/StoragePolicySql.java
 new file mode 100644
-index 0000000000..97a4a99259
+index 00000000..97a4a992
 --- /dev/null
 +++ b/core/src/main/java/io/questdb/cairo/policy/StoragePolicySql.java
 @@ -0,0 +1,301 @@
@@ -1645,7 +1645,7 @@ index 0000000000..97a4a99259
 +}
 diff --git a/core/src/main/java/io/questdb/cairo/policy/StoragePolicyWriterCommand.java b/core/src/main/java/io/questdb/cairo/policy/StoragePolicyWriterCommand.java
 new file mode 100644
-index 0000000000..19d37c12d9
+index 00000000..19d37c12
 --- /dev/null
 +++ b/core/src/main/java/io/questdb/cairo/policy/StoragePolicyWriterCommand.java
 @@ -0,0 +1,184 @@
@@ -1834,7 +1834,7 @@ index 0000000000..19d37c12d9
 +    }
 +}
 diff --git a/core/src/main/java/io/questdb/griffin/SqlCompilerImpl.java b/core/src/main/java/io/questdb/griffin/SqlCompilerImpl.java
-index 47b6e7ca96..2b8f49f496 100644
+index b2058f57..88036c78 100644
 --- a/core/src/main/java/io/questdb/griffin/SqlCompilerImpl.java
 +++ b/core/src/main/java/io/questdb/griffin/SqlCompilerImpl.java
 @@ -62,6 +62,7 @@ import io.questdb.cairo.mv.MatViewDefinition;
@@ -1845,7 +1845,7 @@ index 47b6e7ca96..2b8f49f496 100644
  import io.questdb.cairo.sql.BindVariableService;
  import io.questdb.cairo.sql.Function;
  import io.questdb.cairo.sql.InsertOperation;
-@@ -6218,6 +6219,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
+@@ -6440,6 +6441,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                          }
                      }
                      createTableOp.updateOperationFutureTableToken(tableToken);
@@ -1853,7 +1853,7 @@ index 47b6e7ca96..2b8f49f496 100644
                      createTableOp.updateOperationFutureAffectedRowsCount(insertCount);
                  } else {
                      try {
-@@ -6257,6 +6259,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
+@@ -6479,6 +6481,7 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
                              );
                          }
                          createTableOp.updateOperationFutureTableToken(tableToken);
@@ -1861,7 +1861,7 @@ index 47b6e7ca96..2b8f49f496 100644
                      } catch (EntryUnavailableException e) {
                          throw SqlException.$(createTableOp.getTableNamePosition(), "table already exists");
                      } catch (CairoException e) {
-@@ -8530,6 +8533,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
+@@ -8866,6 +8869,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      }
  
      protected void compileAlterTableDisableExt(SqlExecutionContext executionContext, CharSequence tok, TableToken tableToken, int tableNamePosition) throws SqlException {
@@ -1877,7 +1877,7 @@ index 47b6e7ca96..2b8f49f496 100644
          LOG.debug().$(ALTER_TABLE_EXPECTED_TOKEN_DESCR).$(" expected [tableToken=").$(tableToken)
                  .$(", tableNamePosition=").$(tableNamePosition)
                  .$(']').$();
-@@ -8540,6 +8552,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
+@@ -8876,6 +8888,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      }
  
      protected void compileAlterTableDropExt(SqlExecutionContext executionContext, CharSequence tok, TableToken tableToken, int tableNamePosition) throws SqlException {
@@ -1889,7 +1889,7 @@ index 47b6e7ca96..2b8f49f496 100644
          LOG.debug().$("'column' or 'partition' expected [tableToken=").$(tableToken)
                  .$(", tableNamePosition=").$(tableNamePosition)
                  .$(']').$();
-@@ -8550,6 +8567,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
+@@ -8886,6 +8903,15 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      }
  
      protected void compileAlterTableEnableExt(SqlExecutionContext executionContext, CharSequence tok, TableToken tableToken, int tableNamePosition) throws SqlException {
@@ -1905,7 +1905,7 @@ index 47b6e7ca96..2b8f49f496 100644
          LOG.debug().$(ALTER_TABLE_EXPECTED_TOKEN_DESCR).$(" expected [tableToken=").$(tableToken)
                  .$(", tableNamePosition=").$(tableNamePosition)
                  .$(']').$();
-@@ -8560,6 +8586,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
+@@ -8900,6 +8926,11 @@ public class SqlCompilerImpl implements SqlCompiler, Closeable, SqlParserCallbac
      }
  
      protected void compileAlterTableSetExt(SqlExecutionContext executionContext, CharSequence tok, TableToken tableToken, int tableNamePosition) throws SqlException {
@@ -1918,7 +1918,7 @@ index 47b6e7ca96..2b8f49f496 100644
                  .$(", tableNamePosition=").$(tableNamePosition)
                  .$(']').$();
 diff --git a/core/src/main/java/io/questdb/griffin/SqlParser.java b/core/src/main/java/io/questdb/griffin/SqlParser.java
-index f479d58f6f..22c099b74d 100644
+index ce0fa050..ee9b8643 100644
 --- a/core/src/main/java/io/questdb/griffin/SqlParser.java
 +++ b/core/src/main/java/io/questdb/griffin/SqlParser.java
 @@ -41,6 +41,7 @@ import io.questdb.cairo.TableToken;
@@ -1929,7 +1929,7 @@ index f479d58f6f..22c099b74d 100644
  import io.questdb.cairo.sql.TableMetadata;
  import io.questdb.cairo.view.ViewDefinition;
  import io.questdb.cutlass.text.Atomicity;
-@@ -5061,6 +5062,11 @@ public class SqlParser {
+@@ -5393,6 +5394,11 @@ public class SqlParser {
                  tok = parseCreateTableFormat(lexer, builder);
                  formatSeen = true;
              }
@@ -1942,7 +1942,7 @@ index f479d58f6f..22c099b74d 100644
  
          // EXPIRE ROWS is only supported on materialized views (see CREATE MATERIALIZED VIEW); base tables use
 diff --git a/core/src/main/java/io/questdb/griffin/SqlParserCallback.java b/core/src/main/java/io/questdb/griffin/SqlParserCallback.java
-index 48764033e8..be3eb4cd21 100644
+index c01f9ad1..4f413e16 100644
 --- a/core/src/main/java/io/questdb/griffin/SqlParserCallback.java
 +++ b/core/src/main/java/io/questdb/griffin/SqlParserCallback.java
 @@ -27,6 +27,7 @@ package io.questdb.griffin;
@@ -1953,7 +1953,7 @@ index 48764033e8..be3eb4cd21 100644
  import io.questdb.cairo.sql.RecordCursorFactory;
  import io.questdb.griffin.engine.ops.CreateLiveViewOperationBuilder;
  import io.questdb.griffin.engine.ops.CreateLiveViewOperationBuilderImpl;
-@@ -227,6 +228,9 @@ public interface SqlParserCallback {
+@@ -238,6 +239,9 @@ public interface SqlParserCallback {
              builder.setTtlPosition(ttlValuePos);
              tok = SqlUtil.fetchNext(lexer);
          }
@@ -1965,7 +1965,7 @@ index 48764033e8..be3eb4cd21 100644
  
 diff --git a/core/src/main/java/io/questdb/griffin/engine/functions/catalogue/StoragePoliciesFunctionFactory.java b/core/src/main/java/io/questdb/griffin/engine/functions/catalogue/StoragePoliciesFunctionFactory.java
 new file mode 100644
-index 0000000000..fe4511d5d4
+index 00000000..fe4511d5
 --- /dev/null
 +++ b/core/src/main/java/io/questdb/griffin/engine/functions/catalogue/StoragePoliciesFunctionFactory.java
 @@ -0,0 +1,278 @@
@@ -2248,7 +2248,7 @@ index 0000000000..fe4511d5d4
 +    }
 +}
 diff --git a/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperation.java b/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperation.java
-index 5fd56896fc..a718910467 100644
+index 5fd56896..a7189104 100644
 --- a/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperation.java
 +++ b/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperation.java
 @@ -24,6 +24,7 @@
@@ -2274,7 +2274,7 @@ index 5fd56896fc..a718910467 100644
  
      CharSequence getVolumeAlias();
 diff --git a/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperationBuilderImpl.java b/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperationBuilderImpl.java
-index c73eb70237..bf743dcaa3 100644
+index c73eb702..bf743dca 100644
 --- a/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperationBuilderImpl.java
 +++ b/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperationBuilderImpl.java
 @@ -24,6 +24,7 @@
@@ -2327,7 +2327,7 @@ index c73eb70237..bf743dcaa3 100644
          tableKind = TableUtils.TABLE_KIND_REGULAR_TABLE;
      }
 diff --git a/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperationImpl.java b/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperationImpl.java
-index 9f3b95e41a..f3eea1a631 100644
+index d065ff2c..127abb3d 100644
 --- a/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperationImpl.java
 +++ b/core/src/main/java/io/questdb/griffin/engine/ops/CreateTableOperationImpl.java
 @@ -24,6 +24,7 @@
@@ -2363,7 +2363,7 @@ index 9f3b95e41a..f3eea1a631 100644
          return ttlPosition;
      }
 diff --git a/core/src/main/java/io/questdb/griffin/engine/table/ShowCreateTableRecordCursorFactory.java b/core/src/main/java/io/questdb/griffin/engine/table/ShowCreateTableRecordCursorFactory.java
-index c7f35e0c2a..fe75caecdc 100644
+index d6c8eefd..0e02ee5b 100644
 --- a/core/src/main/java/io/questdb/griffin/engine/table/ShowCreateTableRecordCursorFactory.java
 +++ b/core/src/main/java/io/questdb/griffin/engine/table/ShowCreateTableRecordCursorFactory.java
 @@ -36,6 +36,7 @@ import io.questdb.cairo.RowExpiryUtil;
@@ -2383,7 +2383,7 @@ index c7f35e0c2a..fe75caecdc 100644
                  // FORMAT PARQUET (only emitted when not the default NATIVE)
                  tableFormatToSink(table.getTableFormat(), sink);
                  // (BYPASS) WAL
-@@ -446,6 +449,14 @@ public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFact
+@@ -440,6 +443,14 @@ public class ShowCreateTableRecordCursorFactory extends AbstractRecordCursorFact
          }
  
          // overridden in ent, do not remove!
@@ -2399,7 +2399,7 @@ index c7f35e0c2a..fe75caecdc 100644
              ShowCreateTableRecordCursorFactory.ttlToSink(table.getTtlHoursOrMonths(), sink);
          }
 diff --git a/core/src/main/java/module-info.java b/core/src/main/java/module-info.java
-index 4be530f67e..637ef18fbb 100644
+index 4be530f6..637ef18f 100644
 --- a/core/src/main/java/module-info.java
 +++ b/core/src/main/java/module-info.java
 @@ -127,6 +127,7 @@ open module io.questdb {
@@ -2411,10 +2411,10 @@ index 4be530f67e..637ef18fbb 100644
      exports io.questdb.cairo.arr;
      exports io.questdb.griffin.engine.functions.array;
 diff --git a/core/src/main/resources/function_list.txt b/core/src/main/resources/function_list.txt
-index ffb0b70452..8f0cde4756 100644
+index df27ebfa..ffe31193 100644
 --- a/core/src/main/resources/function_list.txt
 +++ b/core/src/main/resources/function_list.txt
-@@ -802,6 +802,7 @@ io.questdb.griffin.engine.functions.str.PositionVarcharFunctionFactory
+@@ -804,6 +804,7 @@ io.questdb.griffin.engine.functions.str.PositionVarcharFunctionFactory
  # ^
  io.questdb.griffin.engine.functions.math.PowDoubleFunctionFactory
  io.questdb.griffin.engine.functions.catalogue.AllTablesFunctionFactory

@@ -11,7 +11,7 @@
 # see /app/release in the image), then `docker compose build questdb`. A patch that no longer
 # applies stops the build: rebase it onto the new tag (CLAUDE.md runbook). A compile error in
 # the plugin means an internal API it uses has moved: plugin/README.md "Upgrading" lists them.
-ARG QUESTDB_VERSION=10.2.0
+ARG QUESTDB_VERSION=10.3.0
 ARG JDK_IMAGE=eclipse-temurin:25.0.5.1_2-jdk@sha256:eb239215d8ac266fa3bee3a79b24274dcfb53ce7e762d24d2147685435b1aaec
 ARG QUESTDB_FLAVOR=patched
 

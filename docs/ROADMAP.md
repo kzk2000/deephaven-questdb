@@ -28,8 +28,8 @@ it) but not yet on `master`:
 
 ## In progress
 
-- **QuestDB 10.3.0 upgrade** (`upgrade/questdb-10.3.0`) and QuestDB Java client 1.3.13
-  (`docker/deephaven/Dockerfile` pins 1.3.12 today; the TDS plan records a successful 1.3.13 compile).
+- **QuestDB 10.3.0 upgrade** (`upgrade/questdb-10.3.0-v2`, phase A done: code, patch rebase, client 1.3.13;
+  phase B: image build, merge-append on/off and partition-size measurements on a disposable stack, e2e gate).
 
 ## Planned
 

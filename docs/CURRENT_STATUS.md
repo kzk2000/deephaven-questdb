@@ -7,11 +7,11 @@ the review logs record what was tested. Neither is a continuous health guarantee
 
 | Component | Version / image | Role |
 |---|---|---|
-| QuestDB | `questdb-pubsub:10.2.0` | Custom source build plus storage-policy patch and pubsub/ACL/tier plugin |
+| QuestDB | `questdb-pubsub:10.3.0` | Custom source build plus storage-policy patch and pubsub/ACL/tier plugin |
 | Deephaven | `deephaven-qdb:43.1` | `ghcr.io/deephaven/server-ui:43.1` plus the Java push plugin and notebook dependencies |
 | Ingest | cryptofeed 3.0.1; Python 3.13.18 (`docker/cryptofeed/Dockerfile`) | Supervised market-data workers |
 | Python QuestDB SDK | 6.1.0 | Ingest and Arrow query client |
-| Java QuestDB client | 1.3.12 | Deephaven plugin QWP client |
+| Java QuestDB client | 1.3.13 | Deephaven plugin QWP client |
 | Portal | repository Python service; pydeephaven 43.1.0 | User/container lifecycle, notebook tools, apps, chat/MCP |
 | Traefik | `traefik:v3.6` | Browser routing and forward-auth chain |
 | oauth2-proxy | `v7.12.0` | OIDC browser sessions |
@@ -258,6 +258,16 @@ version 4. Personal workspaces were not restarted. See
 The published v4 server is healthy. Browser inspection verified two charts, each
 with three 120-point series; Alice can view the shared app, Alice receives 403
 for Ops's IDE, and an administrator opening Alice's IDE cannot publish from it.
+
+## 2026-12-14: QuestDB 10.3.0 (prepared, not yet validated)
+
+Branch `upgrade/questdb-10.3.0-v2`: `QUESTDB_VERSION` 10.3.0, questdb-client 1.3.13, storage-policy patch
+rebased (applies with `git apply`, the patched files compile against the stock 10.3.0 runtime), plugin
+compiles and `GuardsCheck` / `NullRecordCheck` pass against the 10.3.0 runtime; `AclSecurityContext`
+overrides the new `authorizeAutoCreateOwner()`. Partition sizes configurable (`QUESTDB_PARTITIONS`, defaults
+unchanged). `QDB_CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED=false` pending an A/B (questdb/questdb#8849). No image
+was built and nothing ran against a 10.3.0 server yet; the live stack is to be wiped and started on 10.3.0
+(no data migration).
 
 ## 2026-12-05: QuestDB 10.2.0 / Deephaven 43.1
 

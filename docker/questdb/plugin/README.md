@@ -209,6 +209,17 @@ signature (`QwpIngressHttpProcessor` gained `writeResponse` / `responseSize` ove
 `cairo.commit.mode=adaptive`, while `getWriterTxn` and the dedup signal are unchanged). The patch's
 WAL conversion now goes through `PartitionCompactionRequestQueue` (`../STORAGE_POLICY.md`).
 
+10.2.0 -> 10.3.0: everything compiles unchanged (only additions in the classes above:
+`QwpEgressMsgKind` query flags / caps, `QwpEgressFrameWriter.writeQueryStats`, `QwpEgressRequestDecoder`
+paging fields, `QwpIngressHttpProcessor` owned-by overloads; `WalReader`, `SymbolMapDiff`,
+`TransactionLogCursor`, the WebSocket frame classes are identical). `SecurityContext` gained
+`authorizeAutoCreateOwner()` (write path: QWP ingestion calls it before auto-creating a table or column)
+and `setAutoCreateOwner()` (Enterprise, refuses by default); `AbstractReadOnlySecurityContext` denies the
+former, so `AclSecurityContext` overrides it to allow principals with an insert grant (no new read path).
+`HttpAuthenticator` gained `isCredentialRequired()` (default true; `AclHttpAuthenticator` keeps it, so the
+new DNS-rebinding Host check does not apply to the ACL mode). `qdb.tier` `Partitions.range` handles the new
+`5|10|15|20|30 MINUTES` partitions.
+
 ## Run
 
 **Docker** (drop-in for `questdb/questdb:<QUESTDB_VERSION>`):
@@ -221,7 +232,7 @@ Then in compose:
 
 ```yaml
   questdb:
-    image: questdb-pubsub:10.2.0
+    image: questdb-pubsub:10.3.0
     ports: ["9000:9000", "8812:8812", "9009:9009", "9010:9010"]
 ```
 

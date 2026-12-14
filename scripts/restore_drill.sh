@@ -4,13 +4,13 @@
 # stack. Same steps as `make restore` (untar as root, touch _restore, start), via `docker run`.
 #   scripts/restore_drill.sh backups/questdb-<ts>.tar[.gz]
 # Env: DRILL_DIR (default /tmp/qdb-restore-drill), DRILL_NAME (qdb-restore-drill),
-#      DRILL_PORT_BASE (39000: http=+0, pg=+812, pubsub=+10), QDB_IMAGE (questdb-pubsub:10.2.0),
+#      DRILL_PORT_BASE (39000: http=+0, pg=+812, pubsub=+10), QDB_IMAGE (questdb-pubsub:10.3.0),
 #      DRILL_KEEP=1 keeps container + data dir.
 set -euo pipefail
 BACKUP=${1:?usage: restore_drill.sh backups/questdb-<ts>.tar[.gz]}
 test -f "$BACKUP" || { echo "no such file: $BACKUP"; exit 2; }
 DIR=${DRILL_DIR:-/tmp/qdb-restore-drill}; NAME=${DRILL_NAME:-qdb-restore-drill}
-B=${DRILL_PORT_BASE:-39000}; IMG=${QDB_IMAGE:-questdb-pubsub:10.2.0}
+B=${DRILL_PORT_BASE:-39000}; IMG=${QDB_IMAGE:-questdb-pubsub:10.3.0}
 case "$BACKUP" in *.gz) unpack="gzip -dc";; *) unpack="cat";; esac
 cleanup() {
   if [ "${DRILL_KEEP:-0}" != 1 ]; then

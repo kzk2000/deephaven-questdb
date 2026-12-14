@@ -82,7 +82,7 @@ Outside Docker:
 ./build.sh <server-jetty-<v>/lib> questdb-client-<v>.jar     # -> target/qdb-deephaven-{common,push,tds}.jar
 ```
 
-The Docker build runs `javac --release 25` (Deephaven 43.1 is Java 25; questdb-client 1.3.12) and the image sets
+The Docker build runs `javac --release 25` (Deephaven 43.1 is Java 25; questdb-client 1.3.13) and the image sets
 `EXTRA_CLASSPATH=/opt/qdb/qdb-deephaven-common.jar:/opt/qdb/qdb-deephaven-push.jar:/opt/qdb/qdb-deephaven-tds.jar:/opt/qdb/questdb-client.jar`.
 
 Run Deephaven with `EXTRA_CLASSPATH` listing the three jars plus `questdb-client-<v>.jar`
@@ -91,7 +91,7 @@ Run Deephaven with `EXTRA_CLASSPATH` listing the three jars plus `questdb-client
 ## Upgrading Deephaven or the QuestDB client
 
 1. Bump `DEEPHAVEN_IMAGE` and/or `QDB_CLIENT_VERSION` in `docker/deephaven/Dockerfile`
-   (Current: Deephaven 43.1, Java 25, questdb-client 1.3.12. `JDK_IMAGE` must be at least the Java of the Deephaven image, and `javac --release` in the
+   (Current: Deephaven 43.1, Java 25, questdb-client 1.3.13. `JDK_IMAGE` must be at least the Java of the Deephaven image, and `javac --release` in the
    Dockerfile / `build.sh` the same: 25 since Deephaven 43.0, which moved to a Java 25 base).
 2. `docker compose build deephaven`. Compile errors point at moved APIs; the jars use:
    - **Deephaven, `push` jar**: `StreamPublisher` / `StreamConsumer`, `StreamToBlinkTableAdapter`,

@@ -1,7 +1,7 @@
 # Cold storage: old partitions in one shared bucket
 
 This repository implements `TO REMOTE` / `DROP REMOTE` storage-policy stages in
-its custom QuestDB 10.2.0 build. Once a partition is old enough, one node uploads it to an S3 bucket. From then on every
+its custom QuestDB 10.3.0 build. Once a partition is old enough, one node uploads it to an S3 bucket. From then on every
 node serves it from that bucket, so a two- or three-node setup keeps one copy of its history
 instead of one per node. Each node keeps about 1 KB on local disk per remote partition.
 

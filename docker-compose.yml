@@ -38,13 +38,19 @@ services:
     <<: *service-defaults
     cpus: 6
     container_name: questdb
-    # QuestDB 10.2.0 (source build + storage-policy patch) + the qdb.pubsub plugin (push subscriptions on 9010, see docker/questdb)
+    # QuestDB 10.3.0 (source build + storage-policy patch) + the qdb.pubsub plugin (push subscriptions on 9010, see docker/questdb)
     build: ./docker/questdb
-    image: questdb-pubsub:10.2.0
+    image: questdb-pubsub:10.3.0
     environment:
       # Column files are preallocated in append pages of this size (default 16M). A 42-column
       # table with a few thousand rows occupied ~700 MB; 1M brings it to ~44 MB.
       QDB_CAIRO_WRITER_DATA_APPEND_PAGE_SIZE: 1M
+      # QuestDB 10.3.0 turned O3 merge-append on by default (#8824). With it every commit takes the
+      # merge-append path, and for in-order DEDUP commits that are small and frequent (our shared
+      # writer: strictly increasing stamps, 50 ms flush) questdb/questdb#8849 measured ~45x the
+      # fallocate calls, ~5x the write IOs and heavily fragmented column files. Off = the 10.2.0
+      # behaviour; to be confirmed by an on/off A/B on a disposable stack before it changes.
+      QDB_CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED: "false"
       # Worker pools default to one thread per core (12) in each of the network, write and query
       # pools; at ~300 rows/s they spin on the constant trickle of small commits and held ~6.6
       # cores. Sized for this load instead (measured: see CLAUDE.md "QuestDB CPU").
@@ -97,6 +103,9 @@ services:
       QUESTDB_FLUSH_MODE: ${QUESTDB_FLUSH_MODE:-}
       # 0 = no orderbooks rows (spot books channel off, perps books not written; liquidity stays)
       INGEST_ORDERBOOKS: ${INGEST_ORDERBOOKS:-1}
+      # partition size per table at CREATE, e.g. "orderbooks=5 MINUTES,bbo=15 MINUTES" (empty =
+      # init_questdb_tables.DEFAULT_PARTITIONS); an existing table keeps its own
+      QUESTDB_PARTITIONS: ${QUESTDB_PARTITIONS:-}
     volumes:
       # what to subscribe to; edit, then `docker compose restart cryptofeed`
       - ./docker/cryptofeed/feeds.yaml:/cryptofeed/feeds.yaml:ro

@@ -1,7 +1,7 @@
 # Storage policies: old partitions move to Parquet by themselves
 
 The QuestDB in this image is built from source with `questdb-patches/0001-storage-policies.patch`
-(currently rebased onto QuestDB 10.2.0). This repository implements storage-policy syntax
+(currently rebased onto QuestDB 10.3.0). This repository implements storage-policy syntax
 in its custom build; this is not the upstream Enterprise implementation. Set
 a policy once, and a background job keeps converting partitions to Parquet as they age. Queries,
 late (O3) rows, DEDUP and the pub/sub plugin keep working on converted partitions. With cold

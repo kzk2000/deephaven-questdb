@@ -7,7 +7,7 @@ Needs: JDK 25 (`javac`, `jlink`, `jimage`), `git`, `rclone`, FUSE, Python 3, and
 QuestDB runtime (the `questdb-<v>-rt-linux-x86-64.tar.gz` asset, or `/app` of the image).
 
 ```bash
-./build-runtime.sh /path/to/questdb-10.2.0-rt-linux-x86-64 /tmp/qdb-rt   # QuestDB + questdb-patches, no Maven
+./build-runtime.sh /path/to/questdb-10.3.0-rt-linux-x86-64 /tmp/qdb-rt   # QuestDB + questdb-patches, no Maven
 (cd ../.. && ./build.sh /tmp/qdb-rt)                                       # the plugin
 export QDB_RT=/tmp/qdb-rt          # TIER_TEST_DIR=/tmp/qdb-tier-test holds nodes, bucket, mount
 python3 e2e.py                     # ~5 min (302 s on 10.2.0), ALL PASSED

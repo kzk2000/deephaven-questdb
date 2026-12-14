@@ -127,6 +127,20 @@ problem.
    with `-DskipNative` (no cargo); WAL partitions convert through QuestDB's `PartitionCompactionRequestQueue` (the
    patch's own three-step encode used `TableWriter` methods 10.2.0 removed). `build-runtime.sh` compiles only
    the patched files against the stock runtime, so it needs no Rust either.
+   10.3.0 notes (2026-12-14): `JDK_IMAGE` unchanged (`/app/release` JAVA_VERSION 25.0.5.1), `/docker-entrypoint.sh`
+   JVM flags unchanged, `libquestdbr` still not prebuilt (same `-DskipNative` route), QuestDB's own pom pins
+   questdb-client 1.3.13 (now `QDB_CLIENT_VERSION`). The patch needed two conflict resolutions: 10.3.0 split
+   O3PartitionJob's Parquet rewrite decision into `isRewriteForced` (the remote-partition clause moved there) and
+   TableReader now decides remote sources with `isRemoteSource` / partition frame states (the cold-tier "fail
+   instead of stub" checks were rebased onto it, guarded to `state == 0`). Plugin: one new `SecurityContext`
+   method, `authorizeAutoCreateOwner()` (QWP ingestion calls it before auto-creating a table or column; the
+   read-only base denies it, `AclSecurityContext` now allows it to writers), and the tier's `Partitions.range`
+   understands the new `N MINUTES` partitions (directory names `yyyy-MM-ddTHHmm`). New server-wide default to
+   decide on: `cairo.o3.partition.merge.append.enabled` (true since 10.3.0, see questdb/questdb#8849; compose
+   sets `QDB_CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED=false`). New HTTP checks: without authentication the
+   server answers only Host names that public DNS cannot point at it (single-label such as `questdb`,
+   `localhost`, IPs, `.local` / `.internal` / `.test` / `.home.arpa`) plus `http.allowed.hosts`
+   (`QDB_HTTP_ALLOWED_HOSTS`); browsers need a same-origin request or `http.browser.allowed.origins`.
 6. Deploying the shared-writer rename (socket `/tmp/qdb-writer.sock`, sender id `ingest-writer`, worker
    `<host>-writer`; before: `qdb-books.sock`, `ingest-books`, `<host>-books`): the sender id names the writer's
    store-and-forward directory (questdb SDK 6.1.0: `$QUESTDB_SF_DIR/<sender_id>-<pool slot>`, i.e.

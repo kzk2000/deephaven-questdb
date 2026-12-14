@@ -7,10 +7,10 @@
 # moved: plugin/README.md "Upgrading" lists them.
 ARG DEEPHAVEN_IMAGE=ghcr.io/deephaven/server-ui:43.1
 ARG JDK_IMAGE=eclipse-temurin:25.0.5.1_2-jdk@sha256:eb239215d8ac266fa3bee3a79b24274dcfb53ce7e762d24d2147685435b1aaec
-ARG QDB_CLIENT_VERSION=1.3.12
+ARG QDB_CLIENT_VERSION=1.3.13
 # sha256 of questdb-client-<QDB_CLIENT_VERSION>.jar on Maven Central: update with the version
 # (curl -sL <jar url>.sha256); base images are pinned as exact tag@sha256 digest
-ARG QDB_CLIENT_SHA256=bf0ed955b7024c8dd0c1454ecd3e7a2654e5c32609a2113d5ac57c0e8f7991f7
+ARG QDB_CLIENT_SHA256=15a9e4e460bf66a04ba88b8b690c0943c67d6bd12394ae54578745815cfd6c58
 
 FROM ${DEEPHAVEN_IMAGE} AS deephaven
 # the server's jar directory (its path differs between images and versions)

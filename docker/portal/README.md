@@ -1,6 +1,6 @@
 # Multi-tenant mode: single sign-on, a Deephaven server per user
 
-The current custom images are `questdb-pubsub:10.2.0` and `deephaven-qdb:43.1`.
+The current custom images are `questdb-pubsub:10.3.0` and `deephaven-qdb:43.1`.
 See [current architecture and validation](../../docs/CURRENT_STATUS.md) for the complete
 stack and known gaps. The tenant stack is not running by default and its volumes were removed
 (2026-12-05); the commands here describe a normal installation, and parts of this README

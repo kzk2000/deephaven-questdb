@@ -5,6 +5,8 @@ Unit tests for the QuestDB table initialization constants. No server needed.
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "src"))
 
 import init_questdb_tables as init  # noqa: E402
@@ -317,3 +319,60 @@ def test_retired_views_are_dropped_idempotently(monkeypatch):
     monkeypatch.setattr(init, "execute_sql", lambda h, p, sql: sent.append(sql) or {"ddl": "OK"})
     init.drop_retired_views("h", 1)
     assert sent == ["DROP MATERIALIZED VIEW IF EXISTS spot_trades_10s"]
+
+
+def test_partition_sizes_default_to_today_and_normalize():
+    assert init.DEFAULT_PARTITIONS["trades"] == "HOUR"
+    assert init.DEFAULT_PARTITIONS["ingest_stats"] == "DAY"
+    assert init.normalize_partition("hour") == "HOUR"
+    assert init.normalize_partition("5 minute") == "5 MINUTES"
+    assert init.normalize_partition(" 15MINUTES ") == "15 MINUTES"
+    for bad in ("7 MINUTES", "60 MINUTES", "NONE", "SECOND", ""):
+        with pytest.raises(ValueError):
+            init.normalize_partition(bad)
+
+
+def test_partitions_env_spec_is_parsed_and_checked():
+    assert init.parse_partitions("orderbooks=5 MINUTES, bbo = 15 minutes") == {
+        "orderbooks": "5 MINUTES",
+        "bbo": "15 MINUTES",
+    }
+    assert init.parse_partitions("") == {} and init.parse_partitions(None) == {}
+    for bad in ("nosuchtable=HOUR", "orderbooks", "orderbooks=7 MINUTES"):
+        with pytest.raises(ValueError):
+            init.parse_partitions(bad)
+
+
+def test_ddl_uses_the_configured_partition(monkeypatch):
+    monkeypatch.setitem(init.PARTITIONS, "bbo", "5 MINUTES")
+    monkeypatch.setitem(init.PARTITIONS, "perps_trades_10s", "10 MINUTES")
+    assert "PARTITION BY 5 MINUTES TTL 1 DAYS WAL" in " ".join(init._bbo_ddl().split())
+    assert ") PARTITION BY 10 MINUTES" in init._perps_trades_view_ddl("perps_trades_10s", "10s")
+    sent = []
+    monkeypatch.setattr(init, "execute_sql", lambda h, p, sql: sent.append(sql) or {"ddl": "OK"})
+    monkeypatch.setattr(init, "wait_applied", lambda *a, **k: None)
+    monkeypatch.setattr(init, "ensure_ttl", lambda *a, **k: {"unchanged": True})
+    init.ensure_trades_table("h", 1, table="test_trades_part", partition="30 minutes")
+    assert "PARTITION BY 30 MINUTES TTL" in sent[0]
+
+
+def test_ttl_must_be_a_whole_number_of_partitions(monkeypatch):
+    assert init.ttl_fits_partition("1 HOURS", "5 MINUTES")
+    assert init.ttl_fits_partition("3 DAYS", "HOUR")
+    assert init.ttl_fits_partition("30 DAYS", "DAY")
+    assert not init.ttl_fits_partition("1 HOURS", "DAY")
+    assert not init.ttl_fits_partition("3 DAYS", "WEEK")
+    assert init.ttl_fits_partition("2 WEEKS", "WEEK")
+    assert init.ttl_fits_partition("1 MONTHS", "DAY")
+    assert not init.ttl_fits_partition("3 DAYS", "MONTH")
+    init.check_partitions()  # the shipped configuration
+    monkeypatch.setitem(init.PARTITIONS, "orderbooks", "DAY")  # TTL 1 HOURS
+    with pytest.raises(ValueError, match="orderbooks"):
+        init.check_partitions()
+
+
+def test_partition_mismatch_only_warns_for_known_tables(monkeypatch):
+    monkeypatch.setitem(init.PARTITIONS, "orderbooks", "5 MINUTES")
+    rows = [["orderbooks", "HOUR"], ["trades", "HOUR"], ["other", "DAY"], ["bbo", None]]
+    assert init.partition_mismatches(rows) == [("orderbooks", "HOUR", "5 MINUTES")]
+    assert init.partition_mismatches([["orderbooks", "5 MINUTES"]]) == []

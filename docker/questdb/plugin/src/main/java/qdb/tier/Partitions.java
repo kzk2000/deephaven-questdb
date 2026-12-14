@@ -45,9 +45,29 @@ final class Partitions {
                 lo = LocalDate.parse(name.substring(0, 4) + "-01-01").atStartOfDay();
                 hi = lo.plusYears(1);
             }
-            default -> throw new IllegalArgumentException("table is not partitioned by time: " + partitionBy);
+            default -> {
+                // QuestDB 10.3.0: "5 MINUTES" .. "30 MINUTES", directory names yyyy-MM-ddTHHmm
+                int minutes = minutePartitionSize(partitionBy);
+                if (minutes < 0) {
+                    throw new IllegalArgumentException("table is not partitioned by time: " + partitionBy);
+                }
+                lo = LocalDateTime.parse(name.substring(0, 13) + ":" + name.substring(13, 15) + ":00");
+                hi = lo.plusMinutes(minutes);
+            }
         }
         return new long[]{micros(lo), micros(hi)};
+    }
+
+    /** the minutes of a sub-hour PARTITION BY ("15 MINUTES" -> 15), -1 for anything else */
+    static int minutePartitionSize(String partitionBy) {
+        String[] parts = partitionBy.trim().split("\\s+");
+        if (parts.length != 2 || !parts[1].equalsIgnoreCase("MINUTES") && !parts[1].equalsIgnoreCase("MINUTE")) {
+            return -1;
+        }
+        return switch (parts[0]) {
+            case "5", "10", "15", "20", "30" -> Integer.parseInt(parts[0]);
+            default -> -1;
+        };
     }
 
     private static long micros(LocalDateTime t) {

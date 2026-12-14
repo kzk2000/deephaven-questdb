@@ -7,7 +7,7 @@ snapshots, pushed tables and live tables. Detail lives in the guides linked belo
 ## Architecture
 
 ```
-Exchanges -> cryptofeed workers -> shared writer (one QWP sender, stamps rows) -> QuestDB 10.2.0 :9000 (WAL tables)
+Exchanges -> cryptofeed workers -> shared writer (one QWP sender, stamps rows) -> QuestDB 10.3.0 :9000 (WAL tables)
 QuestDB -> QWP queries :9000 (static, polled) + qdb.pubsub push :9010 -> Deephaven server-ui 43.1 (UI :10000)
 Optional: portal + Traefik + oauth2-proxy (docker-compose.tenants.yml), cold tier (docker-compose.cold.yml)
 ```
@@ -18,7 +18,9 @@ Postgres wire :8812 stays exposed by QuestDB (admin/quest), kept on purpose for 
 
 ## Schema (`docker/cryptofeed/src/init_questdb_tables.py`)
 
-All `timestamp` columns are TIMESTAMP_NS. All tables are WAL, PARTITION BY HOUR except `ingest_stats` (DAY).
+All `timestamp` columns are TIMESTAMP_NS. All tables are WAL, PARTITION BY HOUR except `ingest_stats` (DAY): defaults of
+`PARTITIONS` in init, per table `QUESTDB_PARTITIONS="orderbooks=5 MINUTES,..."` (10.3.0: 5/10/15/20/30 MINUTES; fixed at
+CREATE, init only warns on a mismatch; TTL must be a whole number of partitions, `check_partitions`).
 
 | Object | Designated `timestamp` | TTL | DEDUP keys |
 |---|---|---|---|
@@ -33,7 +35,7 @@ All `timestamp` columns are TIMESTAMP_NS. All tables are WAL, PARTITION BY HOUR 
 ends push subscriptions on that table, so init only alters when state differs). `spot_trades_10s`, `quotes` and
 `quotes_1s` were dropped. Views `orderbooks_1s` / `perps_trades_10s` write CLOSED periods only (`REFRESH IMMEDIATE
 PERIOD`, `PERIOD_REFRESH` in init): a reader needing the open bucket takes it from the base table; late rows are
-still merged into closed buckets. 10.2.0: `REFRESH EVERY` minimum is 1m, views cannot contain LIMIT or nested
+still merged into closed buckets. 10.2.0 and 10.3.0: `REFRESH EVERY` minimum is 1m, views cannot contain LIMIT or nested
 window functions. `ingest_stats` is the only DAY table. Per-table notes: [docs/orderbooks.md](docs/orderbooks.md),
 [docs/perps.md](docs/perps.md).
 

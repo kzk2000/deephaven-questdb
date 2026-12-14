@@ -89,6 +89,18 @@ public final class AclSecurityContext extends AbstractReadOnlySecurityContext {
         }
     }
 
+    // QuestDB 10.3.0: QWP ingestion calls this right after authorizeTableCreate() /
+    // authorizeAlterTableAddColumn(), before it auto-creates a table or adds a column (the owner the
+    // DDL listener grants the new object to). The read-only base denies it, which would refuse every
+    // QWP auto-create of a writer. There is no object ownership here (grants come from the grants file),
+    // so accept whoever may write, like authorizeTableCreate().
+    @Override
+    public void authorizeAutoCreateOwner() {
+        if (!perms.canInsertAny()) {
+            throw denied("create", "table");
+        }
+    }
+
     // AbstractReadOnlySecurityContext allows these (isSystemAdmin() is true, the authorize* return):
     // that let every token run files(), glob(), query_activity(), reload_config() and the like.
     // The identity must hold the admin grant (the factory normally hands admins AllowAll anyway).
