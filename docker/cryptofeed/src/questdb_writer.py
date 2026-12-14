@@ -48,9 +48,15 @@ def default_host():
     )
 
 
+def ns_int(seconds):
+    """Epoch seconds -> integer nanoseconds, exactly as stored (books_writer's resend guard
+    compares receipt times read back from QuestDB with this)."""
+    return int(seconds * 1_000_000_000)
+
+
 def _ns(seconds):
     """Epoch seconds -> TimestampNanos."""
-    return TimestampNanos(int(seconds * 1_000_000_000))
+    return TimestampNanos(ns_int(seconds))
 
 
 def _rejection_handler(counter):
@@ -204,6 +210,11 @@ class QuestDBWriter:
         # Store-and-forward (QWP only): unacknowledged rows are spooled to disk and replayed after a
         # QuestDB outage or a restart of this process. sender_id must be stable per process.
         spool = os.environ.get("QUESTDB_SF_DIR")
+        # True: a flushed row is in the on-disk spool, i.e. survives a crash of this process
+        self.spooled = bool(spool and protocol in ("ws", "wss"))
+        # QWP frame sequence number of the newest flush (None: nothing published yet); the
+        # books writer acknowledges producer frames against it when there is no spool
+        self.last_fsn = None
         if spool and protocol in ("ws", "wss"):
             sid = sender_id or os.environ.get("QUESTDB_SENDER_ID") or "writer"
             os.makedirs(spool, exist_ok=True)
@@ -273,11 +284,51 @@ class QuestDBWriter:
         try:
             if self._sender is not None:
                 self._last_flush = self._clock()
-                self._sender.flush()
+                self._publish()
                 if self.after_flush is not None:
                     self.after_flush()
         except Exception as e:  # never let a flush error escape into the loop
             print(f"Error flushing QuestDB writer: {e}")
+
+    def _publish(self, wait=False):
+        """Publish the buffer; on QWP also record the newest published frame sequence number
+        (last_fsn: it covers this flush and whatever the SDK auto-flushed before it)."""
+        if self._db is None:
+            self._sender.flush()
+            return
+        self._sender.flush(wait=wait)
+        fsn = self._sender.published_fsn()
+        if fsn is not None:
+            self.last_fsn = fsn
+
+    def acked_fsn(self):
+        """Highest frame sequence number QuestDB has confirmed (committed to its WAL, or
+        rejected and dropped), None before the first one. QWP only."""
+        return self._sender.acked_fsn() if self._db is not None else None
+
+    def wait_confirmed(self, timeout=None, poll_s=0.02, log_every_s=10.0, label="writer"):
+        """Block until QuestDB has confirmed every frame published so far, including what
+        store-and-forward recovered from the spool of a previous run of this sender (replayed
+        in the background after the sender opened). Returns True when confirmed, False when
+        `timeout` (seconds, None = no limit) passed first. QWP only (else True at once)."""
+        if self._db is None:
+            return True
+        start = time.monotonic()
+        next_log = start + log_every_s
+        while True:
+            pub, acked = self._sender.published_fsn(), self._sender.acked_fsn()
+            if pub is None or (acked is not None and acked >= pub):
+                return True
+            now = time.monotonic()
+            if timeout is not None and now - start >= timeout:
+                return False
+            if now >= next_log:
+                print(
+                    f"[{label}] waiting for QuestDB to confirm the spool: frame {acked} of {pub}",
+                    flush=True,
+                )
+                next_log = now + log_every_s
+            time.sleep(poll_s)
 
     # =========================================================================
     # Row writers (for both trades and orderbooks)
@@ -632,15 +683,39 @@ class QuestDBWriter:
             print(f"Error writing row to {table}: {e}")
             return False
 
+    def write_liquidity(
+        self, table, symbols, columns, exchange_timestamp=None, receipt_timestamp=None
+    ):
+        """One perps_liquidity row: like write_row, but stamped from this writer's clock
+        (`_stamp`, as trades / orderbooks / bbo) with the receipt time in receipt_timestamp and
+        the venue's time in exchange_timestamp. Columns that are None are NULL. True on
+        success."""
+        try:
+            return self.write_liquidity_row(
+                table, symbols, columns, exchange_timestamp, receipt_timestamp
+            )
+        except Exception as e:
+            print(f"Error writing row to {table}: {e}")
+            return False
+
+    def write_liquidity_row(self, table, symbols, columns, exchange_timestamp, receipt_timestamp):
+        """write_liquidity without the catch (the books writer handles sender errors)."""
+        cols = {
+            k: (v.item() if hasattr(v, "item") else v) for k, v in columns.items() if v is not None
+        }
+        cols["receipt_timestamp"] = _ns(receipt_timestamp or exchange_timestamp or time.time())
+        if exchange_timestamp:
+            cols["exchange_timestamp"] = _ns(exchange_timestamp)
+        self._sender.row(table, symbols=symbols, columns=cols, at=TimestampNanos(self._stamp()))
+        self._arm_flush()
+        return True
+
     def flush(self, wait=False):
         """Publish buffered rows. wait=True (ws only) also blocks until the server has
         acknowledged them, about 10 ms per call: use it at shutdown or in tests, not per tick."""
         if self._sender:
             self._last_flush = self._clock()
-            if self._db is not None:
-                self._sender.flush(wait=wait)
-            else:
-                self._sender.flush()
+            self._publish(wait=wait)
             if self.after_flush is not None:
                 self.after_flush()
 

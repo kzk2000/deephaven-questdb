@@ -20,23 +20,33 @@ Wire format (Unix stream socket, little endian), one frame per row:
               exchange, symbol, side, trade_id, size_unit, contract_type, then those six strings
               (an empty trade_id = the venue gave none)
 
+    liquidity (4): f64 receipt, f64 exchange_ts (NaN = none), u16 lengths of exchange, symbol,
+              contract_type, u16 n, those three strings, then n f64 values in the order of
+              LIQUIDITY_COLUMNS (NaN = NULL; the LONG columns are whole numbers); one
+              perps_liquidity row
+
 Arrays travel as raw bytes: no pickling and no per-level Python work on the writer side.
 
+A kind byte with the high bit set (FLAG_RESEND) marks a frame sent again after a lost
+connection: the previous writer may already have stored it, so the writer checks it against
+its resend guard (trades: the trade-id guard checks every trade anyway).
+
 Acknowledgements (writer -> producer, same socket): u64 little endian = the cumulative number
-of frames the writer has received on THIS connection AND handed to its QuestDB sender with a
-flush (so they sit in the sender's store-and-forward spool), sent once per flush, never per row.
+of frames the writer has received on THIS connection and made durable against its own crash:
+in its QuestDB sender's store-and-forward spool after a flush (QUESTDB_SF_DIR set, the
+default), or confirmed by QuestDB (no spool). Sent at most once per flush, never per row.
 
 Producers (BooksClient) never block: a frame is appended to a bounded in-memory backlog and
 sent with a non-blocking socket from the caller's thread (the event loop). A frame leaves the
 backlog only when the writer acknowledged it, not when the kernel took it: after a lost
-connection (writer crash or restart) every unacknowledged frame is sent again, in order, on
-the next connection. That is at-least-once: a crash between the writer's flush and its ack
-repeats the frames of about one flush window (orderbooks and bbo have no DEDUP); a row is
-never lost silently. If the writer is down or slow the backlog grows up to `max_bytes`, then
-the oldest frames are dropped and counted (`dropped`, logged; frames the writer may already
-have flushed count too, so it can over-count). Rows keep their own receipt time; the
-designated timestamp is assigned by QuestDB on arrival as before (QUESTDB_SERVER_TS semantics
-are the writer's).
+connection (writer crash or restart) every unacknowledged frame is sent again, in order and
+flagged, on the next connection. Duplicates are prevented on the writer side (see
+books_writer.py: a restarted writer drains its spool to QuestDB and seeds its guards from the
+tables before it accepts a producer). If the writer is down or slow the backlog grows up to
+`max_bytes`, then the oldest frames are dropped and counted (`dropped`, logged; frames the
+writer may already have flushed count too, so it can over-count). A producer killed hard loses
+its unacknowledged frames (about one flush window), like a per-process sender loses its
+unflushed buffer. Rows keep their own receipt time; the designated timestamp is the writer's.
 """
 
 import asyncio
@@ -50,15 +60,25 @@ import time
 
 import numpy as np
 
+try:
+    from src.liquidity import LIQUIDITY_DOUBLE_COLUMNS, LIQUIDITY_LONG_COLUMNS
+except ImportError:  # src/ on the path (the perps script)
+    from liquidity import LIQUIDITY_DOUBLE_COLUMNS, LIQUIDITY_LONG_COLUMNS
+
 KIND_BOOK = 1
 KIND_BBO = 2
 KIND_TRADE = 3
+KIND_LIQUIDITY = 4
+LIQUIDITY_COLUMNS = LIQUIDITY_LONG_COLUMNS + LIQUIDITY_DOUBLE_COLUMNS
+_LONG_COLUMNS = frozenset(LIQUIDITY_LONG_COLUMNS)
+FLAG_RESEND = 0x80  # high bit of the kind byte: sent again after a lost connection
 NAN = float("nan")
 
 _LEN = struct.Struct("<I")
 _BOOK = struct.Struct("<ddHHHH")
 _BBO = struct.Struct("<ddddddHH")
 _TRADE = struct.Struct("<dddddddHHHHHH")
+_LIQ = struct.Struct("<ddHHHH")
 MAX_FRAME = 8 * 1024 * 1024
 DEFAULT_SOCKET = "/tmp/qdb-books.sock"
 
@@ -157,9 +177,67 @@ def encode_trade(
     return _LEN.pack(len(body)) + body
 
 
+def encode_liquidity(exchange, symbol, contract_type, columns, exchange_ts, receipt):
+    """One perps_liquidity row; `columns` = the metrics dict of liquidity.compute_liquidity."""
+    parts = [str(x or "").encode() for x in (exchange, symbol, contract_type)]
+    vals = np.array([_none_nan(columns.get(c)) for c in LIQUIDITY_COLUMNS], dtype="<f8").tobytes()
+    body = b"".join(
+        (
+            bytes((KIND_LIQUIDITY,)),
+            _LIQ.pack(
+                float(receipt),
+                _none_nan(exchange_ts),
+                *(len(x) for x in parts),
+                len(LIQUIDITY_COLUMNS),
+            ),  # fmt: skip
+            *parts,
+            vals,
+        )
+    )
+    return _LEN.pack(len(body)) + body
+
+
+def flag_resend(frame):
+    """The same frame (length prefix included) with FLAG_RESEND set in its kind byte."""
+    if frame[4] & FLAG_RESEND:
+        return frame
+    b = bytearray(frame)
+    b[4] |= FLAG_RESEND
+    return bytes(b)
+
+
 def decode(body):
-    """Frame body (after the length) -> ("book" | "bbo" | "trade", dict)."""
-    kind = body[0]
+    """Frame body (after the length) -> ("book" | "bbo" | "trade", dict); dict["resend"] is
+    True for a frame flagged as sent again after a lost connection."""
+    kind, fields = _decode(body)
+    fields["resend"] = bool(body[0] & FLAG_RESEND)
+    return kind, fields
+
+
+def _decode(body):
+    kind = body[0] & ~FLAG_RESEND
+    if kind == KIND_LIQUIDITY:
+        receipt, ets, le, ls, lc, n = _LIQ.unpack_from(body, 1)
+        if n != len(LIQUIDITY_COLUMNS):
+            raise ValueError(f"liquidity frame has {n} columns, expected {len(LIQUIDITY_COLUMNS)}")
+        o = 1 + _LIQ.size
+        strs = []
+        for k in (le, ls, lc):
+            strs.append(bytes(body[o : o + k]).decode())
+            o += k
+        vals = np.frombuffer(body, dtype="<f8", count=n, offset=o).tolist()
+        cols = {}
+        for c, v in zip(LIQUIDITY_COLUMNS, vals):
+            if not math.isnan(v):
+                cols[c] = int(v) if c in _LONG_COLUMNS else v
+        return "liquidity", {
+            "exchange": strs[0],
+            "symbol": strs[1],
+            "contract_type": strs[2] or None,
+            "columns": cols,
+            "receipt": receipt,
+            "exchange_ts": _nan_none(ets),
+        }
     if kind == KIND_TRADE:
         receipt, ets, price, size, nat, csz, notl, *lens = _TRADE.unpack_from(body, 1)
         o = 1 + _TRADE.size
@@ -313,6 +391,11 @@ class BooksClient:
     def send_trade(self, *args, **kwargs):
         self._enqueue(encode_trade(*args, **kwargs))
 
+    def send_liquidity(self, exchange, symbol, contract_type, columns, exchange_ts, receipt):
+        self._enqueue(
+            encode_liquidity(exchange, symbol, contract_type, columns, exchange_ts, receipt)
+        )
+
     def close(self, drain_s=2.0):
         """Deliver the backlog and wait for the writer's acks (blocking up to drain_s), then
         close. What is still unacknowledged then is counted as dropped."""
@@ -400,7 +483,11 @@ class BooksClient:
                 pass
             self._sock = None
         # the writer may not have flushed what it received: everything unacknowledged is sent
-        # again on the next connection (whole frames: the reader discards a partial one)
+        # again on the next connection (whole frames: the reader discards a partial one),
+        # flagged, so the writer checks whether it already stored it. A half-sent frame was
+        # discarded by the reader: not flagged
+        for i in range(self._inflight):
+            self._q[i] = flag_resend(self._q[i])
         self.resent += self._inflight
         self._inflight = 0
         self._off = 0
@@ -500,9 +587,10 @@ class BooksClient:
 
 
 class RoutedWriter:
-    """A QuestDBWriter whose trades, orderbooks and bbo rows go through the books channel.
+    """A QuestDBWriter whose trades, orderbooks, bbo and perps_liquidity rows go through the
+    books channel.
 
-    Everything else (ingest_stats, liquidity rows, SQL) is the wrapped writer's own.
+    Everything else (ingest_stats, SQL) is the wrapped writer's own.
     Drop-in for the handlers and the perps callbacks: same method names and arguments."""
 
     def __init__(self, writer, client):
@@ -583,6 +671,27 @@ class RoutedWriter:
             return True
         except Exception as e:
             print(f"Error routing trade: {e}")
+            return False
+
+    def write_liquidity(
+        self, table, symbols, columns, exchange_timestamp=None, receipt_timestamp=None
+    ):
+        if table != "perps_liquidity":  # the channel carries only that table
+            return self._w.write_liquidity(
+                table, symbols, columns, exchange_timestamp, receipt_timestamp
+            )
+        try:
+            self.books_client.send_liquidity(
+                symbols["exchange"],
+                symbols["symbol"],
+                symbols.get("contract_type"),
+                columns,
+                exchange_timestamp,
+                receipt_timestamp or exchange_timestamp or time.time(),
+            )
+            return True
+        except Exception as e:
+            print(f"Error routing liquidity row: {e}")
             return False
 
     def seed_seen_trades(self, *args, **kwargs):

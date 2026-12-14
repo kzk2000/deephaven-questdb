@@ -135,7 +135,9 @@ def deep_book_callback(deep_books, n_sig_figs):
     async def on_book(book, receipt_timestamp):
         bid_prices, bid_sizes = _side_arrays(book.book.bids)
         ask_prices, ask_sizes = _side_arrays(book.book.asks)
-        deep_books.update(book.symbol, n_sig_figs, bid_prices, bid_sizes, ask_prices, ask_sizes)
+        deep_books.update(
+            book.symbol, n_sig_figs, bid_prices, bid_sizes, ask_prices, ask_sizes, receipt_timestamp
+        )
 
     return on_book
 
@@ -202,12 +204,17 @@ def liquidity_callback(
             bid_prices, bid_sizes = _side_arrays(book.book.bids)
             ask_prices, ask_sizes = _side_arrays(book.book.asks)
             raw_reach = None
+            receipt = receipt_timestamp
             if deep_books is not None and len(bid_prices) and len(ask_prices):
                 # what the venue's own book covers exactly, before aggregated levels are added
                 raw_reach = (float(bid_prices.min()), float(ask_prices.max()))
                 bid_prices, bid_sizes, ask_prices, ask_sizes = deep_books.extend(
                     book.symbol, bid_prices, bid_sizes, ask_prices, ask_sizes
                 )
+                # the metric is computed from these too: its receipt is the newest input's
+                deep = deep_books.newest_receipt(book.symbol)
+                if deep is not None and receipt is not None:
+                    receipt = max(receipt, deep)
             metrics = liquidity.compute_liquidity(
                 bid_prices,
                 spec.to_base_array(bid_prices, bid_sizes),
@@ -223,7 +230,9 @@ def liquidity_callback(
                 mid = metrics["mid"]
                 metrics["bid_reach_bps"] = (mid - raw_reach[0]) / mid * 1e4
                 metrics["ask_reach_bps"] = (raw_reach[1] - mid) / mid * 1e4
-            writer.write_row(
+            # designated timestamp: the writer's stamp (commit order, like trades / orderbooks
+            # / bbo); receipt_timestamp = receipt of the newest book update in the metric
+            writer.write_liquidity(
                 table,
                 symbols={
                     "exchange": book.exchange,
@@ -231,7 +240,8 @@ def liquidity_callback(
                     "contract_type": spec.contract_type,
                 },
                 columns=metrics,
-                timestamp=book.timestamp or receipt_timestamp,
+                exchange_timestamp=book.timestamp,
+                receipt_timestamp=receipt or book.timestamp,
             )
         except Exception as e:  # never let a metrics error stop the feed
             print(f"Error computing {book.exchange} {book.symbol} liquidity: {e}")

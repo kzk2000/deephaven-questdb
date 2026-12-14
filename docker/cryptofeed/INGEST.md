@@ -23,18 +23,18 @@ feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: bin
   starts the workers and legacy feeds, restarts any that exit (backoff 1 s → 60 s).
 - **Books writer** (`books_writer: shared | per_worker` in `feeds.yaml` defaults, or env `BOOKS_WRITER`
   to override it, e.g. `BOOKS_WRITER=shared docker compose up -d cryptofeed`): with `shared` the
-  supervisor starts one more process, `src/ingest/books_writer.py`, and every `trades`, `orderbooks` and
-  `bbo` row of the workers and the perps feed goes to it instead of to the producer's own QWP sender.
+  supervisor starts one more process, `src/ingest/books_writer.py`, and every `trades`, `orderbooks`,
+  `bbo` and `perps_liquidity` row of the workers and the perps feed goes to it instead of to the producer's own QWP sender.
   Why: each sender flushes every `flush_ms` and each flush is one WAL commit per table, so N
   writers meant ~60 commits/s on `orderbooks` at ~3 rows each, and QuestDB's CPU is mostly that
-  per-commit overhead. One writer batches all producers into one commit per flush. Stats and
-  liquidity rows stay on the producer's sender.
-  - **Which timestamp for what** (the same on `trades`, `orderbooks`, `bbo`):
+  per-commit overhead. One writer batches all producers into one commit per flush. Stats rows
+  stay on the producer's sender.
+  - **Which timestamp for what** (the same on `trades`, `orderbooks`, `bbo`, `perps_liquidity`):
 
     | column | meaning | use it for |
     |---|---|---|
     | `timestamp` (designated) | the writer's stamp: `max(now_ns, previous + 1)`, one counter for the three tables, taken when the row is appended to the sender (commit order) | freshness ("newest row"), Deephaven TDS ordering, QuestDB's native `ASOF JOIN` (designated timestamps only): the "as recorded" view |
-    | `receipt_timestamp` | when cryptofeed (or the perps process) received the information, host wall clock; for a conflated row the receipt time of the NEWEST update in it; passed through the writer untouched | "what did we know when the trade arrived": `aj(trades, books, on=["exchange", "symbol", "receipt_timestamp"])` in Deephaven; in QuestDB re-key both sides (`SELECT * FROM (SELECT ... ORDER BY receipt_timestamp) TIMESTAMP(receipt_timestamp)`, the outer `SELECT *` is required on 10.2.0) before `ASOF JOIN ... ON (exchange, symbol)`; latency analysis |
+    | `receipt_timestamp` | when cryptofeed (or the perps process) received the information, host wall clock; for a conflated row the receipt time of the NEWEST update in it; for `perps_liquidity` the receipt of the newest book update the metric was computed from (Hyperliquid: raw or aggregated `nSigFigs` book, whichever is newer); passed through the writer untouched | "what did we know when the trade arrived": `aj(trades, books, on=["exchange", "symbol", "receipt_timestamp"])` in Deephaven; in QuestDB re-key both sides (`SELECT * FROM (SELECT ... ORDER BY receipt_timestamp) TIMESTAMP(receipt_timestamp)`, the outer `SELECT *` is required on 10.2.0) before `ASOF JOIN ... ON (exchange, symbol)`; latency analysis |
     | `exchange_timestamp` | the venue's own clock (NULL if it gives none) | venue latency, cross-venue event time (clocks differ) |
 
     The designated-timestamp `ASOF JOIN` is the as-recorded view: a book is stamped when the writer
@@ -48,29 +48,52 @@ feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: bin
   - Trade ids: the writer owns the replay guard (every exchange seeded at its start, seen set of
     `QUESTDB_SEEN_TRADES`); the producers keep none, so a venue replay or a resend after a lost
     connection is dropped before it is stamped (a second stamp would be a new row to DEDUP
-    `(timestamp, exchange, symbol, trade_id)`). A QWP reconnect replays the same frame bytes
-    (same stamps), which DEDUP still catches. Residual: a frame the writer had in its sender but
-    not yet delivered when it was hard-killed is replayed from the spool AND resent by the
-    producer; the resend is not in the seed (not yet in QuestDB) and is stored twice with two
-    stamps (at most ~one flush window of trades, only on a hard kill).
+    `(timestamp, exchange, symbol, trade_id)`).
   - Channel (`src/ingest/books_channel.py`): a Unix stream socket (`BOOKS_SOCKET`, default
     `/tmp/qdb-books.sock`), one length-prefixed frame per row; the 2 x n float64 level arrays travel as
     raw bytes (no pickle). The producer extracts the levels (as before) and writes the frame with a
     non-blocking `send`, so it adds ~tens of microseconds, no thread hop and no extra flush wait.
-  - Delivery (at-least-once): the writer sends one u64 acknowledgement per connection after each
-    flush of its QuestDB sender (cumulative frames received on that connection, so the rows are in
-    the sender and its `QUESTDB_SF_DIR` spool), at most one small message per `flush_ms`, never per
-    row. The producer keeps a frame in its bounded backlog (`BOOKS_BUFFER_MB`, default 64 per
-    process) until it is acknowledged, not until the kernel took it, and after a lost connection
-    (writer crash, restart) sends every unacknowledged frame again in order (`resent`). A hard kill
-    therefore loses nothing; the price is duplicates: a crash between the writer's flush and its ack
-    repeats the frames of about one flush window (orderbooks and bbo have no DEDUP; rows keep their
-    `receipt_timestamp`, the stamp is the replay time; repeated trades are dropped by the id guard). Measured send path unchanged
-    (`send_book` p50 10.8 us before, 11.3 us now; frame -> writer 1.1 ms; acks arrive within one
-    flush window after the last row). Rows are lost only beyond the backlog bound (oldest dropped,
-    `ingest_stats.discarded`, logged; frames the writer already has but did not ack yet are
-    released first and are counted too, so the number can over-count) or when a producer's
-    shutdown deadline passes with frames unacknowledged (also counted).
+  - Delivery and hard kills (exactly once for rows the writer acknowledged):
+    - The writer acknowledges (one u64 per connection: cumulative frames received on it, at most
+      one small message per `flush_ms`) once the frames are durable against its own crash: after
+      the flush that put them in its store-and-forward spool (`QUESTDB_SF_DIR`, compose default),
+      or, without a spool, once QuestDB confirmed the flush's QWP frame (`acked_fsn`).
+    - The producer keeps a frame in its bounded backlog (`BOOKS_BUFFER_MB`, default 64 per
+      process) until it is acknowledged and, after a lost connection, sends every unacknowledged
+      frame again in order (`resent`), flagged as a resend (high bit of the kind byte).
+    - Duplicates have two sources and both are closed. (1) The same QWP frame sent twice (the
+      client's reconnect replay after a QuestDB restart; the spool replay after a writer
+      restart, which also repeats frames that were committed but whose ack was not yet recorded
+      on disk: measured ~6 rows per SIGKILL on a test table): same bytes, same stamps, so DEDUP
+      collapses them. `trades` keys `(timestamp, exchange, symbol, trade_id)`; `orderbooks`, `bbo`,
+      `perps_liquidity` now `(timestamp, exchange, symbol, receipt_timestamp)` (receipt in the key
+      so rows sharing a stamp under opt-in server stamps are never merged). (2) A producer resend
+      of a frame the writer, or its killed predecessor, already stored: it would get a new stamp,
+      invisible to DEDUP. Trades: the trade-id guard. The other three: `ResendGuard` in
+      `books_writer.py`, `(kind, exchange, symbol, receipt ns)` of the last `QUESTDB_SEEN_BOOKS`
+      (100,000) rows, checked only for flagged frames.
+    - Start-up order, before the writer accepts any producer (`books_writer.prepare`): wait until
+      QuestDB confirmed every frame the sender recovered from the spool (`published_fsn` vs
+      `acked_fsn`), wait until the WAL of the four tables is applied and the sequencer txn held
+      still for two polls (a killed predecessor's last frame may still be committing), then seed
+      the trade-id guard and `ResendGuard` (rows within 120 s of each table's newest row). Takes
+      ~0.25 s; bounded by `BOOKS_START_WAIT_SECONDS` (60), past which it starts anyway with a
+      warning (only a double fault, e.g. QuestDB down while the writer restarts, can then store
+      a resend twice).
+    - Measured (CLAUDE.md, "Books writer"): 0 duplicates and 0 lost acknowledged rows over 10
+      writer SIGKILLs, 3 QuestDB restarts, 3 QuestDB SIGKILLs, 5 container SIGKILLs; 7878a58
+      stored 20 orderbooks and 10 bbo duplicates over 10 writer SIGKILLs.
+    - Loss: rows the writer acknowledged are never lost (spool or QuestDB has them). A producer
+      killed hard (or the whole container) loses what it had not got acknowledged: the frames
+      since the writer's last flush, about one `flush_ms` window plus the socket hop. That is
+      the same as the per-process design before the shared writer (a process's unflushed SDK
+      buffer, up to one flush window, died with it). Also lost: rows beyond the backlog bound
+      (oldest dropped, `ingest_stats.discarded`, logged; frames the writer already has but did
+      not ack yet are released first and counted too, so the number can over-count) and rows
+      unacknowledged when a producer's shutdown deadline passes (counted).
+    - Trades without a venue id get a unique `rx-` id, so a resend of one is not recognised
+      (none of the configured venues sends trades without ids).
+    - Measured send path unchanged (`send_book` p50 ~11 us; frame -> writer 1.1 ms).
   - Graceful stop: the supervisor stops the producers first (they send, wait for the acks up to
     2 s and close their side), then gives the books writer its own 10 s: it stops accepting, reads
     every connection to EOF (`BOOKS_DRAIN_SECONDS`, default 8), flushes and exits (compose
@@ -96,7 +119,9 @@ feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: bin
     3-8 ms, books writer 8 ms). Hard kill of the writer: restarted by the supervisor in ~1 s, no
     receipt gap above the usual 0.4 s on any exchange/symbol (measured before acks were added).
 - **Durability**: the QuestDB client's store-and-forward spool (`QUESTDB_SF_DIR`, volume
-  `cryptofeed-spool`) keeps unacknowledged rows across QuestDB outages and container restarts.
+  `cryptofeed-spool`) keeps unacknowledged rows across QuestDB outages and container restarts
+  (10 GiB per sender by default; without a spool the client keeps 128 MiB in memory). With the
+  shared writer the spool is the writer's; producers hold only unacknowledged frames.
 - **Health**: every 10 s each worker writes msgs/s, rows/s, exchange→receipt delay p50/p99,
   event-loop lag p99/max, rejections and memory to `ingest_stats`. The view `ingest_health` has the
   newest row per worker/channel, and `notebooks/ingest_dashboard.py` is the live Deephaven dashboard.
@@ -114,7 +139,7 @@ dashboard: **loop lag p99 above ~50 ms means a worker is saturated.** Add worker
 entry. Beyond tens of thousands of messages/s per venue, a compiled ingester (Rust/Java) writing the
 same tables is the next step.
 
-QuestDB side: `bbo` is HOUR-partitioned with a 1-day TTL (`QUESTDB_BBO_TTL`), no DEDUP, designated
+QuestDB side: `bbo` is HOUR-partitioned with a 1-day TTL (`QUESTDB_BBO_TTL`), DEDUP `(timestamp, exchange, symbol, receipt_timestamp)` (like `orderbooks` and `perps_liquidity`), designated
 timestamp stamped by the writer (the earlier `quotes` table and `quotes_1s` view are gone).
 Symbol columns get capacity 16384 (`QUESTDB_SYMBOL_CAPACITY`); existing tables are raised at startup. Each worker flush is one WAL commit per table: keep `flush_ms` ≥ 50 with many workers.
 Current config: `flush_ms: 50` and spot `books.interval_ms: 50` in `feeds.yaml` (`QUESTDB_AUTO_FLUSH_MS=50` in compose; 25 ms measured worse under host load). `flush_mode: adaptive` (default; env `QUESTDB_FLUSH_MODE`; `interval` = fixed timer): a row after a quiet `flush_ms` is sent at once, later rows of a burst wait for last flush + `flush_ms`, so commits/s do not rise.

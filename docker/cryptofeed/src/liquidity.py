@@ -107,13 +107,30 @@ class DeepBooks:
         self._clock = clock
         self._lock = threading.Lock()
         self._books: Dict[tuple, tuple] = {}
+        self._receipts: Dict[tuple, float] = {}
 
-    def update(self, symbol, n_sig_figs, bid_prices, bid_sizes, ask_prices, ask_sizes):
+    def update(
+        self, symbol, n_sig_figs, bid_prices, bid_sizes, ask_prices, ask_sizes, receipt=None
+    ):
         with self._lock:
             self._books[(symbol, n_sig_figs)] = (
                 self._clock(),
                 (bid_prices, bid_sizes, ask_prices, ask_sizes),
             )
+            if receipt is not None:
+                self._receipts[(symbol, n_sig_figs)] = receipt
+
+    def newest_receipt(self, symbol):
+        """Receipt time (epoch s) of the newest fresh aggregated book of `symbol`, or None:
+        what `extend` adds is as recent as this."""
+        with self._lock:
+            now = self._clock()
+            found = [
+                self._receipts[key]
+                for key, (stamp, _) in self._books.items()
+                if key[0] == symbol and key in self._receipts and now - stamp <= self._max_age
+            ]
+        return max(found) if found else None
 
     def extend(self, symbol, bid_prices, bid_sizes, ask_prices, ask_sizes):
         """The raw book with every fresh aggregated book appended beyond its edge (finest first)."""

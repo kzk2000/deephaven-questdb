@@ -93,7 +93,7 @@ def test_liquidity_callback_writes_one_row_with_metrics():
     specs = {"BTC-USD-PERP": perps.BASE}
     book = _fake_book({Decimal("100"): Decimal("2")}, {Decimal("101"): Decimal("3")})
     asyncio.run(feeds.liquidity_callback(writer, specs, interval=1.0)(book, 1.0))
-    args, kwargs = writer.write_row.call_args
+    args, kwargs = writer.write_liquidity.call_args
     assert args == ("perps_liquidity",)
     assert kwargs["symbols"] == {
         "exchange": "DERIBIT",
@@ -104,7 +104,8 @@ def test_liquidity_callback_writes_one_row_with_metrics():
     assert cols["mid"] == 100.5
     assert cols["bid_usd_100bp"] == pytest.approx(200.0)
     assert cols["ask_usd_100bp"] == pytest.approx(303.0)
-    assert kwargs["timestamp"] == 1_700_000_000.5
+    assert kwargs["exchange_timestamp"] == 1_700_000_000.5
+    assert kwargs["receipt_timestamp"] == 1.0
 
 
 def test_liquidity_callback_converts_inverse_sizes_to_usd_depth():
@@ -113,7 +114,7 @@ def test_liquidity_callback_converts_inverse_sizes_to_usd_depth():
     # 10,000 USD at 100 and at 101: base = 100 / 99.0099 coin, depth in USD stays 10,000
     book = _fake_book({Decimal("100"): Decimal("10000")}, {Decimal("101"): Decimal("10000")})
     asyncio.run(feeds.liquidity_callback(writer, specs)(book, 1.0))
-    cols = writer.write_row.call_args.kwargs["columns"]
+    cols = writer.write_liquidity.call_args.kwargs["columns"]
     assert cols["bid_usd_100bp"] == pytest.approx(10_000.0)
     assert cols["ask_usd_100bp"] == pytest.approx(10_000.0)
 
@@ -140,7 +141,7 @@ def test_liquidity_callback_is_throttled_per_instrument():
         await cb(eth, 1.0)  # t=1.2 throttled
 
     asyncio.run(feed())
-    assert writer.write_row.call_count == 3
+    assert writer.write_liquidity.call_count == 3
 
 
 def test_liquidity_callback_skips_crossed_books_and_survives_errors(capsys):
@@ -148,9 +149,9 @@ def test_liquidity_callback_skips_crossed_books_and_survives_errors(capsys):
     specs = {"BTC-USD-PERP": perps.BASE}
     crossed = _fake_book({Decimal("102"): Decimal("1")}, {Decimal("101"): Decimal("1")})
     asyncio.run(feeds.liquidity_callback(writer, specs)(crossed, 1.0))
-    writer.write_row.assert_not_called()
+    writer.write_liquidity.assert_not_called()
 
-    writer.write_row.side_effect = RuntimeError("boom")
+    writer.write_liquidity.side_effect = RuntimeError("boom")
     ok = _fake_book({Decimal("100"): Decimal("1")}, {Decimal("101"): Decimal("1")})
     asyncio.run(feeds.liquidity_callback(writer, specs)(ok, 1.0))
     assert "boom" in capsys.readouterr().out
@@ -207,7 +208,7 @@ def test_aliases_rename_the_stored_symbol_everywhere():
     assert writer.write_orderbook.call_args.kwargs["symbol"] == "BTC-USDC-PERP"
 
     asyncio.run(feeds.liquidity_callback(writer, specs, aliases=aliases)(book, 1.0))
-    assert writer.write_row.call_args.kwargs["symbols"]["symbol"] == "BTC-USDC-PERP"
+    assert writer.write_liquidity.call_args.kwargs["symbols"]["symbol"] == "BTC-USDC-PERP"
 
 
 def test_trade_callback_ignores_unlisted_symbols():
@@ -281,7 +282,7 @@ def test_liquidity_callback_extends_the_raw_book_with_deep_books():
         {Decimal("83000"): Decimal("1")}, {Decimal("83010"): Decimal("1")}, symbol="BTC-USD-PERP"
     )
     asyncio.run(feeds.liquidity_callback(writer, specs, deep_books=deep)(book, 1.0))
-    cols = writer.write_row.call_args.kwargs["columns"]
+    cols = writer.write_liquidity.call_args.kwargs["columns"]
     assert cols["bid_levels"] == 2 and cols["ask_levels"] == 2
     mid = 83_005.0
     # coverage stays what the venue's own (raw) book covers exactly; the deep levels only add
@@ -295,7 +296,7 @@ def test_liquidity_callback_extends_the_raw_book_with_deep_books():
     # without deep books the same raw book is unchanged
     writer.reset_mock()
     asyncio.run(feeds.liquidity_callback(writer, specs)(book, 1.0))
-    assert writer.write_row.call_args.kwargs["columns"]["bid_levels"] == 1
+    assert writer.write_liquidity.call_args.kwargs["columns"]["bid_levels"] == 1
 
 
 def _bbo(bid, ask):

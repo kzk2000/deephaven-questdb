@@ -284,9 +284,11 @@ these recorded results:
   interval 100 ms. `init_questdb_tables.py` only ALTERs when state differs, because every ALTER
   ends all push subscriptions.
 - **New:** cross-exchange arbitrage dashboard (`crossarb_dashboard.py`).
-- **Timestamps (one writer clock):** the shared writer stamps `trades`, `orderbooks` and `bbo`
-  from one strictly increasing clock; `receipt_timestamp` is cryptofeed's receipt time on all
-  three. Measurements (out-of-order rows, write amp, commits/s, CPU, latency) are in CLAUDE.md,
+- **Timestamps (one writer clock):** the shared writer stamps `trades`, `orderbooks`, `bbo` and
+  `perps_liquidity` from one strictly increasing clock; `receipt_timestamp` is cryptofeed's
+  receipt time on all four. Hard kills of the writer, the container or QuestDB end with no
+  duplicate and no lost acknowledged row (DEDUP on all four tables + resend guards seeded after
+  the spool is confirmed; CLAUDE.md, "Books writer"). Measurements (out-of-order rows, write amp, commits/s, CPU, latency) are in CLAUDE.md,
   gotcha "One writer clock ...", and nowhere else. The earlier server-stamp A/B (orderbooks write amp
   3,184 / 24,320 -> 1.0) is history there too.
 - **Cleanup:** `quotes` / `quotes_1s` dropped (spot top of book is in `bbo`); QuestDB usage

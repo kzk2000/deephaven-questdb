@@ -22,6 +22,11 @@ RETENTION = os.environ.get("QUESTDB_RETENTION", "3 DAYS")
 # would collapse distinct trades, so the writer always sends one (see questdb_writer.py).
 TRADES_DEDUP_KEYS = ("timestamp", "exchange", "symbol", "trade_id")
 TRADES_DEDUP_SQL = f"ALTER TABLE trades DEDUP ENABLE UPSERT KEYS({', '.join(TRADES_DEDUP_KEYS)})"
+# orderbooks / bbo: a QWP frame sent twice (the client's reconnect replay after a QuestDB
+# restart, the store-and-forward replay after a writer crash) repeats the same bytes, i.e. the
+# same writer stamp, and collapses. receipt_timestamp is in the key so rows sharing a stamp
+# (opt-in server stamps: one per frame) are never merged.
+BOOKS_DEDUP_KEYS = ("timestamp", "exchange", "symbol", "receipt_timestamp")
 
 # Columns that make spot and derivatives comparable. `size` is always base coin; these keep what
 # the venue sent and how to convert it (see perps.py). Spot rows: contract_size 1, size_unit BASE,
@@ -39,6 +44,15 @@ TRADES_EXTRA_COLUMNS = (
 )
 
 
+# perps_liquidity: designated timestamp = the shared writer's stamp like trades / orderbooks /
+# bbo (it was the venue's book time); receipt of the newest book update the row was computed
+# from, and the venue's time, as separate columns (added to existing tables by init)
+LIQUIDITY_EXTRA_COLUMNS = (
+    ("exchange_timestamp", "TIMESTAMP_NS"),
+    ("receipt_timestamp", "TIMESTAMP_NS"),
+)
+
+
 def _liquidity_ddl():
     """CREATE TABLE for the per-second order book liquidity metrics (see perps.py)."""
     columns = [
@@ -49,6 +63,7 @@ def _liquidity_ddl():
     ]
     columns += [f"{name} LONG" for name in liquidity.LIQUIDITY_LONG_COLUMNS]
     columns += [f"{name} DOUBLE" for name in liquidity.LIQUIDITY_DOUBLE_COLUMNS]
+    columns += [f"{name} {typ}" for name, typ in LIQUIDITY_EXTRA_COLUMNS]
     body = ",\n        ".join(columns)
     return (
         f"CREATE TABLE IF NOT EXISTS perps_liquidity (\n        {body}\n"
@@ -334,6 +349,20 @@ def ensure_columns(host, http_port, table, wanted):
     return added
 
 
+def ensure_dedup(host, http_port, table, keys):
+    """DEDUP UPSERT KEYS(keys) on `table`, only when its key set differs (every ALTER ends the
+    push subscriptions on the table). Returns True when it altered."""
+    wait_applied(host, http_port, table)
+    rows = _rows(host, http_port, f"SELECT \"column\", upsertKey FROM table_columns('{table}')")
+    if not rows or not dedup_differs([(r[0], r[-1]) for r in rows], keys):
+        return False
+    sql = f"ALTER TABLE {table} DEDUP ENABLE UPSERT KEYS({', '.join(keys)})"
+    r = execute_sql(host, http_port, sql)
+    ok = bool(r and r.get("ddl") == "OK")
+    print(f"    {'✅ DEDUP UPSERT KEYS set for ' + table if ok else '⚠️  DEDUP warning: ' + str(r)}")
+    return ok
+
+
 def ensure_bbo_table(host, http_port, table="bbo"):
     """Create the 1-level top-of-book table (idempotent, never drops). `table` is a parameter so
     tests can use a throwaway test_* table."""
@@ -342,6 +371,7 @@ def ensure_bbo_table(host, http_port, table="bbo"):
         print(f"    ⚠️  {table}: {'no response' if result is None else result.get('error', result)}")
     if table == "bbo":
         ensure_ttl(host, http_port, f"ALTER TABLE bbo SET TTL {BBO_TTL}")
+    ensure_dedup(host, http_port, table, BOOKS_DEDUP_KEYS)
 
 
 def init_perps_liquidity(host, http_port):
@@ -371,6 +401,8 @@ def init_perps_liquidity(host, http_port):
         else:
             error = "no response" if result is None else result.get("error", result)
             print(f"    ⚠️  {label}: {error}")
+    ensure_columns(host, http_port, "perps_liquidity", LIQUIDITY_EXTRA_COLUMNS)
+    ensure_dedup(host, http_port, "perps_liquidity", BOOKS_DEDUP_KEYS)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -577,6 +609,7 @@ def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=
     print("    Configuring TTL: orderbooks (1 HOURS)")
     ensure_ttl(host, http_port, "ALTER TABLE orderbooks SET TTL 1 HOURS")
     ensure_columns(host, http_port, "orderbooks", ORDERBOOKS_EXTRA_COLUMNS)
+    ensure_dedup(host, http_port, "orderbooks", BOOKS_DEDUP_KEYS)
 
     print("  Creating table: bbo")
     ensure_bbo_table(host, http_port)
