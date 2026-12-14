@@ -1,5 +1,5 @@
 """Trades through the shared writer: frame codec, guard ownership, resend after writer loss,
-write-failure acknowledgement (audit L2), per_worker fallback, stamping and receipt semantics of
+write-failure acknowledgement (audit L2), stamping and receipt semantics of
 conflated rows, schema migration."""
 
 import asyncio
