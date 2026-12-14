@@ -167,10 +167,14 @@ if os.environ.get(
     lines = [
         x for x in (log.stdout + log.stderr).splitlines() if f"pubsub snapshot [table={T}" in x
     ]
-    ok(
-        lines and all("pinned=true" in x and "scans=1" in x for x in lines),
-        f"hub log: one pinned scan per snapshot ({lines[-1:] or 'no line'})",
-    )
+    if not lines and " I q.p." not in log.stdout + log.stderr:
+        # QDB_LOG_W_STDOUT_LEVEL=ERROR (the compose default) hides the hub's INFO lines
+        print("SKIP  hub log: no pub/sub INFO line in the container log (log level above INFO)")
+    else:
+        ok(
+            lines and all("pinned=true" in x and "scans=1" in x for x in lines),
+            f"hub log: one pinned scan per snapshot ({lines[-1:] or 'no line'})",
+        )
 gap = bystander.max_gap(t0, t1)
 ok(gap < 2.0, f"bystander max gap during snapshot {gap:.3f} s < 2 s")
 
