@@ -1,5 +1,5 @@
 """
-Live TradingView Lightweight Charts for Deephaven
+Live trades chart: TradingView candles + volume and tick lines, ticking from QuestDB.
 
 Real-time trades from QuestDB, drawn with the official
 deephaven-plugin-tradingview-lightweight plugin (TradingView Lightweight Charts).

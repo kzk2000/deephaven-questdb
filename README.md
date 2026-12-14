@@ -123,7 +123,7 @@ stack, these files are directly under `notebooks/`.
 | `crossarb_dashboard.py` | Cross-exchange arbitrage board (gross/net edge, size, profit) |
 
 `examples/` holds the static and alternative demos (including `portal_publish_demo.py` and
-`trades_live_tds.py`); `lib/` holds the support modules (`qdb`, `qdb_live`, `qdb_feed`, ...). Shared
+`trades_live_paged_history.py`); `lib/` holds the support modules (`qdb`, `qdb_live`, `qdb_feed`, ...). Shared
 files are read-only in personal servers; save your own notebooks outside `shared/`. Details:
 [notebooks guide](docs/notebooks.md).
 

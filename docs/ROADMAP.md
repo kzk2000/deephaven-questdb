@@ -21,7 +21,7 @@ it) but not yet on `master`:
 - **Java TDS as the default live table** (`cleanup/java-tds-default`, merged with the shared-writer change on the local `integration/final`): made the Java TDS the default live table and removed the Python TableDataService
   (`qdb_backend`, `qdb_prefix`, `qdb_pagecache`), the hybrid path (`qdb_hybrid*`) and the Postgres-wire path
   (ConnectorX, SQLAlchemy, psycopg2); static reads are QWP only. `orderbooks_live_via_questdb_wal.py` became
-  `orderbooks_live.py`; the two Python-TDS examples became `examples/trades_live_tds.py`. The retired code is at
+  `orderbooks_live.py`; the two Python-TDS examples became `examples/trades_live_paged_history.py`. The retired code is at
   commit `fbe544c` ([history](history/README.md)).
 - Portal security fixes (`portal/security`), health-check and CPU-limit work (`ops/health-switch-cpu-limits*`),
   bounded notebook state (`notebooks/bounded-state`), `cleanup/*` branches, `cleanup/audit3-code`.

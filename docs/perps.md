@@ -1,7 +1,7 @@
 # Perpetual futures, liquidity metrics and top of book
 
 Code: `docker/cryptofeed/src/perps.py` (venue specs and size conversion), `perps_feeds.py` (feed callbacks),
-`liquidity.py` (liquidity metrics and `DeepBooks`), `trade_seed.py` (replay-guard seeding),
+`liquidity.py` (liquidity metrics and `DeepBooks`), `replay_guard_seed.py` (replay-guard seeding),
 `ingest/perps_process.py` (a third supervised process, `processes: [perps]` in `feeds.yaml`), `bybit_ws.py`,
 `binance_ws.py`, `okx_ws.py`. Ingest in general: [INGEST.md](../docker/cryptofeed/INGEST.md).
 

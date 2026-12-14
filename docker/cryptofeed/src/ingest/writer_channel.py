@@ -1,5 +1,5 @@
-"""Local channel that funnels every `trades`, `orderbooks` and `bbo` row into one QuestDB writer
-process, which stamps them from one strictly increasing clock.
+"""Local channel that funnels every `trades`, `orderbooks`, `bbo` and `perps_liquidity` row into
+one QuestDB writer process, which stamps them from one strictly increasing clock.
 
 Why: each ingest process (spot workers, perps) has its own QWP sender flushing every
 `flush_ms`, and every flush is one WAL commit per table. With N writers the orderbooks table

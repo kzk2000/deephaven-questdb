@@ -100,6 +100,15 @@ class PlanTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "renamed to `bbo:`"):
             build_plan({"venues": [], "defaults": {"quotes": {"conflate_ms": 0}}})
 
+    def test_retired_writer_mode_fails(self):
+        msg = "retired: the shared writer is the only ingest mode; remove the key"
+        build_plan({"venues": [], "defaults": {"books_writer": "Shared"}}, env={})
+        build_plan({"venues": []}, env={"BOOKS_WRITER": "shared"})
+        with self.assertRaisesRegex(ValueError, msg):
+            build_plan({"venues": [], "defaults": {"books_writer": "per_worker"}}, env={})
+        with self.assertRaisesRegex(ValueError, msg):
+            build_plan({"venues": []}, env={"BOOKS_WRITER": "per_worker"})
+
 
 class BboTest(unittest.TestCase):
     def test_ticker_sizes_by_venue(self):

@@ -12,7 +12,7 @@ tests/
 │   │   test_init_tables.py, test_imports.py
 │   ├── ingest: test_ingest.py, test_writer_channel.py, test_hardkill.py, test_feeds_yaml.py,
 │   │   test_synthetic_feed.py
-│   ├── perps and venues: test_perps.py, test_perps_script.py, test_liquidity.py, test_binance_ws.py,
+│   ├── perps and venues: test_perps.py, test_perps_feeds.py, test_liquidity.py, test_binance_ws.py,
 │   │   test_bybit_ws.py, test_okx_ws.py, test_coinbase.py, test_venue_drift.py, test_pins.py
 │   ├── ops: test_health_check.py (scripts/health_check.py)
 │   └── notebook libs (data/deephaven/notebooks/lib): test_qdb_feed.py, test_qwp_normalize.py,

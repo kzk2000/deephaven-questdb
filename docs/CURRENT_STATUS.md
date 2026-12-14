@@ -96,7 +96,7 @@ validation below. More: [notebooks guide](notebooks.md), [Deephaven plugin](../d
 Six scripts remain at the notebook root: `perps_dashboard.py`,
 `ingest_dashboard.py`, `trades_live_push.py`, `orderbooks_live.py`,
 `trades_chart_live.py` and `crossarb_dashboard.py`. The alternative scripts are in `examples/`
-(including `portal_publish_demo.py` and `trades_live_tds.py`); the support modules are in `lib/`. See the
+(including `portal_publish_demo.py` and `trades_live_paged_history.py`); the support modules are in `lib/`. See the
 [notebook guide](../data/deephaven/notebooks/README.txt).
 
 ## Base and tenant modes

@@ -51,7 +51,7 @@ Top level: `trades_live_push.py` (Java push), `orderbooks_live.py` (Java TDS: bi
 history_seconds=600)`; the `tvl` plugin 0.0.1 has no `tvl.legend`; candles are binned with `agg_by` because the
 plugin's `auto_bin` produced a 0-based price axis), `perps_dashboard.py`, `crossarb_dashboard.py`.
 `examples/`: `trades_static.py` binds `trades_static`, `orderbooks_static.py` binds `orderbooks_static`,
-`trades_chart_simple.py`, `trades_live_tds.py` (Java TDS), `portal_publish_demo.py`. Live notebooks bind
+`trades_chart_simple.py`, `trades_live_paged_history.py` (Java TDS), `portal_publish_demo.py`. Live notebooks bind
 `trades` / `orderbooks`.
 
 ### Perps dashboard

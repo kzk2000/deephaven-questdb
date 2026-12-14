@@ -657,7 +657,7 @@ def test_default_host_follows_env(monkeypatch):
 
 
 def test_seed_query_covers_every_exchange():
-    from trade_seed import seed_query
+    from replay_guard_seed import seed_query
 
     q = seed_query(6, 500, 20)
     assert "rn <= 20" in q and "LIMIT 500" in q and "dateadd('h', -6, now())" in q

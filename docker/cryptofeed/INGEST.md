@@ -21,7 +21,7 @@ feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: bin
   Each worker: its own event loop (uvloop) and QuestDB sender.
 - **Supervisor** (`src/ingest/supervisor.py`, the container's entry point): creates tables and views,
   starts the workers and the `processes:` (perps; formerly `legacy:`, now a startup error that names `processes:`), restarts any that exit (backoff 1 s → 60 s).
-- **Shared writer** (the only ingest mode; the old per-worker mode switches no longer exist): the supervisor starts one more process
+- **Shared writer** (the only ingest mode; the retired switch, feeds.yaml `books_writer:` or env `BOOKS_WRITER`, fails at startup unless it says `shared`): the supervisor starts one more process
   (child `shared-writer`, `src/ingest/shared_writer.py`), and every `trades`, `orderbooks`, `bbo` and
   `perps_liquidity` row of the workers and the perps feed goes to it instead of to a producer's own QWP sender.
   Why: each sender flushes every `flush_ms` and each flush is one WAL commit per table, so N

@@ -1,5 +1,5 @@
 """
-QuestDB writer using the official py-questdb-client SDK
+QuestDBWriter: appends trades, orderbooks, bbo, liquidity and stats rows to QuestDB (official SDK).
 
 One writer for trades, orderbooks, bbo and derived rows, using the official QuestDB Python client
 (pinned in constraints.txt; QWP needs QuestDB >= 10). Rows are sent one tick at a time; numpy
@@ -33,11 +33,11 @@ import questdb
 from questdb import Sender, TimestampNanos
 
 try:  # run as a script (src/ on the path) or as src.questdb_writer from the ingest
+    from replay_guard_seed import report_seed_window, seed_query
     from rest_sql import rest_sql
-    from trade_seed import report_seed_window, seed_query
 except ImportError:
+    from .replay_guard_seed import report_seed_window, seed_query
     from .rest_sql import rest_sql
-    from .trade_seed import report_seed_window, seed_query
 
 
 def default_host():
@@ -652,8 +652,8 @@ class QuestDBWriter:
 
     def seed_seen_trades(self, hours=6, limit=None, per_key=SEEN_PER_KEY):
         """Load the ids of recent trades from QuestDB so replays after a restart are dropped
-        (query and logging in trade_seed.py). Best effort: a failure only means a replay may be
-        stored twice. Returns the number of ids loaded."""
+        (query and logging in replay_guard_seed.py). Best effort: a failure only means a replay
+        may be stored twice. Returns the number of ids loaded."""
         try:
             limit = int(limit or self._seen_capacity)
             result = self.execute_sql(seed_query(hours, limit, per_key))

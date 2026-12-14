@@ -106,11 +106,23 @@ def orderbooks_enabled(env=None):
     return str(env.get("INGEST_ORDERBOOKS", "1")).strip().lower() not in ("0", "false", "no", "off")
 
 
-def _reject_renamed_keys(cfg):
-    """Keys of the earlier feeds.yaml: fail at start with the new name instead of ignoring them."""
+RETIRED_WRITER_MODE = "retired: the shared writer is the only ingest mode; remove the key"
+
+
+def _reject_renamed_keys(cfg, env=None):
+    """Keys of the earlier feeds.yaml: fail at start with the new name instead of ignoring them.
+    The retired writer switch (feeds.yaml `books_writer:`, env BOOKS_WRITER) fails unless it says
+    `shared`, the only mode left."""
+    env = os.environ if env is None else env
     if "legacy" in cfg:
         raise ValueError("feeds.yaml: `legacy:` was renamed to `processes:`")
     defaults = cfg.get("defaults") or {}
+    mode = str(defaults.get("books_writer", "shared")).strip().lower()
+    if mode != "shared":
+        raise ValueError(f"feeds.yaml: books_writer: {mode} is {RETIRED_WRITER_MODE}")
+    mode = str(env.get("BOOKS_WRITER") or "shared").strip().lower()
+    if mode != "shared":
+        raise ValueError(f"BOOKS_WRITER={mode} is {RETIRED_WRITER_MODE} (unset BOOKS_WRITER)")
     where = ["defaults"] if "quotes" in defaults else []
     where += [str(v.get("exchange")) for v in cfg.get("venues") or [] if "quotes" in v]
     if where:
@@ -120,7 +132,7 @@ def _reject_renamed_keys(cfg):
 
 
 def build_plan(cfg, cpu_count=None, env=None):
-    _reject_renamed_keys(cfg)
+    _reject_renamed_keys(cfg, env)
     books_on = orderbooks_enabled(env)
     defaults = cfg.get("defaults") or {}
     max_per_conn = int(defaults.get("max_symbols_per_connection", 100))
