@@ -147,6 +147,20 @@ public final class QuestDb {
         return sb.toString();
     }
 
+    /**
+     * True if a subscription of {@code table} is live. A subscription that stopped for good (the table's
+     * schema changed: a column dropped or retyped) is closed and gone from the registry, so a notebook that
+     * caches its table across re-runs can tell it has to subscribe again.
+     */
+    public static boolean isLive(String table) {
+        for (QuestDbSubscription s : REGISTRY.snapshot()) {
+            if (s.tableName().equals(table) && !s.isClosed()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Closes every registered subscription of {@code table}; returns how many. */
     public static int close(String table) {
         int n = 0;

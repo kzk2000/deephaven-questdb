@@ -146,6 +146,13 @@ with _ca_persist.open():
     # per key. Each is subscribed once for the life of the server (a re-run reuses it).
     # orderbooks also holds every spot book and the other perps: QuestDB sends only the compared
     # perp symbols. A subscription made without that filter is closed and replaced.
+    # a subscription that stopped for good (its table's schema changed) is replaced by a re-run,
+    # together with the merged quote tables built on it
+    for _ca_k, _ca_t in (("books_q", "orderbooks"), ("bbo_q", "bbo")):
+        if _ca_k in _ca_registry and not qdb_live.push_live(_ca_t):
+            del _ca_registry[_ca_k]
+            _ca_registry.pop("latest_base", None)
+            _ca_registry.pop("latest_ext", None)
     _ca_book_syms = ca_lib.book_symbols()
     if _ca_registry.get("book_syms") != _ca_book_syms:
         if "books_q" in _ca_registry:

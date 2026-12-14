@@ -42,7 +42,9 @@ sees the table through Barrage, whose minimum update interval is 100 ms in compo
   matched against the table's definition by column name and type: an added column is ignored and the rest
   resumes exactly (a column added by ALTER used to shift the column indexes and misread the batch); a
   dropped or retyped column fails with `schema of <t> changed (a column was dropped or retyped); recreate the
-  table` in `lastProblem` and the log.
+  table` in `lastProblem` and the log. The subscription then closes: `QuestDb.isLive(table)` /
+  `qdb_live.push_live(table)` turns False and the next `push_table` call subscribes again (the crossarb
+  dashboard checks it on every re-run; test: `test/push_stopped.py`).
 - **Stall watchdog.** A stream silent for `-Dqdb.stall.seconds` (default 30; 0 disables) is cancelled and
   resubscribed (hub stuck, half-open socket). Counters: `stalls`, `resubscribes`, `lastProblem`,
   `millisSinceLastBatch()` are fields / methods of `QuestDbSubscription`; `qdb_live.stats()` prints

@@ -54,6 +54,13 @@ def push_table(
     return Table(j_table=_QuestDb.ring(host, port, table_name, snapshot, int(capacity), where))
 
 
+def push_live(table_name):
+    """True while a push subscription of `table_name` is live. One that stopped for good (the
+    table's schema changed: a column dropped or retyped; logged as ERROR) is closed: a notebook
+    caching its push table across re-runs subscribes again when this is False."""
+    return bool(_QuestDb.isLive(table_name))
+
+
 def stats():
     """rows, batches, resubscribes and resume de-duplication per subscription"""
     return _QuestDb.stats()
