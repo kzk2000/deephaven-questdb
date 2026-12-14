@@ -86,7 +86,12 @@ def test_wal_views_write_amp():
             {"name": "r", "status": "refreshing", "reason": None},
         ],
         tables=[
-            {"table_name": "orderbooks", "table_write_amp_p99": 300.0, "table_suspended": False}
+            {
+                "table_name": "orderbooks",
+                "table_write_amp_p99": 300.0,
+                "table_write_amp_count": 5000,
+                "table_suspended": False,
+            }
         ],
     )
     p = hc.evaluate(s, cfg(), AGES)
@@ -94,6 +99,29 @@ def test_wal_views_write_amp():
     assert any("b apply lag 5000" in x for x in p)
     assert any("view: v" in x for x in p) and not any("view: r" in x for x in p)
     assert any("write amp: orderbooks" in x for x in p)
+
+
+def test_write_amp_p99_needs_samples():
+    def tab(n, p90=1.0):
+        return [
+            {
+                "table_name": "perps_trades_10s",
+                "table_write_amp_p90": p90,
+                "table_write_amp_p99": 186.0,
+                "table_write_amp_count": n,
+                "table_suspended": False,
+            }
+        ]
+
+    assert hc.evaluate(snap(tables=tab(52)), cfg(), AGES) == []
+    assert any("p99 186" in x for x in hc.evaluate(snap(tables=tab(900)), cfg(), AGES))
+    # p90 is judged at any sample count
+    assert any("p90 50" in x for x in hc.evaluate(snap(tables=tab(52, 50.0)), cfg(), AGES))
+    # per-table override through --set
+    c = hc.build_config({"write_amp_p99.perps_trades_10s": "500"})
+    assert hc.evaluate(snap(tables=tab(900)), c, AGES) == []
+    c = hc.build_config({"write_amp_min_samples": "10"})
+    assert any("p99" in x for x in hc.evaluate(snap(tables=tab(52)), c, AGES))
 
 
 def test_write_amp_only_watched_tables():
