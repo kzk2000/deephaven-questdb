@@ -49,7 +49,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * values: {@code SUBSCRIBE ... WHERE <symbol_column> IN (...)}, the same filter on history counts, key load and
  * page queries), symbol_column ("symbol"), progress (true: {@code SUBSCRIBE ... PROGRESS}; an older plugin is a startup error), progress_ms (100), key_store (true; used only for tables with DEDUP keys),
  * key_horizon_seconds (21600), max_late_rows (1000000), safety_net (true), settle_cap_ms (2000),
- * safety_late_rows (100 per 10 s).
+ * safety_late_rows (100 per 10 s), stream_watermark (true: W never passes the newest pushed timestamp + 1, see
+ * {@link LiveIndex.Config#streamWatermark}; false = W from the clock alone, only for comparisons).
  *
  * <p>Start order (the invariant {@link HistoryIndex.Counter} documents): SUBSCRIBE first (its seqTxn T0), then
  * the history key load (state S1 &gt;= T0), then HISTOGRAM (f0 &gt;= S1). Every row committed after T0 is pushed,
@@ -73,6 +74,7 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
     private final String where; // null or the symbol filter ("sym" IN ('a', ...)), on every query
     private volatile boolean progress;
     private final long progressMs, keyHorizonNs, maxLateRows, settleCapNs, safetyLateRows;
+    private final boolean streamWatermark;
     private final boolean useKeyStore, safetyNet;
     private int opB = -1, seqB = -1; // qdb_op / qdb_seq_txn in the current connection's batches
     private long preProgress = -1; // before install: highest PROGRESS marker txn
@@ -125,6 +127,7 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         this.safetyNet = bool(o, "safety_net", true);
         this.settleCapNs = num(o, "settle_cap_ms", 2000) * 1_000_000L;
         this.safetyLateRows = num(o, "safety_late_rows", 100);
+        this.streamWatermark = bool(o, "stream_watermark", true);
         this.pre = new PreBuffer(num(o, "pre_max_rows", PreBuffer.DEFAULT_MAX_ROWS));
         this.updateGraph = ExecutionContext.getContext().getUpdateGraph();
         this.clients = new QdbClients(host, httpPort, pubsubPort, (int) num(o, "pool", 3));
@@ -330,10 +333,23 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         cfg.safetyNet = safetyNet;
         cfg.safetyMaxSettle = Math.max(settleCapNs, settleNs);
         cfg.safetyLateRows = safetyLateRows;
-        cfg.onSettleRaised = (o, nw, late, lag) -> log.warn().append("questdb tds ").append(tableName)
-                .append(": ").append(late).append(" late rows in 10 s (largest lag ").append(lag / 1_000_000)
-                .append(" ms): settle raised ").append(o / 1_000_000).append(" -> ").append(nw / 1_000_000)
-                .append(" ms (cap ").append(cfg.safetyMaxSettle / 1_000_000).append(" ms; pass settle_ms to start there)").endl();
+        cfg.streamWatermark = streamWatermark;
+        final long cap = cfg.safetyMaxSettle;
+        cfg.onSettleRaised = new LiveIndex.SettleListener() {
+            @Override
+            public void raised(long o, long nw, long late, long lag) {
+                log.warn().append("questdb tds ").append(tableName).append(": ").append(late)
+                        .append(" late rows in 10 s (largest lag ").append(lag / 1_000_000).append(" ms): settle raised ")
+                        .append(o / 1_000_000).append(" -> ").append(nw / 1_000_000).append(" ms (cap ")
+                        .append(cap / 1_000_000).append(" ms; lowered again after 60 s without late rows)").endl();
+            }
+
+            @Override
+            public void lowered(long o, long nw) {
+                log.info().append("questdb tds ").append(tableName).append(": no late rows for 60 s, settle lowered ")
+                        .append(o / 1_000_000).append(" -> ").append(nw / 1_000_000).append(" ms").endl();
+            }
+        };
         provider = new TdsLocations.Provider(this);
         table = new PartitionAwareSourceTable(layout.definition, "questdb-tds-" + tableName,
                 RegionedTableComponentFactoryImpl.INSTANCE, provider, updateGraph);
@@ -827,6 +843,7 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
             m.put("lag_ms", (now() - s.watermark()) / 1e6);
             m.put("settle_ms", s.settle() / 1e6);
             m.put("settle_raises", s.settleRaises());
+            m.put("settle_lowers", s.settleLowers());
             m.put("pending_rows", s.pendingRows());
             m.put("hot_rows", s.hotRows());
             m.put("segments", s.segments());

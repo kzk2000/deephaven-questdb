@@ -35,8 +35,12 @@ import java.util.Set;
  * wider span instead of one {@code segmentTicks} segment (off by default).
  *
  * <p>Fold (settle 0 default): {@link #push} sorts the batch into the total order, rows with ts below the
- * watermark become LATE, the rest wait in pending, then {@code fold(now)} moves W to {@code now - settle}
- * (aligned) and publishes the pending rows below it by extending the last RANGE (or starting a new one). With
+ * watermark become LATE, the rest wait in pending, then {@code fold(now)} moves W to
+ * {@code min(now - settle (aligned), newest pushed ts + 1)} and publishes the pending rows below it by extending
+ * the last RANGE (or starting a new one). The second term is the stream watermark ({@link Config#streamWatermark}):
+ * with one writer stamping in commit order every later row has a larger timestamp than every row already pushed,
+ * so W never passes a row that is still in flight (with W = now alone, the rows the writer stamped between its
+ * last flush and now arrived LATE in the next commit: every batch, under live load). With
  * settle 0 a batch folds synchronously inside {@code push}. With a non-zero settle, rows with ts >= now - settle
  * wait; folding is then triggered by the next push or by an explicit {@code fold(now)} the caller schedules.
  * A newly visible row is always in RAM: it never needs a QuestDB read.
@@ -86,8 +90,15 @@ public final class LiveIndex {
          * the HISTOGRAM that supplies {@code history} / {@code f0}.
          */
         public long settleTicks = 0;
-        /** watermark alignment in ticks (default 1000 = 1 us in ns) */
+        /** alignment of the clock watermark {@code now - settle} in ticks (default 1000 = 1 us in ns) */
         public long alignTicks = 1000;
+        /**
+         * W never passes the newest pushed timestamp + 1 (default on). Exact for a writer stamping in commit order
+         * (a later commit never holds an older stamp); for any other table it only lowers W, so it never makes a
+         * row late that the clock watermark alone would publish in time, and it adds no latency (every received
+         * row is at most the newest pushed timestamp).
+         */
+        public boolean streamWatermark = true;
         /** a growing RANGE is extended until it spans this many ticks (default 1 s in ns) */
         public long segmentTicks = 1_000_000_000L;
         /** hot rows kept in RAM before the oldest RANGEs are evicted (default 1,000,000) */
@@ -116,13 +127,19 @@ public final class LiveIndex {
         /**
          * Settle safety net: when more than {@code safetyLateRows} INSERT rows arrive late (below the watermark)
          * within {@code safetyWindowTicks}, the settle is raised (to max(2 x settle, 1.25 x the largest lag of
-         * those rows), at most {@code safetyMaxSettle}) and {@code onSettleRaised} is told. It never lowers the
-         * settle again. Off by default (the integration turns it on).
+         * those rows), at most {@code safetyMaxSettle}) and {@code onSettleRaised} is told; {@code safetyDecayTicks}
+         * lowers it again. Off by default (the integration turns it on).
          */
         public boolean safetyNet = false;
         public long safetyWindowTicks = 10_000_000_000L;
         public long safetyLateRows = 100;
         public long safetyMaxSettle = 2_000_000_000L;
+        /**
+         * A raised settle goes back to {@code settleTicks} after this many ticks without a late INSERT row
+         * (default 60 s; 0 = never lowered; doubled after every raise that follows a lowering, up to 64 x).
+         * Lowering never moves W back, so it is always safe.
+         */
+        public long safetyDecayTicks = 60_000_000_000L;
         public SettleListener onSettleRaised = null;
 
         /**
@@ -142,6 +159,10 @@ public final class LiveIndex {
     @FunctionalInterface
     public interface SettleListener {
         void raised(long oldSettle, long newSettle, long lateRowsInWindow, long maxLagTicks);
+
+        /** the safety net lowered a raised settle again (no late rows for {@code safetyDecayTicks}) */
+        default void lowered(long oldSettle, long newSettle) {
+        }
     }
 
     /** Counters ({@link #stats()}). */
@@ -149,7 +170,7 @@ public final class LiveIndex {
             long size, int segments, long watermark, long settle, long pendingRows, long hotRows, long lateRows,
             long extraRows, long missingRows, long updatedInPlace, long upsertUnknown, long unattributedExtra,
             long unresolvedKeys, long metadataBytes, long keyStoreKeys, long keyStoreBytes, long keysAnsweredLocally,
-            long settleRaises, long progressTxn, long maxSeq) {}
+            long settleRaises, long progressTxn, long maxSeq, long settleLowers, long maxTs) {}
 
     /** What a page needs, captured under the caller's lock (references to immutable rows, copied exclusions). */
     public record Plan(List<Item> items) {}
@@ -182,7 +203,10 @@ public final class LiveIndex {
     private final long maxSettle, settleWindow;
     private final KeyStore keys;
     private final boolean safetyNet;
-    private final long safetyWindow, safetyLateRows, safetyMaxSettle;
+    private final long safetyWindow, safetyLateRows, safetyMaxSettle, safetyDecay, baseSettle;
+    private final boolean streamWatermark;
+    private long maxTs = Long.MIN_VALUE; // newest timestamp of any pushed row (stream watermark)
+    private long lastLateAt = Long.MIN_VALUE / 4, settleLowers, decayWindow;
     private final SettleListener onSettleRaised;
     private long safeStart = Long.MIN_VALUE / 4, safeCount, safeMaxLag, settleRaises, keysAnsweredLocally;
     private long progressTxn = -1;
@@ -242,6 +266,10 @@ public final class LiveIndex {
         safetyWindow = c.safetyWindowTicks;
         safetyLateRows = c.safetyLateRows;
         safetyMaxSettle = c.safetyMaxSettle;
+        safetyDecay = c.safetyDecayTicks;
+        decayWindow = c.safetyDecayTicks;
+        baseSettle = c.settleTicks;
+        streamWatermark = c.streamWatermark;
         onSettleRaised = c.onSettleRaised;
         long[] b = c.history.bounds(), cum = c.history.cum();
         for (int k = 0; k + 1 < cum.length; k++) {
@@ -426,13 +454,17 @@ public final class LiveIndex {
         if (n > 0) {
             boolean updates = false;
             long m = -1;
+            long mt = maxTs;
             for (int i = 0; i < n; i++) {
                 long s = batch.seq(i);
                 if (s > m) m = s;
+                long t = batch.ts(i);
+                if (t > mt) mt = t;
                 int op = batch.op(i);
                 if (op == Op.UPDATE || op == Op.UPSERT) updates = true;
             }
             if (m > maxSeq) maxSeq = m;
+            maxTs = mt; // W is computed in fold: rows of this batch are classified against the W before it
             RowBatch below = null, above = null;
             if (!updates) {
                 RowBatch s = TotalOrder.sorted(batch, order);
@@ -523,7 +555,7 @@ public final class LiveIndex {
         }
     }
 
-    /** safety net: too many late INSERT rows in the window raise the settle (never lowered again) */
+    /** safety net: too many late INSERT rows in the window raise the settle (lowered again by lowerSettle) */
     private void noteLate(RowBatch below, int nl, long now) {
         if (now - safeStart > safetyWindow) {
             safeStart = now;
@@ -534,6 +566,7 @@ public final class LiveIndex {
             int op = below.op(i);
             if (op != Op.INSERT && op != Op.SNAPSHOT) continue; // updates / upserts are below W by nature
             safeCount++;
+            lastLateAt = now;
             safeMaxLag = Math.max(safeMaxLag, now - below.ts(i));
         }
         if (safeCount <= safetyLateRows) return;
@@ -547,10 +580,34 @@ public final class LiveIndex {
         safeMaxLag = 0;
         if (target <= settle) return;
         long old = settle;
+        if (settleLowers > 0) decayWindow = Math.min(2 * decayWindow, 64 * safetyDecay); // lateness came back
         settle = target;
         minSettle = Math.max(minSettle, target);
         settleRaises++;
         if (onSettleRaised != null) onSettleRaised.raised(old, target, lateInWindow, lag);
+    }
+
+    /**
+     * A raised settle goes back to the configured one once no row was late for {@code safetyDecayTicks}. If the
+     * lateness returns, the net raises it again after {@code safetyLateRows} late rows (each of them exact) and
+     * the next lowering waits twice as long (up to 64 x), so a table that is really late settles at the raise.
+     */
+    private void lowerSettle(long now) {
+        if (now - lastLateAt < decayWindow) return;
+        long old = settle, target = baseSettle;
+        settle = target;
+        settleLowers++;
+        if (onSettleRaised != null) onSettleRaised.lowered(old, target);
+    }
+
+    /** number of times the safety net lowered a raised settle again */
+    public long settleLowers() {
+        return settleLowers;
+    }
+
+    /** newest timestamp of any pushed row (Long.MIN_VALUE before the first) */
+    public long maxTs() {
+        return maxTs;
     }
 
     /**
@@ -651,8 +708,14 @@ public final class LiveIndex {
      * when the size grew. Cheap when nothing is pending; call it from the caller's timer only when settle > 0.
      */
     public boolean fold(long nowTicks) {
+        if (settle > baseSettle && safetyDecay > 0 && !adaptive) lowerSettle(nowTicks);
         long wNew = nowTicks - settle;
         wNew -= Math.floorMod(wNew, alignTicks);
+        if (streamWatermark) {
+            // never above the newest pushed row + 1: rows stamped since then may still be in flight. Before the
+            // first row W stays at w0.
+            wNew = Math.min(wNew, maxTs == Long.MIN_VALUE ? w : maxTs + 1);
+        }
         if (wNew <= w) return false;
         RowBatch folded = null;
         if (!pending.isEmpty()) {
@@ -1088,6 +1151,6 @@ public final class LiveIndex {
         return new Stats(size, nSeg, w, settle, pendingRows, hotRows, lateRows, extraRows, missingRows,
                 updatedInPlace, upsertUnknown, unattributedExtra, unresolvedKeys, metadataBytes(),
                 keys == null ? 0 : keys.size(), keys == null ? 0 : keys.bytes(), keysAnsweredLocally, settleRaises,
-                progressTxn, maxSeq);
+                progressTxn, maxSeq, settleLowers, maxTs);
     }
 }

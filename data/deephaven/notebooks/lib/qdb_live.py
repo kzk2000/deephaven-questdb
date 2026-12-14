@@ -89,6 +89,7 @@ def tds_table(
     max_late_rows=1_000_000,
     safety_net=True,
     settle_cap_ms=2000,
+    **java_options,
 ):
     """`table_name` as a Java TableDataService table: `history_seconds` of history (None = the whole table)
     counted once (pinned to one QuestDB transaction) and paged from QuestDB, then every pushed row appended
@@ -102,7 +103,8 @@ def tds_table(
     key_horizon_seconds: how far back late upserts can be decided (DEDUP tables); older ones fail the table
         with a "resync" error.
     Needs `qdb-deephaven-tds.jar`. Returns the same table on a re-run. `.stats()` gives size, late_rows,
-    unattributed, unresolved_keys, lag_ms, settle_ms, ... as a dict."""
+    unattributed, unresolved_keys, lag_ms, settle_ms, ... as a dict. Further keyword arguments are passed to
+    QuestDbTds as options (e.g. page_size=65536, or stream_watermark=False only for a comparison)."""
     Long = jpy.get_type("java.lang.Long")
     opts = jpy.get_type("java.util.HashMap")()
     opts.put("history_seconds", Long(-1 if history_seconds is None else int(history_seconds)))
@@ -113,6 +115,8 @@ def tds_table(
     opts.put("max_late_rows", Long(int(max_late_rows)))
     opts.put("safety_net", "true" if safety_net else "false")
     opts.put("settle_cap_ms", Long(int(settle_cap_ms)))
+    for k, v in java_options.items():
+        opts.put(k, ("true" if v else "false") if isinstance(v, bool) else Long(int(v)))
     if symbols:
         vals = [symbols] if isinstance(symbols, str) else list(symbols)
         opts.put("symbols", jpy.array("java.lang.String", [str(v) for v in vals]))

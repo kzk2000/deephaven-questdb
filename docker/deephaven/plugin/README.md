@@ -164,14 +164,21 @@ always in RAM.
   QuestDB's TTL can drop a partition under a published row: re-read, that row is served as a null row and
   counted in `missing_rows` (only its own segment is affected). Keep `history_seconds` below the table's TTL
   (`orderbooks` keeps 1-2 h).
-- **Settle.** Rows below the watermark `now - settle` are published. `qdb_live.tds_table` defaults to
-  `settle_ms=0` for every table (the shared writer stamps `orderbooks`, `bbo`, `trades` and `perps_liquidity`). A table stamped by something else (for example a
-  client or exchange clock) must keep a larger settle.
+- **Watermark and settle.** Rows below the watermark W are published, W = min(`now - settle`, newest pushed
+  timestamp + 1) (`LiveIndex.Config.streamWatermark`, on by default). The second term matters: the shared writer
+  stamps `trades`, `orderbooks`, `bbo` and `perps_liquidity` from one clock in commit order, so a later commit never
+  holds an older stamp, but W = `now` alone ran ahead of the rows the writer had stamped since its last flush and
+  made them late in the next commit (2026-12-13, e2e, same stream side by side: 1,785 / 356 / 331 late rows on
+  trades / orderbooks / bbo in 6 min with W = `now`, settle raised to 100-160 ms; 0 / 0 / 0 with the stream
+  watermark, settle stays 0). `qdb_live.tds_table` defaults to `settle_ms=0` for every table. A table stamped by
+  something else (several client clocks, an exchange clock) needs a settle of at least its lateness.
 - **Late rows** (a row arriving below the watermark) are appended at the end, kept in RAM, never evicted, and
   bounded by `max_late_rows` (default 1,000,000); past it the table fails with an error that names the settle
-  and the raises. `late_rows` in `stats()` should stay near zero with one writer clock. A safety net raises the
-  settle (to max(2x, 1.25 x the largest lag), capped by `settle_cap_ms`, 2 s; logged, never lowered) when more
-  than 100 late INSERT rows arrive within 10 s.
+  and the raises. `late_rows` in `stats()` is 0 with one writer clock. A safety net raises the settle (to
+  max(2x, 1.25 x the largest lag), capped by `settle_cap_ms`, 2 s; a WARN line) when more than 100 late INSERT
+  rows arrive within 10 s, and lowers it back to `settle_ms` after 60 s without a late row (an INFO line;
+  `settle_lowers` in stats). If the lateness returns, the next lowering waits twice as long (up to 64 min), so a
+  table that really is late ends at its raised settle instead of logging every minute.
 - **Updates and upserts** arrive as change-log rows (`qdb_op` 1 / 2): `last_by(keys)` gives current values. A
   late UPSERT into an evicted range is decided locally by the key store (`KeyStore`: 64-bit key hashes per hour
   bucket, ~11 bytes per row, `key_horizon_seconds` = 6 h); one older than its coverage fails the table with a
@@ -185,7 +192,7 @@ always in RAM.
   waits that still timed out). The TDS needs a `qdb.pubsub` that has `PROGRESS` and `HISTOGRAM ... WHERE`; there
   is no older-plugin fallback.
 - `stats()` keys (`QuestDbTds.statsJson`): table, where, size, late_rows, unattributed, unresolved_keys,
-  extra_rows, missing_rows, lag_ms, settle_ms, settle_raises, pending_rows, hot_rows, segments, key store
+  extra_rows, missing_rows, lag_ms, settle_ms, settle_raises, settle_lowers, pending_rows, hot_rows, segments, key store
   counters, progress and read counters, failure.
 
 Files: core (no Deephaven or QuestDB types, tested by `tds/test.sh`): `LiveIndex`, `HistoryIndex`, `KeyStore`,
@@ -202,7 +209,7 @@ side mirrors `PythonTableDataService` (`PartitionAwareSourceTable` + `AbstractTa
 | Path | Use it for | Latency |
 |---|---|---|
 | `qdb_live.push_table` (push jar) | recent rows of one table, ticking tables, filtered symbols | a few ms to tens of ms (table above) |
-| `qdb_live.tds_table` (tds jar) | the whole table of any size, paged from QuestDB, exact, new rows pushed | tail pushed like push tables (new rows are in RAM when visible); live latency and exactness figures are still to be recorded, see [docs/plans/java-tds.md](../../../docs/plans/java-tds.md) |
+| `qdb_live.tds_table` (tds jar) | the whole table of any size, paged from QuestDB, exact, new rows pushed | the same as a push table: receipt -> listener p50 42-46 / p99 ~110 ms on trades, orderbooks, bbo (2026-12-13, e2e; [docs/performance.md](../../../docs/performance.md)) |
 | `qdb_feed.feed_query` / `feed_table` | views, `LATEST ON`, aggregates, dashboards (small state tables) | ~0.25 s, polls |
 
 Push needs the `qdb.pubsub` port (9010) and cannot read materialized views (they rewrite rows).

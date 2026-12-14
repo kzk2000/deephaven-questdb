@@ -338,7 +338,9 @@ public final class TdsCoreTests {
 
     static void settle0_folds_synchronously_with_out_of_order_rows() throws Exception {
         FakeTable t = new FakeTable();
-        LiveIndex idx = index(t, 0, 0, 0, false);
+        LiveIndex.Config c0 = cfg(t, 0, 0, 0, false);
+        c0.streamWatermark = false; // the clock watermark W = now (a table not stamped in commit order)
+        LiveIndex idx = new LiveIndex(c0);
         check(idx.push(t.commit(r(5, 5), r(3, 3), r(4, 4)), 10), "grew"); // sorted, folded at once
         eq(view(idx, t), List.of(3L, 4L, 5L));
         check(idx.watermark() == 10 && idx.pendingRows() == 0 && idx.hotRows() == 3, "W=10");
@@ -835,6 +837,7 @@ public final class TdsCoreTests {
     static void safety_net_raises_settle_on_late_rows() throws Exception {
         FakeTable t = new FakeTable(false);
         LiveIndex.Config c = cfg(t, 0, 0, 0, false);
+        c.streamWatermark = false; // rows 3 ticks behind the clock: late only against W = now
         c.safetyNet = true;
         c.safetyWindowTicks = 100;
         c.safetyLateRows = 5;
@@ -861,6 +864,102 @@ public final class TdsCoreTests {
         LiveIndex i2 = new LiveIndex(c2);
         for (long now = 1; now <= 20; now++) i2.push(TestBatch.of(List.of(new TestBatch.Row(-1, now, 0, now, Op.UPSERT))), now + 10);
         check(i2.settle() == 0 && i2.settleRaises() == 0, "upserts do not count");
+    }
+
+    /**
+     * One writer stamping in commit order (one row per tick, a flush every 5 ticks, each commit delivered 3 ticks
+     * after its flush): with W = now every row stamped between a flush and the delivery of that flush's commit
+     * arrives LATE in the next commit (the live-load late_rows of the shared writer); the stream watermark
+     * (W <= newest pushed ts + 1) publishes every row at once and none is late.
+     */
+    static void stream_watermark_keeps_in_flight_rows_on_time() throws Exception {
+        for (boolean stream : new boolean[] {false, true}) {
+            FakeTable t = new FakeTable();
+            LiveIndex.Config c = cfg(t, 0, 0, 0, false);
+            c.streamWatermark = stream;
+            LiveIndex idx = new LiveIndex(c);
+            long id = 1;
+            for (long flush = 5; flush <= 500; flush += 5) {
+                long[][] rows = new long[5][];
+                for (int k = 0; k < 5; k++) rows[k] = r(flush - 4 + k, id++); // stamped flush-4 .. flush
+                idx.push(t.commit(rows), flush + 3);
+                if (stream) check(idx.pendingRows() == 0, "every received row published at once");
+            }
+            idx.fold(10_000);
+            List<Long> v = view(idx, t);
+            check(unique(v) && new HashSet<>(v).equals(tableIds(t)), "exact");
+            if (stream) {
+                check(idx.lateRows() == 0, "stream watermark: no late rows, got " + idx.lateRows());
+                eq(v, new ArrayList<>(new java.util.TreeSet<>(v))); // positions in stamp order
+            } else {
+                check(idx.lateRows() > 100, "clock watermark: in-flight rows late, got " + idx.lateRows());
+            }
+        }
+    }
+
+    /** a row that really is out of commit order is still late under the stream watermark, and exact */
+    static void stream_watermark_out_of_order_rows_are_late() throws Exception {
+        FakeTable t = new FakeTable();
+        LiveIndex idx = index(t, 0, 0, 0, false);
+        idx.push(t.commit(r(10, 1), r(11, 2)), 12);
+        check(idx.watermark() == 12, "W = newest + 1: " + idx.watermark());
+        idx.push(t.commit(r(13, 3)), 100); // W = 14, not 100
+        check(idx.watermark() == 14 && idx.lateRows() == 0, "W " + idx.watermark());
+        idx.push(t.commit(r(12, 4), r(20, 5)), 101); // 12 < W: a second clock behind, late
+        check(idx.lateRows() == 1 && idx.watermark() == 21, "late " + idx.lateRows());
+        // a writer clock ahead of ours: the clock term still bounds W, the row waits for the clock
+        idx.push(t.commit(r(500, 6)), 102);
+        check(idx.pendingRows() == 1 && idx.watermark() == 102, "ahead of now waits: W " + idx.watermark());
+        idx.fold(501);
+        check(idx.pendingRows() == 0 && idx.watermark() == 501, "folded once now passed it");
+        List<Long> v = view(idx, t);
+        check(unique(v) && new HashSet<>(v).equals(tableIds(t)), "exact");
+    }
+
+    /** a raised settle goes back to the configured one once no row was late for safetyDecayTicks */
+    static void safety_net_lowers_settle_after_a_quiet_period() throws Exception {
+        FakeTable t = new FakeTable(false);
+        LiveIndex.Config c = cfg(t, 0, 0, 0, false);
+        c.safetyNet = true;
+        c.safetyWindowTicks = 100;
+        c.safetyLateRows = 5;
+        c.safetyMaxSettle = 64;
+        c.safetyDecayTicks = 1000;
+        List<long[]> lowered = new ArrayList<>();
+        c.onSettleRaised = new LiveIndex.SettleListener() {
+            @Override
+            public void raised(long o, long nw, long late, long lag) {
+            }
+
+            @Override
+            public void lowered(long o, long nw) {
+                lowered.add(new long[] {o, nw});
+            }
+        };
+        LiveIndex idx = new LiveIndex(c);
+        long id = 1;
+        idx.push(t.commit(r(100, id++)), 100);
+        for (long now = 101; now <= 110; now++) idx.push(t.commit(r(now - 40, id++)), now); // out of order, late
+        long raised = idx.settle();
+        check(raised >= 40 && idx.settleRaises() == 1, "raised " + raised);
+        long ts = 200;
+        for (long now = 200; now <= 5000; now += 10) idx.push(t.commit(r(ts += 10, id++)), now); // in order
+        check(idx.settle() == 0 && idx.settleLowers() == 1 && lowered.size() == 1, "lowered to 0: " + idx.settle());
+        check(lowered.get(0)[0] == raised && lowered.get(0)[1] == 0, Arrays.toString(lowered.get(0)));
+        check(idx.lateRows() == 10, "no late rows after the raise: " + idx.lateRows());
+        // lateness comes back: raised again, and the next lowering waits twice as long (2000 ticks)
+        long now = 5100;
+        idx.push(t.commit(r(ts += 10, id++)), now);
+        for (int k = 0; k < 10; k++) idx.push(t.commit(r(ts - 50 - k, id++)), ++now);
+        check(idx.settleRaises() == 2 && idx.settle() > 0, "raised again " + idx.settle());
+        long lastLate = now;
+        while (now < lastLate + 1500) idx.push(t.commit(r(ts += 10, id++)), now += 10);
+        check(idx.settle() > 0, "not lowered after 1500 ticks (window doubled)");
+        while (now < lastLate + 2100) idx.push(t.commit(r(ts += 10, id++)), now += 10);
+        check(idx.settle() == 0 && idx.settleLowers() == 2, "lowered after 2000 ticks: " + idx.settle());
+        idx.fold(100_000);
+        List<Long> v = view(idx, t);
+        check(unique(v) && v.size() == t.all().size(), "every row once");
     }
 
     /** PROGRESS markers: split off before decoding (every column of a marker row is NULL), T taken as caught up */
