@@ -127,14 +127,18 @@ problem.
    the patched files against the stock runtime, so it needs no Rust either.
 6. Deploying the shared-writer rename (socket `/tmp/qdb-writer.sock`, sender id `ingest-writer`, worker
    `<host>-writer`; before: `qdb-books.sock`, `ingest-books`, `<host>-books`): the sender id names the writer's
-   store-and-forward directory (`$QUESTDB_SF_DIR/<sender_id>`, i.e. `/var/spool/qdb/ingest-books` in the
+   store-and-forward directory (questdb SDK 6.1.0: `$QUESTDB_SF_DIR/<sender_id>-<pool slot>`, i.e.
+   `/var/spool/qdb/ingest-books-ingest-0` in the
    `cryptofeed-spool` volume), so rows the old writer had not got confirmed would be orphaned. Stop cryptofeed
    cleanly while QuestDB is up (`docker compose stop cryptofeed`: the graceful stop flushes and QuestDB
    confirms), check the old spool dir is empty, then start the new image. `make clean` / `make rebuild` only after
    that: they delete the spool volume. Check (the compose service, so it uses the same volume; prints nothing
-   when no file is left):
-   `docker compose run --rm --no-deps --entrypoint find cryptofeed /var/spool/qdb/ingest-books -type f -size +0`
-   (a missing directory is fine too). `ingest_stats` rows under `<host>-books` age out (30 days).
+   when no unconfirmed row is left; `.lock` / `.lock.pid` always stay and are excluded):
+   `docker compose run --rm --no-deps --entrypoint find cryptofeed /var/spool/qdb -path '*/ingest-books*' -type f -size +0 ! -name '.lock*'`
+   If it prints `sf-*.sfa` / `sf-manifest.bin` files, start the OLD image again with QuestDB up (it replays
+   them), stop it cleanly and check again. Verified on the e2e stack (old image killed while QuestDB was
+   paused: 5 files listed; old image started and stopped cleanly: none). The check this runbook first gave
+   (`find /var/spool/qdb/ingest-books ...`) named a directory that does not exist and so always passed. `ingest_stats` rows under `<host>-books` age out (30 days).
 
 Facts of the 2026-12-05 upgrade (QuestDB 10.2.0 / Deephaven 43.1: image contents, tested APIs): see
 [CURRENT_STATUS.md](CURRENT_STATUS.md) and the Dockerfiles; the Deephaven 43.1 image has Java 25, Python 3.14.4

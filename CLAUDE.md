@@ -79,7 +79,7 @@ window functions. `ingest_stats` is the only DAY table. Per-table notes: [docs/o
 3. Diff QuestDB's `/docker-entrypoint.sh` JVM flags and `SecurityContext.java` (new read-type `authorize*` -> override in `AclSecurityContext`).
 4. Verify on a disposable container, never the live stack: `verify.py`, `plugin/test/tds/`, `pubsub_checks.py`, `acl_checks.py`, `measure.sh`, the portal access matrix.
 5. If a QuestDB source patch no longer applies, rebase it (`questdb-patches/`, `git am`, policy and tier tests).
-6. Deploying the shared-writer rename (spool dir `ingest-books` -> `ingest-writer`): stop cryptofeed cleanly, check the old spool dir is empty, then start the new image; `make clean` only after (steps in operations.md).
+6. Deploying the shared-writer rename (spool dir `ingest-books-ingest-0` -> `ingest-writer-ingest-0`): stop cryptofeed cleanly, check the old spool dir holds no `sf-*` file (`.lock*` always stay), then start the new image; `make clean` only after (steps in operations.md).
 
 ## How to run
 
