@@ -373,3 +373,132 @@ def ratio_text(ref, other) -> str:
         return "-"
     r = ref / other
     return f"{r:,.1f}x" if r >= 0.995 else f"{r:,.2f}x"
+
+
+# =============================================================================
+# Dashboard helpers (moved out of perps_dashboard.py so they are unit-tested)
+# =============================================================================
+
+# start of the raw-trades part of the rolling windows (see windows_sql)
+RAW_FROM = "dateadd('s', -20, timestamp_floor('10s', now()))"
+
+
+def windows_sql(windows: dict) -> str:
+    """One row per instrument with a trade in the last hour, with every window's figures as
+    columns. A GROUP BY per window would drop an instrument that went quiet, and the feed
+    would then keep showing its last (stale) row; conditional sums return 0 instead.
+    Buckets are 10 s, so a window is [floor(now, 10 s) - N min, now] (N min + open bucket).
+    `windows` maps a label to minutes, e.g. {"1m": 1, "5m": 5}."""
+    cols = []
+    for label, minutes in windows.items():
+        cond = f"timestamp >= dateadd('m', -{minutes}, timestamp_floor('10s', now()))"
+        for out, expr in (
+            ("open", "open"),
+            ("usd", "notional_usd"),
+            ("base", "volume_base"),
+            ("buy", "buy_notional_usd"),
+            ("sell", "sell_notional_usd"),
+            ("trades", "trades"),
+        ):
+            if out == "open":  # price at the start of the window: first bucket inside it
+                cols.append(f"first_not_null(CASE WHEN {cond} THEN open END) AS open_{label}")
+            else:
+                zero = "0" if out == "trades" else "0.0"
+                cols.append(f"sum(CASE WHEN {cond} THEN {expr} ELSE {zero} END) AS {out}_{label}")
+    # perps_trades_10s refreshes only CLOSED buckets (REFRESH IMMEDIATE PERIOD(SAMPLE BY INTERVAL):
+    # one write per bucket, 2 s after it closed, instead of a rewrite of the open one per trade
+    # commit). The newest three buckets (the open one and the two just closed, which the view
+    # may not have written yet) are aggregated from raw trades with the view's own expressions;
+    # older buckets come from the view. The split point is one timestamp, so no bucket is
+    # counted twice.
+    return f"""
+        SELECT exchange, symbol, last(close) AS last_px, max(timestamp) AS last_bucket,
+            {", ".join(cols)}
+        FROM (
+            SELECT timestamp, exchange, symbol, open, close, volume_base, notional_usd,
+                buy_notional_usd, sell_notional_usd, trades
+            FROM perps_trades_10s
+            WHERE timestamp >= dateadd('h', -1, now()) AND timestamp < {RAW_FROM}
+            UNION ALL
+            SELECT timestamp, exchange, symbol,
+                first(price) AS open, last(price) AS close,
+                sum(size) AS volume_base,
+                sum(notional_usd) AS notional_usd,
+                sum(CASE WHEN side = 'buy' THEN notional_usd ELSE 0.0 END) AS buy_notional_usd,
+                sum(CASE WHEN side = 'sell' THEN notional_usd ELSE 0.0 END) AS sell_notional_usd,
+                count() AS trades
+            FROM trades
+            WHERE contract_type <> 'spot' AND timestamp >= {RAW_FROM}
+            SAMPLE BY 10s
+        )
+        GROUP BY exchange, symbol"""
+
+
+def num(x):
+    """Row value -> float or None (pandas gives NaN / NaT / None for Deephaven NULL)."""
+    try:
+        f = float(x)
+    except (TypeError, ValueError):
+        return None
+    return f if np.isfinite(f) else None
+
+
+def age_s(ts, now_ns):
+    """Seconds between a pandas Timestamp and `now_ns`; None for a missing / NaT value."""
+    try:
+        if ts is None or ts != ts:  # None or NaT
+            return None
+        return (now_ns - ts.value) / 1e9
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def rows(data):
+    """use_table_data dict-of-lists -> list of row dicts (empty when no data yet)."""
+    if not data:
+        return []
+    cols = list(data.keys())
+    return [dict(zip(cols, vals)) for vals in zip(*(data[c] for c in cols))]
+
+
+def row_status(row, ts_col, now_ns, default_stale_s: float = 15.0) -> str:
+    stale_after = num(row.get("StaleAfter")) or default_stale_s
+    return venue_status(age_s(row.get(ts_col), now_ns), None, stale_after)
+
+
+def reach(row, side):
+    if side == "bid":
+        return num(row.get("bid_reach_bps"))
+    if side == "ask":
+        return num(row.get("ask_reach_bps"))
+    b, a = num(row.get("bid_reach_bps")), num(row.get("ask_reach_bps"))
+    return None if b is None or a is None else min(b, a)
+
+
+def row_depth(row, side, bucket):
+    """(USD within `bucket` bp on `side`, is_lower_bound) for one liquidity row."""
+    if side == "both":
+        b = num(row.get(depth_col("bid", bucket)))
+        a = num(row.get(depth_col("ask", bucket)))
+        val = None if b is None or a is None else b + a
+    else:
+        val = num(row.get(depth_col(side, bucket)))
+    return val, is_lower_bound(reach(row, side), bucket)
+
+
+def fmt_reach(value):
+    if value is None:
+        return "-"
+    return f"{value:,.0f} bp" if value >= 100 else f"{value:,.1f} bp"
+
+
+def signed_color(x, eps=0.0, up="positive", down="negative", missing="gray-600"):
+    """Colour token for a signed number: `up` above eps, `down` below -eps, None in between,
+    `missing` (the muted token) for a missing value."""
+    if x is None:
+        return missing
+    if x > eps:
+        return up
+    if x < -eps:
+        return down
+    return None
