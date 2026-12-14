@@ -141,6 +141,18 @@ final class GatewayAuth {
         }
     }
 
+    /** HISTOGRAM ... WHERE: counts filtered by a column disclose that column, so it must be granted. */
+    static String authorizeColumn(SecurityContext sc, TableToken token, String column) {
+        try {
+            ObjList<CharSequence> cols = new ObjList<>();
+            cols.add(column);
+            sc.authorizeSelect(token, cols);
+            return null;
+        } catch (Throwable t) {
+            return "permission denied: " + t.getMessage();
+        }
+    }
+
     /** Just enough of a request header for an authenticator: the Authorization value. */
     private record AuthHeader(DirectUtf8Sink value) implements HttpRequestHeader {
         @Override

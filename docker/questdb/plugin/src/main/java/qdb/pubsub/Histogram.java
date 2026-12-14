@@ -27,6 +27,18 @@ final class Histogram {
      * @param width bucket width; bucket starts are epoch-aligned (like SAMPLE BY)
      */
     static Histogram compute(CairoEngine engine, TableToken token, long lo, long hi, long width) {
+        return compute(engine, token, lo, hi, width, null, null);
+    }
+
+    /**
+     * Like {@link #compute(CairoEngine, TableToken, long, long, long)}, counting only rows whose SYMBOL
+     * column {@code column} is one of {@code values} (null column = no filter). The values are resolved to
+     * symbol keys once, through the pinned reader's own symbol map (unknown values match nothing); each
+     * bucket's rows are then counted by scanning that column's int keys between the bucket's row
+     * boundaries (found by the same binary search). Buckets without a match are not listed.
+     */
+    static Histogram compute(CairoEngine engine, TableToken token, long lo, long hi, long width,
+                             String column, java.util.List<String> values) {
         if (width <= 0 || hi < lo) {
             throw new IllegalArgumentException("need FROM <= TO and BUCKET > 0");
         }
@@ -36,6 +48,25 @@ final class Histogram {
             final int tsIndex = r.getMetadata().getTimestampIndex();
             if (tsIndex < 0) {
                 throw new IllegalArgumentException("table has no designated timestamp");
+            }
+            final int colIndex;
+            final boolean[] wanted;
+            if (column == null) {
+                colIndex = -1;
+                wanted = null;
+            } else {
+                colIndex = r.getMetadata().getColumnIndexQuiet(column);
+                if (colIndex < 0 || io.questdb.cairo.ColumnType.tagOf(r.getMetadata().getColumnType(colIndex)) != io.questdb.cairo.ColumnType.SYMBOL) {
+                    throw new IllegalArgumentException("WHERE needs a SYMBOL column of " + token.getTableName() + ": " + column);
+                }
+                io.questdb.cairo.SymbolMapReader sm = r.getSymbolMapReader(colIndex);
+                wanted = new boolean[sm.getSymbolCount()];
+                for (int k = 0, m = values.size(); k < m; k++) {
+                    int key = sm.keyOf(values.get(k));
+                    if (key >= 0 && key < wanted.length) {
+                        wanted[key] = true;
+                    }
+                }
             }
             for (int p = 0, n = r.getPartitionCount(); p < n; p++) {
                 long pMin = r.getPartitionMinTimestampFromMetadata(p);
@@ -51,6 +82,15 @@ final class Histogram {
                     continue;
                 }
                 MemoryCR ts = r.getColumn(TableReader.getPrimaryColumnIndex(r.getColumnBase(p), tsIndex));
+                MemoryCR sym = null;
+                long top = 0;
+                if (wanted != null) {
+                    top = r.getColumnTop(r.getColumnBase(p), colIndex);
+                    if (top >= rows) {
+                        continue; // column added after every row of this partition: all NULL
+                    }
+                    sym = r.getColumn(TableReader.getPrimaryColumnIndex(r.getColumnBase(p), colIndex));
+                }
                 long i = lowerBound(ts, 0, rows, lo);
                 while (i < rows) {
                     long t = ts.getLong(i << 3);
@@ -60,7 +100,20 @@ final class Histogram {
                     long start = t - Math.floorMod(t, width);
                     long next = Math.min(start + width, hi);
                     long j = lowerBound(ts, i, rows, next);
-                    h.add(start, j - i);
+                    if (wanted == null) {
+                        h.add(start, j - i);
+                    } else {
+                        long c = 0;
+                        for (long x = Math.max(i, top); x < j; x++) {
+                            int key = sym.getInt((x - top) << 2);
+                            if (key >= 0 && key < wanted.length && wanted[key]) {
+                                c++;
+                            }
+                        }
+                        if (c > 0) {
+                            h.add(start, c);
+                        }
+                    }
                     i = j;
                 }
             }

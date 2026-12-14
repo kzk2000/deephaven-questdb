@@ -14,7 +14,7 @@ import java.util.Locale;
  */
 final class Subscribe {
     static final String USAGE = "this endpoint only accepts: SUBSCRIBE <table> [SNAPSHOT <n>s|m|h|d | SNAPSHOT ALL | SINCE <ticks>]"
-            + " [WHERE <symbol column> IN ('a', 'b', ...)] [PROGRESS [<ms>]] or HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width>";
+            + " [WHERE <symbol column> IN ('a', 'b', ...)] [PROGRESS [<ms>]] or HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width> [WHERE <symbol column> IN ('a', 'b', ...)]";
     final String table;
     /** -1 = no snapshot; Long.MAX_VALUE = all rows; else trailing seconds */
     final long snapshotSeconds;
@@ -76,8 +76,18 @@ final class Subscribe {
         return s;
     }
 
+    /**
+     * The filter clause alone (the text after WHERE), parsed by the same code as SUBSCRIBE's:
+     * returns a Subscribe whose only meaningful fields are filterColumn / filterValues.
+     */
+    static Subscribe parseFilterClause(String clause) {
+        Subscribe s = new Subscribe("", -1);
+        parseFilter(clause.trim(), s);
+        return s;
+    }
+
     /** index of the WHERE keyword outside quotes, or -1 */
-    private static int findWhere(String sql) {
+    static int findWhere(String sql) {
         char quote = 0;
         for (int i = 0; i < sql.length(); i++) {
             char c = sql.charAt(i);

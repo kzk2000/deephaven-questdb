@@ -82,13 +82,22 @@ SUBSCRIBE <table> SNAPSHOT ALL       -- whole table, then live
 ```
 SUBSCRIBE <table> ... PROGRESS [<ms>] -- opt-in progress markers (qdb_op = 4), see below
 SUBSCRIBE <table> SINCE <ticks>      -- rows with ts >= ticks (table units, micro or nano), then live
-HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width>   -- finite: exact counts per bucket
+HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width> [WHERE <symbol col> IN ('a','b',...)]   -- finite: exact counts per bucket
 ```
 
 `HISTOGRAM` counts through a `TableReader` pinned at one WAL transaction (MVCC), by binary
 search on the designated timestamp. Its result is exact *as of* the transaction returned in
 `seq_txn`, which SQL cannot give under concurrent commits. The last row (bucket NULL) carries
 the total and that transaction.
+
+With `WHERE <symbol column> IN ('a', 'b', ...)` (or `= 'a'`; same parser and rules as `SUBSCRIBE`'s
+filter) only rows of those symbols are counted, from the same pinned reader: the values are resolved
+to symbol keys once through the reader's symbol map (a value the table does not hold counts 0), and
+each bucket's rows, located by the same binary search, are counted by scanning the column's int keys
+(O(rows in range), unlike the unfiltered O(buckets x log rows)). Same columns and `seq_txn`; buckets
+with no matching row are left out, like `GROUP BY`. A non-SYMBOL or unknown column is rejected, and
+the filter column must be granted (`select t(cols)` must include it; the unfiltered form still needs
+any column). The unfiltered path is unchanged.
 
 `SINCE` is how a client that pages older history itself, or reconnects, attaches the stream at a
 fixed watermark. Each `SUBSCRIBE` may end with the optional symbol filter below. Keywords are

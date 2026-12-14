@@ -59,6 +59,22 @@ public final class GuardsCheck {
             eq("progress ms too small rejected", true, false);
         } catch (IllegalArgumentException expected) {
         }
+        // HISTOGRAM ... WHERE: the clause goes through SUBSCRIBE's parser
+        eq("where finds clause", true, Subscribe.findWhere("HISTOGRAM t FROM 1 TO 2 BUCKET 1 WHERE s IN ('a')") > 0);
+        eq("where absent", -1, Subscribe.findWhere("HISTOGRAM t FROM 1 TO 2 BUCKET 1"));
+        eq("where inside quotes ignored", -1, Subscribe.findWhere("HISTOGRAM t FROM 1 TO 2 BUCKET 1 'x where y'"));
+        Subscribe hf = Subscribe.parseFilterClause("sym IN ('BTC-USD', 'it''s' ,\"x\")".replace("\"x\"", "'x'"));
+        eq("clause column", "sym", hf.filterColumn);
+        eq("clause values", java.util.List.of("BTC-USD", "it's", "x"), hf.filterValues);
+        eq("clause eq form", java.util.List.of("a"), Subscribe.parseFilterClause("sym = 'a'").filterValues);
+        eq("clause quoted column", "my col", Subscribe.parseFilterClause("\"my col\" IN ('a')").filterColumn);
+        for (String bad : new String[]{"", "sym", "sym IN ()", "sym IN ('a'", "sym IN (a)", "sym LIKE 'a'", "sym IN ('a') junk", "sym = 'a' 'b'"}) {
+            try {
+                Subscribe.parseFilterClause(bad);
+                eq("bad clause rejected: " + bad, true, false);
+            } catch (IllegalArgumentException expected) {
+            }
+        }
         if (failures > 0) {
             System.out.println(failures + " failure(s)");
             System.exit(1);

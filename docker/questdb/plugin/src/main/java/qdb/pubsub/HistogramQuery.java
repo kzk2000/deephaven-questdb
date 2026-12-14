@@ -10,7 +10,7 @@ import io.questdb.cutlass.qwp.protocol.QwpConstants;
 import io.questdb.std.ObjList;
 
 /**
- * {@code HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width>} (table timestamp units): exact
+ * {@code HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width> [WHERE <symbol col> IN ('a', ...)]} (table timestamp units): exact
  * row counts per bucket as of one WAL transaction (see {@link Histogram}). Columns
  * bucket, n, seq_txn; a final row (bucket NULL, n = total) carries the transaction even
  * when every bucket is empty. A finite result: ends with RESULT_END.
@@ -40,21 +40,34 @@ final class HistogramQuery {
     }
 
     static void run(CairoEngine engine, SecurityContext security, String sql, long rid, long initialCredit, Sink sink) {
-        String[] t = sql.trim().replaceAll(";$", "").split("\\s+");
+        String text = sql.trim().replaceAll(";$", "").trim();
         Histogram h;
         try {
+            Subscribe filter = null;
+            int where = Subscribe.findWhere(text);
+            if (where >= 0) {
+                filter = Subscribe.parseFilterClause(text.substring(where + 5));
+                text = text.substring(0, where).trim();
+            }
+            String[] t = text.split("\\s+");
             if (t.length != 8 || !t[2].equalsIgnoreCase("FROM") || !t[4].equalsIgnoreCase("TO") || !t[6].equalsIgnoreCase("BUCKET")) {
-                throw new IllegalArgumentException("usage: HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width>");
+                throw new IllegalArgumentException("usage: HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width> [WHERE <symbol column> IN ('a', ...)]");
             }
             TableToken token = engine.getTableTokenIfExists(t[1].replace("\"", "").replace("'", ""));
             if (token == null) {
                 throw new IllegalArgumentException("table does not exist: " + t[1]);
             }
-            String denied = GatewayAuth.authorizeCounts(security, token, t[1]);
+            // unfiltered: any column grant suffices; filtered: the filter column must be granted too
+            String denied = filter == null
+                    ? GatewayAuth.authorizeCounts(security, token, t[1])
+                    : GatewayAuth.authorizeColumn(security, token, filter.filterColumn);
             if (denied != null) {
                 throw new IllegalArgumentException(denied);
             }
-            h = Histogram.compute(engine, token, Long.parseLong(t[3]), Long.parseLong(t[5]), Long.parseLong(t[7]));
+            long lo = Long.parseLong(t[3]), hi = Long.parseLong(t[5]), width = Long.parseLong(t[7]);
+            h = filter == null
+                    ? Histogram.compute(engine, token, lo, hi, width)
+                    : Histogram.compute(engine, token, lo, hi, width, filter.filterColumn, filter.filterValues);
         } catch (Throwable e) {
             sink.error(rid, QwpConstants.STATUS_PARSE_ERROR, "HISTOGRAM failed: " + e.getMessage());
             return;

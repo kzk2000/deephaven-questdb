@@ -273,6 +273,70 @@ else:
     ok(False, f"HISTOGRAM returned rows ({end})")
 ok(end == "ended", f"HISTOGRAM is finite ({end})")
 
+print("--- HISTOGRAM ... WHERE")
+
+
+def hist_where(clause):
+    st = Stream(f"HISTOGRAM {T} FROM {lo} TO {hi} BUCKET {w} {clause}")
+    got = st.read(quiet=2.0)
+    return got, st.wait_end(5)
+
+
+def norm_buckets(rows):
+    out = {}
+    for r in rows:
+        if r["bucket"] is None or not r["n"]:
+            continue
+        k = r["bucket"]
+        out[k if isinstance(k, int) else int(k.timestamp() * 1_000_000)] = r["n"]
+    return out
+
+
+def sql_buckets(pred):
+    return {
+        int(k): v
+        for k, v in sql(
+            f"select cast(ts as long) / {w} * {w} b, count() from {T} "
+            f"where ts >= cast({lo} as timestamp) and ts < cast({hi} as timestamp) and {pred} "
+            f"group by b order by b"
+        )
+    }
+
+
+# the test table is quiescent here (wait_applied above), so SQL counts are the reference
+for clause, pred in [
+    ("WHERE sym IN ('A')", "sym in ('A')"),
+    ("WHERE sym = 'A'", "sym in ('A')"),
+    ("WHERE sym IN ('A', 'B')", "sym in ('A', 'B')"),
+    ("where sym in ('A','nosuch');", "sym in ('A', 'nosuch')"),
+]:
+    got, end = hist_where(clause)
+    tot = [r for r in got if r["bucket"] is None]
+    want = sql_buckets(pred)
+    ok(norm_buckets(got) == want, f"HISTOGRAM {clause} buckets = SQL ({len(want)} buckets)")
+    ok(
+        len(tot) == 1 and tot[0]["n"] == sum(want.values()) and tot[0]["seq_txn"] > 0,
+        f"HISTOGRAM {clause} total row with seq_txn",
+    )
+    ok(end == "ended", f"HISTOGRAM {clause} is finite ({end})")
+got, end = hist_where("WHERE sym IN ('nosuch')")
+tot = [r for r in got if r["bucket"] is None]
+ok(
+    norm_buckets(got) == {} and len(tot) == 1 and tot[0]["n"] == 0 and tot[0]["seq_txn"] > 0,
+    "HISTOGRAM unknown symbol counts 0 (total row keeps seq_txn)",
+)
+got, end = hist_where("WHERE px IN ('1')")
+ok(end not in (None, "ended") and not got, f"HISTOGRAM WHERE on a non-SYMBOL column rejected ({end})")
+got, end = hist_where("WHERE nosuchcol IN ('A')")
+ok(end not in (None, "ended") and not got, f"HISTOGRAM WHERE on an unknown column rejected ({end})")
+got, end = hist_where("WHERE sym IN (A)")
+ok(end not in (None, "ended") and not got, f"HISTOGRAM WHERE with a malformed list rejected ({end})")
+got, end = hist_where("")
+ok(
+    norm_buckets(got) == sql_buckets("true") and end == "ended",
+    "HISTOGRAM without WHERE unchanged (= SQL)",
+)
+
 print("--- events that end a stream")
 sql(
     f"create materialized view {MV} as (select ts, sym, count() c, sum(px) s from {T} sample by 1m) partition by hour"
