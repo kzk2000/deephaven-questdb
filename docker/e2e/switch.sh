@@ -2,7 +2,7 @@
 # Ingest switches end to end: INGEST_ORDERBOOKS=0 (orderbooks gets no new rows; trades / bbo / perps_liquidity
 # keep flowing; health_check; the dashboards degrade without errors: crossarb keeps its bbo venues, perps
 # liquidity stays fresh), then BOOKS_WRITER=per_worker, then back to the defaults (recovery).
-Q=http://127.0.0.1:39000; DC=(docker compose -p e2e -f docker-compose.yml -f docker/e2e/docker-compose.e2e.yml)
+Q=http://127.0.0.1:39000; DC=(docker compose -p e2e -f docker-compose.yml -f docker/e2e/docker-compose.e2e.yml ${E2E_COMPOSE_EXTRA:+-f "$E2E_COMPOSE_EXTRA"})
 SETTLE=${SETTLE:-90}
 q() { curl -sG "$Q/exec" --data-urlencode "query=$1" | python3 -c 'import sys,json;print(json.load(sys.stdin)["dataset"][0][0])'; }
 gate() { while [ "$(awk '{print int($1)}' /proc/loadavg)" -ge 12 ]; do sleep 10; done; }

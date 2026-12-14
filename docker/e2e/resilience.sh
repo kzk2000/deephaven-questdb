@@ -4,8 +4,8 @@
 # ingest_stats rejections/discarded growth, and trade-id continuity (Binance aggTrade + Coinbase match ids) for
 # the window: a missing id while every process stayed connected to the venue = an acknowledged row lost.
 #   docker/e2e/resilience.sh [kinds...]   kinds: writer_spool qdb_restart qdb_kill cf_kill writer_nospool graceful
-Q=http://127.0.0.1:39000; DC=(docker compose -p e2e -f docker-compose.yml -f docker/e2e/docker-compose.e2e.yml)
-WAIT=${WAIT:-90}; ID=/tmp/claude-1000/s/525728918146/scratchpad/final/idgaps.py
+Q=http://127.0.0.1:39000; DC=(docker compose -p e2e -f docker-compose.yml -f docker/e2e/docker-compose.e2e.yml ${E2E_COMPOSE_EXTRA:+-f "$E2E_COMPOSE_EXTRA"})
+WAIT=${WAIT:-90}; ID=docker/e2e/idgaps.py
 q() { curl -sG "$Q/exec" --data-urlencode "query=$1" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["dataset"][0][0] if "dataset" in d and d["dataset"] else d.get("error"))'; }
 up_cf() { for _ in 1 2 3 4 5 6; do "${DC[@]}" up -d "$@" cryptofeed >/dev/null 2>&1; [ "$(docker inspect -f "{{.State.Running}}" e2e-cryptofeed)" = true ] && return; sleep 10; done; echo "  cryptofeed did not start"; }
 up_q() { for _ in 1 2 3 4 5 6; do "${DC[@]}" up -d questdb >/dev/null 2>&1; [ "$(docker inspect -f "{{.State.Running}}" e2e-questdb)" = true ] && return; sleep 10; done; echo "  questdb did not start"; }

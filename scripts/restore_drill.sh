@@ -51,7 +51,13 @@ t = q("select table_name, designatedTimestamp, partitionBy, ttlValue, ttlUnit, d
       "table_type from tables() order by 1")
 print("tables():")
 for r in t["dataset"]: print("  ", r)
-mv = q("select view_name, view_status, refresh_type, base_table_name from materialized_views() order by 1")
+# a view still catching up after the start reports 'refreshing' (seen on 10.3.0 for orderbooks_1s ~10 s in):
+# wait up to 60 s for every view to settle, then judge
+import time
+for _ in range(60):
+    mv = q("select view_name, view_status, refresh_type, base_table_name from materialized_views() order by 1")
+    if all(r[1] != "refreshing" for r in mv["dataset"]): break
+    time.sleep(1)
 print("materialized_views():")
 for r in mv["dataset"]:
     print("  ", r)

@@ -61,7 +61,7 @@ questdb; the directory itself stays (Dropbox ignore xattr). Rows written after t
 
 `make restore-drill BACKUP=...` (`scripts/restore_drill.sh`) restores into a throwaway container
 `qdb-restore-drill` on ports 39000/39010/39812 and verifies tables, view status, row counts, DEDUP keys and a
-pub/sub `SUBSCRIBE`; it passed on 10.2.0.
+pub/sub `SUBSCRIBE`; it passed on 10.2.0 and 10.3.0 (it waits up to 60 s for views still `refreshing` after the start).
 
 ## CI (`.github/workflows/ci.yml`)
 
@@ -135,9 +135,12 @@ problem.
    instead of stub" checks were rebased onto it, guarded to `state == 0`). Plugin: one new `SecurityContext`
    method, `authorizeAutoCreateOwner()` (QWP ingestion calls it before auto-creating a table or column; the
    read-only base denies it, `AclSecurityContext` now allows it to writers), and the tier's `Partitions.range`
-   understands the new `N MINUTES` partitions (directory names `yyyy-MM-ddTHHmm`). New server-wide default to
-   decide on: `cairo.o3.partition.merge.append.enabled` (true since 10.3.0, see questdb/questdb#8849; compose
-   sets `QDB_CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED=false`). New HTTP checks: without authentication the
+   understands the new `N MINUTES` partitions (directory names `yyyy-MM-ddTHHmm`). New server-wide default
+   `cairo.o3.partition.merge.append.enabled` (true since 10.3.0): compose sets
+   `QDB_CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED=false` after an A/B (on = ~20% less CPU, but 2x write IOs and
+   column files in 4 KB extents, questdb/questdb#8849; [performance.md](performance.md)). `orderbooks` is
+   PARTITION BY 5 MINUTES since 10.3.0 (a table created by 10.3.0 with minute partitions cannot be opened by
+   10.2.0: roll back with a backup taken before the upgrade, or wipe). New HTTP checks: without authentication the
    server answers only Host names that public DNS cannot point at it (single-label such as `questdb`,
    `localhost`, IPs, `.local` / `.internal` / `.test` / `.home.arpa`) plus `http.allowed.hosts`
    (`QDB_HTTP_ALLOWED_HOSTS`); browsers need a same-origin request or `http.browser.allowed.origins`.

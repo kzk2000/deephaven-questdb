@@ -24,7 +24,10 @@ RETENTION = os.environ.get("QUESTDB_RETENTION", "3 DAYS")
 # Override per table: QUESTDB_PARTITIONS="orderbooks=5 MINUTES,bbo=15 MINUTES".
 DEFAULT_PARTITIONS = {
     "trades": "HOUR",
-    "orderbooks": "HOUR",
+    # 5 MINUTES (2026-12-14 A/B, docs/performance.md): TTL 1 HOUR then keeps 12-13 partitions,
+    # ~1 h 05 of books instead of up to 2 h, and TTL drops 5 min at a time instead of a whole hour;
+    # write amp, CPU and latency were the same as HOUR
+    "orderbooks": "5 MINUTES",
     "bbo": "HOUR",
     "perps_liquidity": "HOUR",
     "ingest_stats": "DAY",

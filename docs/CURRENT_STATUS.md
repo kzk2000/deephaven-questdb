@@ -259,15 +259,22 @@ The published v4 server is healthy. Browser inspection verified two charts, each
 with three 120-point series; Alice can view the shared app, Alice receives 403
 for Ops's IDE, and an administrator opening Alice's IDE cannot publish from it.
 
-## 2026-12-14: QuestDB 10.3.0 (prepared, not yet validated)
+## 2026-12-14: QuestDB 10.3.0 (validated on the e2e stack, not yet deployed)
 
 Branch `upgrade/questdb-10.3.0-v2`: `QUESTDB_VERSION` 10.3.0, questdb-client 1.3.13, storage-policy patch
-rebased (applies with `git apply`, the patched files compile against the stock 10.3.0 runtime), plugin
-compiles and `GuardsCheck` / `NullRecordCheck` pass against the 10.3.0 runtime; `AclSecurityContext`
-overrides the new `authorizeAutoCreateOwner()`. Partition sizes configurable (`QUESTDB_PARTITIONS`, defaults
-unchanged). `QDB_CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED=false` pending an A/B (questdb/questdb#8849). No image
-was built and nothing ran against a 10.3.0 server yet; the live stack is to be wiped and started on 10.3.0
-(no data migration).
+rebased, `AclSecurityContext` overrides the new `authorizeAutoCreateOwner()`, partition sizes configurable
+(`QUESTDB_PARTITIONS`). Against a 10.3.0 build: GuardsCheck / NullRecordCheck, `pubsub_checks` 61/61, `acl_checks`
+(new QWP ingestion checks: auto-create allowed with an insert grant, denied without), `snapshot_limit` 8/8,
+`snapshot_race` 6/6, `hub_multiwal`, `storage_policy.sh` 36/36 (new 5 MINUTES section), cold tier `e2e.py`,
+`tds/test.sh` 46/46. A/B of merge-append and partition sizes (`performance.md`): merge-append stays off
+(`QDB_CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED=false`: on = 2x write IOs and 4 KB extents, questdb/questdb#8849,
+for ~20% less CPU), `orderbooks` defaults to PARTITION BY 5 MINUTES, every other table stays HOUR. e2e gate with that
+config: notebooks 12/12, Java TDS exact on trades / orderbooks / bbo / perps_liquidity (0 late, settle 0),
+`verify.py` EXACT, crossarb renders, writer / QuestDB / cryptofeed kills without duplicates or lost acknowledged
+rows, ingest switch, health, backup + restore drill. Known (also before 10.3.0): a principal holding any insert
+grant can auto-create an empty table of any name (plugin README "Limits"). 10.3.0 answers only single-label Host
+names without credentials (all clients here use `questdb` / `localhost`). The live stack is to be wiped and
+started on 10.3.0 (no data migration).
 
 ## 2026-12-05: QuestDB 10.2.0 / Deephaven 43.1
 

@@ -225,6 +225,65 @@ ok(
     "QWP: quant column not granted denied",
 )
 
+print("--- QWP ingestion: auto-create (10.3.0 authorizeAutoCreateOwner)")
+
+
+def qwp_write(table, token):
+    """One row over QWP ingestion; returns the exception text or None (errors may also arrive
+    asynchronously, so callers check the outcome with an admin query)."""
+    try:
+        with questdb.Sender.from_conf(f"ws::addr={QWP};token={token};") as s:
+            s.row(table, columns={"v": 7}, at=questdb.TimestampNanos.now())
+            s.flush()
+    except Exception as e:  # noqa: BLE001
+        return str(e)
+    return None
+
+
+def table_exists(name):
+    code, d = sql(f"select count() from tables() where table_name = '{name}'", basic=ADMIN)
+    return code == 200 and d.get("dataset") == [[1]]
+
+
+for t in ("acl_auto", "acl_auto2", "acl_auto3"):
+    sql(f"drop table if exists {t}", basic=ADMIN)
+grants(
+    "user:alice select acl_a\n"
+    "group:quant select acl_a(ts, sym, px)\n"
+    "user:feeder insert acl_b\n"
+    "user:feeder insert acl_auto\n"
+    "user:ops admin\n"
+)
+err = qwp_write("acl_b", feeder)
+time.sleep(2)
+code, d = sql("select count() from acl_b where v = 7", basic=ADMIN)
+ok(code == 200 and d.get("dataset") == [[1]], f"QWP: feeder insert into acl_b ({err} {d})")
+err = qwp_write("acl_auto", feeder)
+time.sleep(2)
+ok(table_exists("acl_auto"), f"QWP: feeder with an insert grant auto-creates acl_auto ({err})")
+err = qwp_write("acl_auto2", alice)
+time.sleep(2)
+ok(not table_exists("acl_auto2"), f"QWP: alice (no insert grant) cannot auto-create ({err})")
+err = qwp_write("acl_auto3", feeder)
+time.sleep(2)
+# Known limitation (also ILP, and before 10.3.0): the create hooks carry no table name, so a
+# principal with ANY insert grant may auto-create an (empty) table; its rows are still refused.
+code, d = sql("select count() from acl_auto3", basic=ADMIN)
+ok(
+    not table_exists("acl_auto3") or d.get("dataset") == [[0]],
+    f"QWP: feeder's rows into a table not granted are refused ({err})",
+)
+if table_exists("acl_auto3"):
+    print("NOTE  acl_auto3 was created empty (create hooks have no table name; rows refused)")
+for t in ("acl_auto", "acl_auto2", "acl_auto3"):
+    sql(f"drop table if exists {t}", basic=ADMIN)
+grants(
+    "user:alice select acl_a\n"
+    "group:quant select acl_a(ts, sym, px)\n"
+    "user:feeder insert acl_b\n"
+    "user:ops admin\n"
+)
+
 print("--- pub/sub port")
 k, v = Stream("SUBSCRIBE acl_a SNAPSHOT ALL").wait("ROWS", 10)
 ok(

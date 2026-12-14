@@ -47,6 +47,79 @@ reference for every one of 5,046 trades; the designated-timestamp `ASOF JOIN` re
 receipt join for 20.2% of trades (book-receipt difference p50 0 / p90 34 / p99 75.5 / max 99 ms: conflation
 interval + socket hop + flush), with 0 look-ahead rows seen.
 
+## QuestDB 10.3.0: merge-append and partition size A/B (2026-12-14)
+
+Disposable e2e stack (`docker/e2e`, ports 39xxx), QuestDB 10.3.0 `--cpus=2` / 4 GB, cryptofeed 1.5 cpus with live feeds
+(all 8 venues, orderbooks on, shared writer, 50 ms flush), fresh data directory per run, 3 min warm-up then a 10 min
+window (cgroup `cpu.stat` / `io.stat` deltas, `wal_tables()` writer txns, three `SUBSCRIBE` clients for 120 s:
+receipt -> pushed). Then `strace -f -c` on the QuestDB JVM for 60 s (per WAL commit of all tables and views) and
+`filefrag` of the newest partition's `.d` / `.i` files. `tables()` write amp is cumulative since start. Host load 6-10.
+Runs: A = all HOUR, B = orderbooks/bbo 15 MINUTES + trades/perps_liquidity 30 MINUTES, C = orderbooks/bbo 5 MINUTES +
+trades/perps_liquidity 30 MINUTES; `_off` / `_on` = `QDB_CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED`.
+
+| run | QuestDB cores (throttled s/s) | write MB/s | write IOs/s | WAL commits/s (all) | fallocate/commit (60 s strace) | pwrite64/commit | ftruncate/commit |
+|---|---|---|---|---|---|---|---|
+| A_off | 1.94 (1.88) | 0.60 | 51 | 150.7 | 4.85 | 11.27 | 2.42 |
+| A_on | 1.50 (0.20) | 0.70 | 102 | 153.2 | 0.37 | 9.73 | 0.00 |
+| B_off | 1.93 (1.79) | 0.61 | 50 | 153.4 | 4.21 | 10.44 | 2.10 |
+| B_on | 1.60 (0.28) | 0.72 | 102 | 162.3 | 0.38 | 9.28 | 0.00 |
+| C_off | 1.94 (1.81) | 0.62 | 50 | 157.7 | 4.47 | 10.73 | 2.23 |
+| C_on | 1.55 (0.19) | 0.71 | 104 | 160.2 | 0.37 | 9.68 | 0.00 |
+
+| run | table | partitionBy | write amp p50/p90/p99 (n) | commits/s | rows/commit p50 | active partition: files / extents / MB |
+|---|---|---|---|---|---|---|
+| A_off | trades | HOUR | 1.0 / 1.0 / 1.0 (12208) | 15.7 | 3 | 2026-12-14T07.1: 15 / 54 / 28.3 |
+| A_off | orderbooks | HOUR | 1.0 / 1.0 / 1.0 (15398) | 19.9 | 8 | 2026-12-14T07.3: 8 / 202 / 107.0 |
+| A_off | bbo | HOUR | 1.0 / 1.0 / 1.0 (6830) | 8.7 | 2 | 2026-12-14T07.0: 9 / 18 / 9.4 |
+| A_off | perps_liquidity | HOUR | 1.0 / 1.0 / 1.0 (8813) | 11.5 | 1 | 2026-12-14T07.1: 44 / 88 / 46.1 |
+| A_on | trades | HOUR | 1.0 / 1.0 / 1.0 (12575) | 16.3 | 3 | 2026-12-14T08.538: 15 / 3669 / 15.6 |
+| A_on | orderbooks | HOUR | 1.0 / 1.0 / 1.0 (15488) | 20.0 | 8 | 2026-12-14T08.747: 8 / 22501 / 96.2 |
+| A_on | bbo | HOUR | 1.0 / 1.0 / 1.0 (7037) | 9.0 | 2 | 2026-12-14T08.331: 9 / 352 / 1.4 |
+| A_on | perps_liquidity | HOUR | 1.0 / 1.0 / 1.0 (8874) | 11.5 | 1 | 2026-12-14T08.378: 44 / 1190 / 4.9 |
+| B_off | trades | 30 MINUTES | 1.0 / 1.0 / 1.0 (12360) | 16.4 | 3 | 2026-12-14T0800.1: 15 / 54 / 28.3 |
+| B_off | orderbooks | 15 MINUTES | 1.0 / 1.0 / 1.0 (15431) | 20.0 | 8 | 2026-12-14T0815.1540: 8 / 176 / 92.3 |
+| B_off | bbo | 15 MINUTES | 1.0 / 1.0 / 1.0 (6972) | 9.1 | 2 | 2026-12-14T0815.669: 9 / 18 / 9.4 |
+| B_off | perps_liquidity | 30 MINUTES | 1.0 / 1.0 / 1.0 (8867) | 11.5 | 1 | 2026-12-14T0800.1: 44 / 88 / 46.1 |
+| B_on | trades | 30 MINUTES | 1.0 / 1.0 / 1.0 (14714) | 19.2 | 6 | 2026-12-14T0830.2075: 15 / 8012 / 34.2 |
+| B_on | orderbooks | 15 MINUTES | 1.0 / 1.0 / 1.0 (15457) | 20.0 | 9 | 2026-12-14T0830.2302: 8 / 20733 / 88.6 |
+| B_on | bbo | 15 MINUTES | 1.0 / 1.0 / 1.0 (7763) | 10.2 | 3 | 2026-12-14T0830.1050: 9 / 438 / 1.8 |
+| B_on | perps_liquidity | 30 MINUTES | 1.0 / 1.0 / 1.0 (8714) | 11.3 | 1 | 2026-12-14T0830.1279: 44 / 1104 / 4.5 |
+| C_off | trades | 30 MINUTES | 1.0 / 1.0 / 1.0 (13739) | 17.8 | 3 | 2026-12-14T0830.1: 15 / 53 / 28.3 |
+| C_off | orderbooks | 5 MINUTES | 1.0 / 1.0 / 1.0 (15326) | 19.9 | 8 | 2026-12-14T0855.14971: 8 / 32 / 16.8 |
+| C_off | bbo | 5 MINUTES | 1.0 / 1.0 / 1.0 (7193) | 9.1 | 2 | 2026-12-14T0855.7016: 9 / 18 / 9.4 |
+| C_off | perps_liquidity | 30 MINUTES | 1.0 / 1.0 / 1.0 (8927) | 11.8 | 1 | 2026-12-14T0830.1: 44 / 88 / 46.1 |
+| C_on | trades | 30 MINUTES | 1.0 / 1.0 / 1.0 (13966) | 18.5 | 4 | 2026-12-14T0900.3154: 15 / 5124 / 21.7 |
+| C_on | orderbooks | 5 MINUTES | 1.0 / 1.0 / 1.0 (15468) | 19.9 | 8 | 2026-12-14T0910.15806: 8 / 1087 / 5.2 |
+| C_on | bbo | 5 MINUTES | 1.0 / 1.0 / 1.0 (7449) | 9.7 | 3 | 2026-12-14T0910.7612: 9 / 25 / 0.1 |
+| C_on | perps_liquidity | 30 MINUTES | 1.0 / 1.0 / 1.0 (8819) | 11.4 | 1 | 2026-12-14T0900.2174: 44 / 975 / 4.0 |
+
+| run | trades p50/p99 ms | orderbooks p50/p99 | bbo p50/p99 |
+|---|---|---|---|
+| A_off | 38.1 / 186.8 (receipt) | 39.3 / 114.1 (receipt) | 39.5 / 123.3 (receipt) |
+| A_on | 35.8 / 89.9 (receipt) | 33.3 / 97.1 (receipt) | 35.2 / 117.2 (receipt) |
+| B_off | 43.6 / 104.2 (receipt) | 38.6 / 116.4 (receipt) | 40.0 / 140.7 (receipt) |
+| B_on | 34.8 / 87.9 (receipt) | 33.9 / 106.0 (receipt) | 33.2 / 133.9 (receipt) |
+| C_off | 40.2 / 112.1 (receipt) | 36.2 / 119.0 (receipt) | 39.5 / 122.5 (receipt) |
+| C_on | 36.0 / 99.8 (receipt) | 34.3 / 97.8 (receipt) | 34.1 / 115.3 (receipt) |
+
+- Write amplification is 1.0 everywhere: the shared writer commits in timestamp order, so partition size and
+  merge-append do not change it.
+- Merge-append on, in all three layouts: ~20% less CPU (1.50-1.60 vs 1.93-1.94 cores; off is throttled at the
+  2-core cap 1.8 s per s, on 0.2-0.3), 2-8 ms lower p50 and lower p99; but 2x the write IOs (102 vs 50 per s,
+  +17% bytes), and column files in 4 KB pieces (newest orderbooks HOUR partition 22,501 extents for 96 MB vs 202
+  for 107 MB; trades 3,669-8,012 vs 54). fallocate per commit went DOWN (0.37 vs 4.2-4.9; ftruncate 0 vs 2.1-2.4):
+  this load does not reproduce the ~45x fallocate of questdb/questdb#8849, but does reproduce its fragmentation
+  and write-IO increase. Decision: off (the 10.2.0 behaviour) while #8849 is open; it is a QuestDB restart to flip.
+- Partition size: no measurable difference in write amp, CPU, commits or latency between HOUR, 30, 15 and 5
+  MINUTES. Partitions held at full TTL: orderbooks (TTL 1 HOUR) HOUR 1-2 (up to 2 h of books kept), 15 MINUTES
+  4-5, 5 MINUTES 12-13 (~1 h 05 kept, newest partition 16.8 MB instead of 107 MB); bbo (1 DAY) 25 / 97 / 289;
+  trades and perps_liquidity (3 DAYS) 73 at HOUR, 145 at 30 MINUTES (perps_liquidity has 44 column files per
+  partition: 3,212 vs 6,380 files). Chosen: orderbooks 5 MINUTES (half the retained books, TTL drops 5 min at a
+  time), every other table HOUR (no gain, more files).
+- TTL on 5 MINUTES partitions (`storage_policy.sh`): TTL 1 HOUR over 3 h of rows keeps 13 partitions, oldest row
+  exactly max - 1 h; storage-policy units stay HOUR and up (`15 minutes` is rejected) and a 5 MINUTES table converts
+  to Parquet with identical data.
+
 ## Write amplification history
 
 Source: the `tables()` columns `table_write_amp_*`, `wal_tx_size_*` and merge rate (they do not depend on telemetry).

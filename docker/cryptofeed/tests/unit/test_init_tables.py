@@ -323,6 +323,7 @@ def test_retired_views_are_dropped_idempotently(monkeypatch):
 
 def test_partition_sizes_default_to_today_and_normalize():
     assert init.DEFAULT_PARTITIONS["trades"] == "HOUR"
+    assert init.DEFAULT_PARTITIONS["orderbooks"] == "5 MINUTES"
     assert init.DEFAULT_PARTITIONS["ingest_stats"] == "DAY"
     assert init.normalize_partition("hour") == "HOUR"
     assert init.normalize_partition("5 minute") == "5 MINUTES"

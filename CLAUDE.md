@@ -18,9 +18,11 @@ Postgres wire :8812 stays exposed by QuestDB (admin/quest), kept on purpose for 
 
 ## Schema (`docker/cryptofeed/src/init_questdb_tables.py`)
 
-All `timestamp` columns are TIMESTAMP_NS. All tables are WAL, PARTITION BY HOUR except `ingest_stats` (DAY): defaults of
-`PARTITIONS` in init, per table `QUESTDB_PARTITIONS="orderbooks=5 MINUTES,..."` (10.3.0: 5/10/15/20/30 MINUTES; fixed at
-CREATE, init only warns on a mismatch; TTL must be a whole number of partitions, `check_partitions`).
+All `timestamp` columns are TIMESTAMP_NS. All tables are WAL, PARTITION BY HOUR except `orderbooks` (5 MINUTES: TTL 1 HOUR
+keeps ~1 h 05, drops 5 min at a time) and `ingest_stats` (DAY): defaults of `PARTITIONS` in init, per table
+`QUESTDB_PARTITIONS="bbo=15 MINUTES,..."` (10.3.0: 5/10/15/20/30 MINUTES; fixed at CREATE, init only warns on a mismatch;
+TTL must be a whole number of partitions, `check_partitions`). Sub-hour partitions measured no better or worse on write
+amp / CPU / latency (2026-12-14 A/B, `docs/performance.md`), so the other tables stay HOUR (fewer files).
 
 | Object | Designated `timestamp` | TTL | DEDUP keys |
 |---|---|---|---|

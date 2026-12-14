@@ -95,6 +95,21 @@ wait_parquet t_ren2 4 30 && ok "renamed table converts" || ko "renamed" "$(Q "se
 Q "drop table t_ren2" >/dev/null; sleep 1
 expect "DROP TABLE removes policy" "select count() from storage_policies() where table_name='t_ren2'" "0"
 
+# --- N MINUTES partitions (QuestDB >= 10.3.0): policy and TTL units stay HOUR and up
+Q "drop table if exists t_min" >/dev/null; Q "drop table if exists t_minttl" >/dev/null
+expect_err "minute unit rejected in a policy" "create table t_min (ts timestamp, k long) timestamp(ts) partition by 5 minutes storage policy(to parquet 15 minutes) wal" "invalid unit"
+Q "create table t_min (ts timestamp, k long, v double) timestamp(ts) partition by 5 minutes storage policy(to parquet 1 hour) wal" >/dev/null
+Q "insert into t_min select ('2026-10-01'::timestamp + x*1000000)::timestamp, x, rnd_double() from long_sequence(10800)" >/dev/null
+sleep 2; before=$(csv t_min)
+# 3 h of 1 row/s, max ts 03:00:00: the 24 partitions 00:00..01:55 end before max - 1 h, 02:00 at it
+wait_parquet t_min 25 30 && ok "5 MINUTES table converts aged partitions" || ko "5 MINUTES convert" "$(Q "select name,isParquet from table_partitions('t_min')")"
+[ "$(csv t_min)" == "$before" ] && ok "5 MINUTES data identical after conversion" || ko "5 MINUTES data identical" "checksum differs"
+Q "create table t_minttl (ts timestamp, k long, v double) timestamp(ts) partition by 5 minutes ttl 1 hour wal" >/dev/null
+Q "insert into t_minttl select ('2026-10-01'::timestamp + x*1000000)::timestamp, x, rnd_double() from long_sequence(10800)" >/dev/null
+expect_soon "TTL 1 HOUR on 5 MINUTES keeps 12 partitions + the active one" "select count() from table_partitions('t_minttl')" "13"
+expect "TTL 1 HOUR on 5 MINUTES: oldest row kept" "select min(ts) from t_minttl" "2026-10-01T02:00:00.000000Z"
+Q "drop table t_min" >/dev/null; Q "drop table t_minttl" >/dev/null
+
 # --- mat views
 Q "create materialized view mv1 as (select ts, count() c from t_wal sample by 1h) partition by day" >/dev/null
 expect_err "materialized view rejected" "create materialized view mv2 as (select ts, count() c from t_wal sample by 1h) partition by day storage policy(to parquet 1d)" "materialized views"

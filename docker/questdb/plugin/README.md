@@ -342,6 +342,10 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
 ## Limits (v1)
 
 - One subscription per connection. Open more connections for more tables.
+- Table auto-create is not table-scoped: QuestDB's create hooks (`authorizeTableCreate()`, 10.3.0's
+  `authorizeAutoCreateOwner()`) carry no table name, so a principal holding any `insert` grant can make ILP or
+  QWP ingestion create an empty table of any name; its rows are refused (`insert=<table>` denied). Measured on
+  10.3.0 by `test/acl_checks.py` (2026-12-14); the same holds for ILP on 10.2.0.
 - Resume is by timestamp, not by transaction offset: `SINCE <ticks>` re-sends every row with
   `ts >= ticks`, so a client needs its own dedup (the Deephaven client keeps row hashes). Rows
   arriving later than the overlap behind the newest timestamp are not recovered.

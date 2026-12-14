@@ -1,8 +1,8 @@
 # E2E QuestDB image: the live image's patched runtime (storage policies, cold tier) with the qdb.pubsub /
 # qdb.acl / qdb.tier plugin jar compiled from THIS checkout (plugin/src), so the branch under test is what
-# runs. Avoids the 10+ min QuestDB source build of docker/questdb/Dockerfile. Base: questdb-pubsub:10.2.0
+# runs. Avoids the 10+ min QuestDB source build of docker/questdb/Dockerfile. Base: questdb-pubsub:10.3.0
 # (must exist locally, `docker image ls questdb-pubsub`), the same tag the live stack runs.
-ARG BASE=questdb-pubsub:10.2.0
+ARG BASE=questdb-pubsub:10.3.0
 ARG JDK_IMAGE=eclipse-temurin:25.0.5.1_2-jdk
 FROM ${BASE} AS base
 FROM ${JDK_IMAGE} AS build

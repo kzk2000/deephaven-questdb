@@ -45,11 +45,11 @@ services:
       # Column files are preallocated in append pages of this size (default 16M). A 42-column
       # table with a few thousand rows occupied ~700 MB; 1M brings it to ~44 MB.
       QDB_CAIRO_WRITER_DATA_APPEND_PAGE_SIZE: 1M
-      # QuestDB 10.3.0 turned O3 merge-append on by default (#8824). With it every commit takes the
-      # merge-append path, and for in-order DEDUP commits that are small and frequent (our shared
-      # writer: strictly increasing stamps, 50 ms flush) questdb/questdb#8849 measured ~45x the
-      # fallocate calls, ~5x the write IOs and heavily fragmented column files. Off = the 10.2.0
-      # behaviour; to be confirmed by an on/off A/B on a disposable stack before it changes.
+      # QuestDB 10.3.0 turned O3 merge-append on by default (#8824); off = the 10.2.0 behaviour.
+      # A/B 2026-12-14 (docs/performance.md, live-shaped load, 2-core cap): on = 2x write IOs and
+      # 10-100x the extents in the active partition's column files (orderbooks 202 -> 22,501 for
+      # ~100 MB: 4 KB pieces, cf. questdb/questdb#8849), but ~20% less CPU and a few ms lower
+      # latency. Kept off while #8849 is open; switching needs only a QuestDB restart.
       QDB_CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED: "false"
       # Worker pools default to one thread per core (12) in each of the network, write and query
       # pools; at ~300 rows/s they spin on the constant trickle of small commits and held ~6.6
