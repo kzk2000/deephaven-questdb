@@ -111,7 +111,9 @@ problem.
    `AclSecurityContext`, or it bypasses grants).
 4. Verify: Deephaven tables equal QuestDB (`docker/deephaven/plugin/test/verify.py`, the Java TDS checks in
    `docker/deephaven/plugin/test/tds/`, `docker/questdb/plugin/test/`: `pubsub_checks.py`, `acl_checks.py`, all
-   with `QDB_HTTP` / `QDB_PUBSUB` so they run against a disposable container, never the live stack), latency
+   with `QDB_HTTP` / `QDB_PUBSUB` so they run against a disposable container, never the live stack;
+   the writing ones refuse the default ports 8812/9000/9009/9010/10000 unless `QDB_TEST_ALLOW_DEFAULT_PORTS=1`, and
+   take ILP / pub/sub from the HTTP port + 9 / + 10), latency
    (`docker/deephaven/plugin/test/measure.sh`), and the access matrix in `docker/portal/README.md` (allowed /
    denied / revoke mid-stream / token expiry / offboarding).
 5. QuestDB source patches (`docker/questdb/questdb-patches/`, today storage policies incl. the cold-storage

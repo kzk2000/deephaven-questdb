@@ -77,7 +77,7 @@ window functions. `ingest_stats` is the only DAY table. Per-table notes: [docs/o
 1. Bump the version ARGs (`QUESTDB_VERSION`, `DEEPHAVEN_IMAGE`, `QDB_CLIENT_VERSION`, `PYDEEPHAVEN_VERSION`, JDK images, IDE patch).
 2. `docker compose build questdb deephaven`; a compile error = a moved internal API (each plugin README lists them).
 3. Diff QuestDB's `/docker-entrypoint.sh` JVM flags and `SecurityContext.java` (new read-type `authorize*` -> override in `AclSecurityContext`).
-4. Verify on a disposable container, never the live stack: `verify.py`, `plugin/test/tds/`, `pubsub_checks.py`, `acl_checks.py`, `measure.sh`, the portal access matrix.
+4. Verify on a disposable container, never the live stack (the writing test scripts refuse the default ports unless `QDB_TEST_ALLOW_DEFAULT_PORTS=1`): `verify.py`, `plugin/test/tds/`, `pubsub_checks.py`, `acl_checks.py`, `measure.sh`, the portal access matrix.
 5. If a QuestDB source patch no longer applies, rebase it (`questdb-patches/`, `git am`, policy and tier tests).
 6. Deploying the shared-writer rename (spool dir `ingest-books-ingest-0` -> `ingest-writer-ingest-0`): stop cryptofeed cleanly, check the old spool dir holds no `sf-*` file (`.lock*` always stay), then start the new image; `make clean` only after (steps in operations.md).
 
