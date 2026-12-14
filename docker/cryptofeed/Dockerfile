@@ -26,5 +26,5 @@ ENV FEEDS_CONFIG=/cryptofeed/feeds.yaml
 # Store-and-forward spool of the QuestDB client: rows not yet acknowledged survive a QuestDB
 # outage and a restart of the container (volume in docker-compose). Unset to keep it in memory.
 ENV QUESTDB_SF_DIR=/var/spool/qdb
-# Tables, then one supervised process per worker shard (+ legacy feeds): src/ingest/supervisor.py
+# Tables, then one supervised process per worker shard (+ the perps process): src/ingest/supervisor.py
 CMD ["python", "-m", "src.ingest.supervisor"]

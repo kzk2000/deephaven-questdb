@@ -2,7 +2,7 @@
 
     FEEDS_CONFIG=/cryptofeed/feeds.yaml python -m src.ingest.supervisor
 
-Each worker (src/ingest/worker.py) and each legacy feed (feeds.yaml `legacy:`) is a child
+Each worker (src/ingest/worker.py) and each extra process (feeds.yaml `processes:`) is a child
 process; a child that exits is restarted after a backoff (1 s doubling to 60 s, reset after a
 minute of uptime). SIGTERM stops everything: producers get 10 s to flush, then the shared writer
 its own 10 s to read what they sent and flush (it drains for WRITER_DRAIN_SECONDS, default 8).
@@ -14,7 +14,7 @@ import subprocess
 import sys
 import time
 
-from src.ingest.config import LEGACY_SCRIPTS, build_plan, load
+from src.ingest.config import PROCESSES, build_plan, load
 from src.ingest.writer_channel import DEFAULT_SOCKET
 from src.questdb_writer import default_host
 
@@ -106,7 +106,7 @@ def main():
             )
             for i in range(len(plan.workers))
         ]
-        + [Child(f"legacy {x}", [sys.executable, LEGACY_SCRIPTS[x]]) for x in plan.legacy]
+        + [Child(x, [sys.executable, "-m", PROCESSES[x]]) for x in plan.processes]
     )
 
     stopping = []

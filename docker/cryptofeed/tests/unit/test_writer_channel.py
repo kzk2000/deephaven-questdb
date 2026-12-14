@@ -415,7 +415,7 @@ class Routing(unittest.TestCase):
         w = RoutedWriter(inner, client)
         book = NS(exchange="KRAKEN", symbol="BTC-USD", timestamp=3.0)
         self.assertTrue(w.write_orderbook(book, 4.0, depth=5, symbol="BTC-USD-X"))
-        w.write_quote("KRAKEN", "BTC-USD", 1.0, 2.0, 1.5, 2.5, 3.0, 4.0)
+        w.write_bbo("KRAKEN", "BTC-USD", 1.0, 2.0, 1.5, 2.5, 3.0, 4.0)
         w.write_row("ingest_stats", {}, {}, 1.0)
         w.close()
         (k1, a1), (k2, a2) = sent[:2]

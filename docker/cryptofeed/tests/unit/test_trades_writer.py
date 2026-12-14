@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 
-from src.ingest.handlers import BookConflator, QuoteHandler  # noqa: E402
+from src.ingest.handlers import BboHandler, BookConflator  # noqa: E402
 from src.ingest.shared_writer import AckHub, Sink  # noqa: E402
 from src.ingest.stats import Stats  # noqa: E402
 from src.ingest.writer_channel import (  # noqa: E402
@@ -196,8 +196,8 @@ class Receipt(unittest.TestCase):
 
     def test_quote_conflation_keeps_newest_receipt(self):
         rows = []
-        w = NS(write_quote=lambda *a: rows.append(a))
-        h = QuoteHandler(w, Stats("t", "v", 1, NS()), conflate_ms=50)
+        w = NS(write_bbo=lambda *a: rows.append(a))
+        h = BboHandler(w, Stats("t", "v", 1, NS()), conflate_ms=50)
 
         def q(bid, ts):
             return NS(exchange="K", symbol="S", bid=bid, ask=bid + 1, raw=None, timestamp=ts)

@@ -496,23 +496,6 @@ class QuestDBWriter:
             exchange, symbol, side, price, size, trade_id, timestamp, receipt_timestamp
         )
 
-    def write_quote(
-        self,
-        exchange,
-        symbol,
-        bid_price,
-        bid_size,
-        ask_price,
-        ask_size,
-        timestamp,
-        receipt_timestamp,
-    ):
-        """Spot top of book (the ingest `quotes` channel) into the bbo table: same as write_bbo.
-        Sizes may be None (a ticker without sizes)."""
-        self.write_bbo(
-            exchange, symbol, bid_price, bid_size, ask_price, ask_size, timestamp, receipt_timestamp
-        )
-
     def write_trade(self, data):
         """
         Write trade data to QuestDB via the SDK sender (QWP by default)
@@ -558,7 +541,7 @@ class QuestDBWriter:
         timestamp,
         receipt_timestamp,
     ):
-        """One 1-level top-of-book row into the bbo table (spot `quotes` channel and venues whose
+        """One 1-level top-of-book row into the bbo table (spot `bbo` channel and venues whose
         full book updates rarely, e.g. Hyperliquid). Designated timestamp: this writer's stamp; the
         receipt time goes to receipt_timestamp. Sizes in base coin,
         None = NULL; timestamps are epoch seconds."""

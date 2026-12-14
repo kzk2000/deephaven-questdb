@@ -527,7 +527,7 @@ def test_spot_quote_lands_in_bbo_with_writer_stamp_and_receipt_timestamp(mock_co
     from questdb import ServerTimestamp
 
     writer = QuestDBWriter(host="questdb", verbose=False)
-    writer.write_quote(
+    writer.write_bbo(
         "COINBASE", "BTC-USD", 100.0, 0.5, 101.0, None, 1_700_000_000.5, 1_700_000_000.9
     )
     row = _last_row(mock_connect)

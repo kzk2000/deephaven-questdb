@@ -2,7 +2,7 @@
 
 Code: `docker/cryptofeed/src/perps.py` (venue specs and size conversion), `perps_feeds.py` (feed callbacks),
 `liquidity.py` (liquidity metrics and `DeepBooks`), `trade_seed.py` (replay-guard seeding),
-`script/cryptofeed_3_perps.py` (a third supervised process, `legacy: [perps]` in `feeds.yaml`), `bybit_ws.py`,
+`ingest/perps_process.py` (a third supervised process, `processes: [perps]` in `feeds.yaml`), `bybit_ws.py`,
 `binance_ws.py`, `okx_ws.py`. Ingest in general: [INGEST.md](../docker/cryptofeed/INGEST.md).
 
 ## Instruments and size columns
@@ -74,7 +74,7 @@ One row per instrument per ~1 s, TTL 3 days, computed at ingest from the *whole*
 ## Top of book (`bbo`)
 
 One table for every 1-level quote: Hyperliquid perps (perps process, `write_bbo`) and the spot Coinbase / Kraken
-tickers (ingest `quotes` channel, `QuestDBWriter.write_quote` = `write_bbo`; the former `quotes` table and
+tickers (ingest `bbo` channel, `QuestDBWriter.write_bbo`; the former `quotes` table and
 `quotes_1s` view were dropped).
 
 - Columns: timestamp, exchange, symbol, bid, bid_size, ask, ask_size, exchange_timestamp, receipt_timestamp;

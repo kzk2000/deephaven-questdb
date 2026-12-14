@@ -10,13 +10,13 @@ from types import SimpleNamespace as NS
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
 from src.ingest.config import Plan, build_plan  # noqa: E402
-from src.ingest.handlers import BookConflator, QuoteHandler, TradeHandler, ticker_sizes  # noqa: E402
+from src.ingest.handlers import BboHandler, BookConflator, TradeHandler, ticker_sizes  # noqa: E402
 from src.ingest.stats import Stats  # noqa: E402
 
 
 class FakeWriter:
     def __init__(self):
-        self.trades, self.quotes, self.books, self.rows = [], [], [], []
+        self.trades, self.bbos, self.books, self.rows = [], [], [], []
         self.seen = set()
         self.rejections = 0
 
@@ -27,8 +27,8 @@ class FakeWriter:
         self.trades.append((exchange, symbol, side, price, size, trade_id, ts, receipt))
         return True
 
-    def write_quote(self, *row):
-        self.quotes.append(row)
+    def write_bbo(self, *row):
+        self.bbos.append(row)
 
     def write_orderbook(self, book, receipt, depth=20):
         self.books.append((book.symbol, book.state, receipt))
@@ -54,29 +54,29 @@ class PlanTest(unittest.TestCase):
                 "exchange": "BINANCE",
                 "symbols": [f"S{i}-USDT" for i in range(10)],
                 "trades": True,
-                "quotes": {"conflate_ms": 20},
+                "bbo": {"conflate_ms": 20},
                 "books": {"symbols": ["S0-USDT"], "options": {"max_depth": 50}},
             },
             {"exchange": "KRAKEN", "symbols": ["BTC-USD"], "trades": True},
         ],
-        "legacy": ["perps"],
+        "processes": ["perps"],
     }
 
     def test_shards_and_packing(self):
         p = build_plan(self.CFG, cpu_count=3)
         self.assertEqual(len(p.workers), 2)  # cpus - 1
         shards = [s for w in p.workers for s in w]
-        # 10 symbols in chunks of 3 -> 4 trades + 4 quotes shards; 1 books; 1 kraken trades
+        # 10 symbols in chunks of 3 -> 4 trades + 4 bbo shards; 1 books; 1 kraken trades
         self.assertEqual(sum(1 for s in shards if s.channel == "trades"), 5)
-        self.assertEqual(sum(1 for s in shards if s.channel == "quotes"), 4)
+        self.assertEqual(sum(1 for s in shards if s.channel == "bbo"), 4)
         books = [s for s in shards if s.channel == "books"]
         self.assertEqual(books[0].options, {"max_depth": 50})
         self.assertEqual(books[0].params, {"depth": 10, "interval_ms": 50})
-        all_syms = sorted(x for s in shards if s.channel == "quotes" for x in s.symbols)
+        all_syms = sorted(x for s in shards if s.channel == "bbo" for x in s.symbols)
         self.assertEqual(all_syms, sorted(f"S{i}-USDT" for i in range(10)))
         loads = [sum(s.weight for s in w) for w in p.workers]
         self.assertLessEqual(max(loads) - min(loads), max(s.weight for s in shards))  # balanced
-        self.assertEqual(p.legacy, ["perps"])
+        self.assertEqual(p.processes, ["perps"])
 
     def test_json_round_trip(self):
         p = build_plan(self.CFG, cpu_count=8)
@@ -89,10 +89,19 @@ class PlanTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_plan({"venues": [{"exchange": "X", "trades": True}]})
         with self.assertRaises(ValueError):
-            build_plan({"venues": [], "legacy": ["nope"]})
+            build_plan({"venues": [], "processes": ["nope"]})
+
+    def test_renamed_keys_fail_with_the_new_name(self):
+        with self.assertRaisesRegex(ValueError, "renamed to `processes:`"):
+            build_plan({"venues": [], "legacy": ["perps"]})
+        v = {"exchange": "X", "symbols": ["A-B"], "quotes": True}
+        with self.assertRaisesRegex(ValueError, "renamed to `bbo:`"):
+            build_plan({"venues": [v]})
+        with self.assertRaisesRegex(ValueError, "renamed to `bbo:`"):
+            build_plan({"venues": [], "defaults": {"quotes": {"conflate_ms": 0}}})
 
 
-class QuoteTest(unittest.TestCase):
+class BboTest(unittest.TestCase):
     def test_ticker_sizes_by_venue(self):
         cache = {}
         self.assertEqual(
@@ -112,7 +121,7 @@ class QuoteTest(unittest.TestCase):
 
     def test_skip_unchanged_and_l1(self):
         w, st = FakeWriter(), stats()
-        h = QuoteHandler(w, st)
+        h = BboHandler(w, st)
         t = NS(
             exchange="BINANCE",
             symbol="BTC-USDT",
@@ -138,18 +147,18 @@ class QuoteTest(unittest.TestCase):
             )
         )
         self.assertEqual(
-            w.quotes,
+            w.bbos,
             [
                 ("BINANCE", "BTC-USDT", 100.0, 1.0, 101.0, 2.0, 1.0, 1.01),
                 ("DERIBIT", "BTC-PERP", 99.0, 3.0, 100.0, 4.0, None, 1.03),
             ],
         )
-        c = st.channel("quotes")
+        c = st.channel("bbo")
         self.assertEqual((c.msgs, c.rows, c.skipped), (3, 2, 1))
 
     def test_conflation_keeps_latest(self):
         w, st = FakeWriter(), stats()
-        h = QuoteHandler(w, st, conflate_ms=100)
+        h = BboHandler(w, st, conflate_ms=100)
 
         def q(bid, r):
             return run(
@@ -160,12 +169,12 @@ class QuoteTest(unittest.TestCase):
         q(2, 10.020)  # pending
         q(3, 10.050)  # replaces pending
         h.tick(now=10.080)  # interval not over
-        self.assertEqual([r[2] for r in w.quotes], [1.0])
+        self.assertEqual([r[2] for r in w.bbos], [1.0])
         h.tick(now=10.101)
-        self.assertEqual([r[2] for r in w.quotes], [1.0, 3.0])
+        self.assertEqual([r[2] for r in w.bbos], [1.0, 3.0])
         h.tick(now=11)  # nothing pending
-        self.assertEqual(len(w.quotes), 2)
-        self.assertEqual(st.channel("quotes").skipped, 1)
+        self.assertEqual(len(w.bbos), 2)
+        self.assertEqual(st.channel("bbo").skipped, 1)
 
 
 class BookTest(unittest.TestCase):

@@ -636,9 +636,6 @@ class RoutedWriter:
             exchange, symbol, bid_price, bid_size, ask_price, ask_size, timestamp, receipt
         )
 
-    def write_quote(self, *args):
-        self.write_bbo(*args)
-
     # Trades: no producer-side replay guard. The writer owns the only guard (seeded for every
     # exchange, see shared_writer): a second, partial one here would not catch what matters (a
     # resend after a lost writer connection) and costs a dict lookup per trade. A replayed

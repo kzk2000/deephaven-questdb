@@ -24,7 +24,7 @@ import perps_feeds as feeds  # noqa: E402
 @pytest.fixture(scope="module")
 def script():
     spec = importlib.util.spec_from_file_location(
-        "cryptofeed_3_perps", SRC / "script" / "cryptofeed_3_perps.py"
+        "perps_process", SRC / "ingest" / "perps_process.py"
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

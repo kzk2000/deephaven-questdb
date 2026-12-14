@@ -34,7 +34,7 @@ Exchange WebSocket adapter.
 
 Trades and top-of-book rows are written through the QuestDB SDK. The default configuration
 uses QWP on port 9000 with a **50 ms flush interval**. `QUESTDB_PROTOCOL=http`
-selects ILP/HTTP. Unacknowledged rows use the `cryptofeed-spool` volume. Top-of-book rows (channel `quotes`, table `bbo`) skip
+selects ILP/HTTP. Unacknowledged rows use the `cryptofeed-spool` volume. Top-of-book rows (channel `bbo`, table `bbo`) skip
 unchanged values; spot book snapshots default to 20 levels and a 50 ms conflation
 interval. Worker metrics are emitted every 10 seconds. See the
 [ingestion guide](../docker/cryptofeed/INGEST.md) for controls and scaling.
@@ -82,8 +82,8 @@ unchanged and that directory is added to Python's import path. Static reads are 
 | Module / API | Data path and intended use |
 |---|---|
 | `qdb.get_trades`, `qdb.run_query` | Static Arrow results over QWP |
-| `qdb_java.push_table` | Applied-WAL push on :9010 decoded into Java chunks; bounded ring by default, `capacity=None` append-only, `0` blink |
-| `qdb_java.tds_table` | Java TableDataService: history counted once (pinned to one QuestDB transaction) and paged from QuestDB, new rows pushed; default live table for a whole table |
+| `qdb_live.push_table` | Applied-WAL push on :9010 decoded into Java chunks; bounded ring by default, `capacity=None` append-only, `0` blink |
+| `qdb_live.tds_table` | Java TableDataService: history counted once (pinned to one QuestDB transaction) and paged from QuestDB, new rows pushed; default live table for a whole table |
 | `qdb_feed.feed_table`, `feed_query` | Polling feeds/state tables, used by dashboards over materialized views |
 | `qdb_apps.published` | Subscribe to a published app's table after portal authorization |
 
@@ -94,7 +94,7 @@ no capacity is not bounded storage. Reconnect behavior has the limitations liste
 validation below. More: [notebooks guide](notebooks.md), [Deephaven plugin](../docker/deephaven/plugin/README.md).
 
 Six scripts remain at the notebook root: `perps_dashboard.py`,
-`ingest_dashboard.py`, `trades_live_java.py`, `orderbooks_live.py`,
+`ingest_dashboard.py`, `trades_live_push.py`, `orderbooks_live.py`,
 `trades_chart_live.py` and `crossarb_dashboard.py`. The alternative scripts are in `examples/`
 (including `portal_publish_demo.py` and `trades_live_tds.py`); the support modules are in `lib/`. See the
 [notebook guide](../data/deephaven/notebooks/README.txt).

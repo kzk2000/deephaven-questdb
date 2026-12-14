@@ -1,6 +1,6 @@
 """Per-message work, kept small: this runs for every websocket message.
 
-TradeHandler, QuoteHandler and BookConflator take cryptofeed objects (Trade, Ticker / L1Book,
+TradeHandler, BboHandler and BookConflator take cryptofeed objects (Trade, Ticker / L1Book,
 OrderBook) and write rows through a QuestDBWriter; Stats counts what happened.
 """
 
@@ -59,13 +59,13 @@ class TradeHandler:
             st.skipped += 1
 
 
-class QuoteHandler:
-    """Ticker or L1Book -> top-of-book rows (writer.write_quote -> the bbo table). Unchanged
+class BboHandler:
+    """Ticker or L1Book -> top-of-book rows (writer.write_bbo -> the bbo table). Unchanged
     quotes are skipped; conflate_ms > 0 writes at most one row per symbol per interval (the
     latest state; flushed by tick())."""
 
     def __init__(self, writer, stats, conflate_ms=0):
-        self.writer, self.stats = writer, stats.channel("quotes")
+        self.writer, self.stats = writer, stats.channel("bbo")
         self.interval = max(0.0, float(conflate_ms) / 1000.0)
         self._last = {}  # (exchange, symbol) -> (bid, bsz, ask, asz)
         self._last_write = {}
@@ -98,7 +98,7 @@ class QuoteHandler:
                 return
             self._pending.pop(key, None)
             self._last_write[key] = receipt
-        self.writer.write_quote(key[0], key[1], bid, bsz, ask, asz, ts, receipt)
+        self.writer.write_bbo(key[0], key[1], bid, bsz, ask, asz, ts, receipt)
         st.rows += 1
 
     def tick(self, now=None):
@@ -114,7 +114,7 @@ class QuoteHandler:
         for k in due:
             (bid, bsz, ask, asz), ts, receipt = self._pending.pop(k)
             self._last_write[k] = now
-            self.writer.write_quote(k[0], k[1], bid, bsz, ask, asz, ts, receipt)
+            self.writer.write_bbo(k[0], k[1], bid, bsz, ask, asz, ts, receipt)
             self.stats.rows += 1
 
 

@@ -3,21 +3,21 @@
     defaults:                       # all optional
       workers: auto                 # processes for the sharded feeds; auto = CPUs - 1 (min 1)
       max_symbols_per_connection: 100
-      quotes:  {conflate_ms: 0}     # 0 = every change (unchanged quotes are always skipped)
+      bbo:     {conflate_ms: 0}     # 0 = every change (unchanged quotes are always skipped)
       books:   {depth: 20, interval_ms: 250}
     venues:
       - exchange: COINBASE          # cryptofeed exchange id, or "module:Class" for a subclass
         symbols: [BTC-USD, ETH-USD]
         trades: true
-        quotes: true                # or {conflate_ms: 100, symbols: [...]}
+        bbo: true                   # or {conflate_ms: 100, symbols: [...]}
         books: {symbols: [BTC-USD], depth: 20, interval_ms: 100, options: {max_depth: 2000}}
         options: {}                 # keyword arguments for the feed class (every channel)
         max_symbols_per_connection: 50
-    legacy: [perps]                 # src/script/cryptofeed_3_perps.py, supervised as-is
+    processes: [perps]              # src/ingest/perps_process.py, supervised as-is
 
-Channels: trades -> trades table, quotes -> bbo table (top of book), books -> orderbooks table.
+Channels: trades -> trades table, bbo -> bbo table (top of book), books -> orderbooks table.
 A shard is one (venue, channel, symbol chunk): one websocket connection. Shards are packed onto
-workers by estimated message rate (`weight` per symbol: trades 1, quotes 4, books 6 by default;
+workers by estimated message rate (`weight` per symbol: trades 1, bbo 4, books 6 by default;
 override per venue channel with `weight:`), heaviest first onto the least loaded worker.
 """
 
@@ -25,18 +25,18 @@ import json
 import os
 from dataclasses import asdict, dataclass, field
 
-CHANNELS = ("trades", "quotes", "books")
+CHANNELS = ("trades", "bbo", "books")
 FLUSH_MODES = ("adaptive", "interval")
-DEFAULT_WEIGHT = {"trades": 1.0, "quotes": 4.0, "books": 6.0}
-LEGACY_SCRIPTS = {
-    "perps": "src/script/cryptofeed_3_perps.py",
+DEFAULT_WEIGHT = {"trades": 1.0, "bbo": 4.0, "books": 6.0}
+PROCESSES = {
+    "perps": "src.ingest.perps_process",  # module run with python -m
 }
 
 
 @dataclass
 class Shard:
     exchange: str  # cryptofeed id (COINBASE) or "module:Class"
-    channel: str  # trades | quotes | books
+    channel: str  # trades | bbo | books
     symbols: list
     options: dict = field(default_factory=dict)  # feed class kwargs
     params: dict = field(default_factory=dict)  # channel params (conflate_ms, depth, interval_ms)
@@ -50,14 +50,14 @@ class Shard:
 @dataclass
 class Plan:
     workers: list  # list of lists of Shard
-    legacy: list  # names from LEGACY_SCRIPTS
+    processes: list  # names from PROCESSES
     settings: dict
 
     def to_json(self):
         return json.dumps(
             {
                 "workers": [[asdict(s) for s in w] for w in self.workers],
-                "legacy": self.legacy,
+                "processes": self.processes,
                 "settings": self.settings,
             }
         )
@@ -65,7 +65,7 @@ class Plan:
     @staticmethod
     def from_json(text):
         d = json.loads(text)
-        return Plan([[Shard(**s) for s in w] for w in d["workers"]], d["legacy"], d["settings"])
+        return Plan([[Shard(**s) for s in w] for w in d["workers"]], d["processes"], d["settings"])
 
     def summary(self):
         lines = []
@@ -73,8 +73,8 @@ class Plan:
             load = sum(s.weight for s in w)
             parts = ", ".join(f"{s.name}x{len(s.symbols)}" for s in w)
             lines.append(f"  worker {i}: load {load:.0f}  [{parts}]")
-        if self.legacy:
-            lines.append(f"  legacy: {', '.join(self.legacy)}")
+        if self.processes:
+            lines.append(f"  processes: {', '.join(self.processes)}")
         return "\n".join(lines)
 
 
@@ -106,7 +106,21 @@ def orderbooks_enabled(env=None):
     return str(env.get("INGEST_ORDERBOOKS", "1")).strip().lower() not in ("0", "false", "no", "off")
 
 
+def _reject_renamed_keys(cfg):
+    """Keys of the earlier feeds.yaml: fail at start with the new name instead of ignoring them."""
+    if "legacy" in cfg:
+        raise ValueError("feeds.yaml: `legacy:` was renamed to `processes:`")
+    defaults = cfg.get("defaults") or {}
+    where = ["defaults"] if "quotes" in defaults else []
+    where += [str(v.get("exchange")) for v in cfg.get("venues") or [] if "quotes" in v]
+    if where:
+        raise ValueError(
+            f"feeds.yaml: the channel `quotes:` was renamed to `bbo:` (in {', '.join(where)})"
+        )
+
+
 def build_plan(cfg, cpu_count=None, env=None):
+    _reject_renamed_keys(cfg)
     books_on = orderbooks_enabled(env)
     defaults = cfg.get("defaults") or {}
     max_per_conn = int(defaults.get("max_symbols_per_connection", 100))
@@ -146,10 +160,10 @@ def build_plan(cfg, cpu_count=None, env=None):
         i = loads.index(min(loads))
         workers[i].append(s)
         loads[i] += s.weight
-    legacy = [x for x in (cfg.get("legacy") or []) if x]
-    for x in legacy:
-        if x not in LEGACY_SCRIPTS:
-            raise ValueError(f"unknown legacy feed {x!r} (known: {', '.join(LEGACY_SCRIPTS)})")
+    processes = [x for x in (cfg.get("processes") or []) if x]
+    for x in processes:
+        if x not in PROCESSES:
+            raise ValueError(f"unknown process {x!r} (known: {', '.join(PROCESSES)})")
     flush_mode = str(defaults.get("flush_mode", "adaptive")).lower()
     if flush_mode not in FLUSH_MODES:
         raise ValueError(f"flush_mode must be one of {FLUSH_MODES}, got {flush_mode!r}")
@@ -158,4 +172,4 @@ def build_plan(cfg, cpu_count=None, env=None):
         "flush_mode": flush_mode,
         "stats_seconds": float(defaults.get("stats_seconds", 10)),
     }
-    return Plan(workers, legacy, settings)
+    return Plan(workers, processes, settings)

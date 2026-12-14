@@ -160,8 +160,8 @@ def test_thresholds_configurable():
 def test_feeds_yaml_parsed():
     text = (hc.FEEDS_YAML).read_text()
     feeds = {f["exchange"]: f for f in hc.parse_feeds(text)}
-    assert feeds["COINBASE"]["quotes"] and feeds["COINBASE"]["books"]
-    assert feeds["BITSTAMP"]["trades"] and not feeds["BITSTAMP"]["quotes"]
+    assert feeds["COINBASE"]["bbo"] and feeds["COINBASE"]["books"]
+    assert feeds["BITSTAMP"]["trades"] and not feeds["BITSTAMP"]["bbo"]
     ages = hc.expected_ages(list(feeds.values()), hc.PERPS_VENUES)
     assert ("bbo", "KRAKEN") in ages and ("bbo", "BITSTAMP") not in ages
     assert ("orderbooks", "OKX") in ages and ages[("orderbooks", "HYPERLIQUID")] == 90
@@ -173,7 +173,7 @@ def test_parse_ts_nanoseconds():
 
 
 def test_orderbooks_switch_drops_orderbooks_freshness():
-    feeds = [{"exchange": "kraken", "trades": True, "quotes": False, "books": True}]
+    feeds = [{"exchange": "kraken", "trades": True, "bbo": False, "books": True}]
     on = hc.expected_ages(feeds, ["DERIBIT"])
     off = hc.expected_ages(feeds, ["DERIBIT"], orderbooks=False)
     assert ("orderbooks", "KRAKEN") in on and ("orderbooks", "DERIBIT") in on

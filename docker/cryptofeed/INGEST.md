@@ -1,17 +1,17 @@
 # Ingest at scale: many symbols, trades + top of book + books
 
 ```
-feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: binance/quotes x100, binance/trades x100 ─┐
-                          ├─ worker 1           ── binance/quotes x100, binance/books x6, ...              ├─▶ QuestDB (QWP)
+feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: binance/bbo x100, binance/trades x100 ─┐
+                          ├─ worker 1           ── binance/bbo x100, binance/books x6, ...              ├─▶ QuestDB (QWP)
                           ├─ worker N ...                                                                  │   trades, bbo,
-                          └─ perps process (src/script/cryptofeed_3_perps.py, a `legacy:` entry)               ─┘   orderbooks, ingest_stats
+                          └─ perps process (src/ingest/perps_process.py, a `processes:` entry)            ─┘   orderbooks, ingest_stats
 ```
 
 - **`feeds.yaml`** lists venues, symbols and channels. Edit it and `docker compose restart cryptofeed`.
   Channels:
   - `trades` → `trades` (fast path: no per-message dict; replays dropped).
-  - `quotes` → `bbo`: top of book (the channel keeps its name; rows go to the `bbo` table with the writer's
-    stamp and `receipt_timestamp`, like Hyperliquid's perps BBO). `L1_BOOK` where cryptofeed has it (Deribit, Hyperliquid, ...),
+  - `bbo` → `bbo`: top of book (formerly the channel `quotes:`, now a startup error that names `bbo:`; rows go to
+    the `bbo` table with the writer's stamp and `receipt_timestamp`, like Hyperliquid's perps BBO). `L1_BOOK` where cryptofeed has it (Deribit, Hyperliquid, ...),
     else `TICKER` with sizes read from the venue's payload (Binance, Coinbase, Kraken, OKX, Bybit).
     Unchanged quotes are skipped; `conflate_ms` caps rows per symbol.
   - `books` → `orderbooks`: top `depth` levels, at most one snapshot per symbol per `interval_ms`
@@ -20,9 +20,8 @@ feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: bin
   connections packed onto `workers` processes (default: CPUs − 1) by estimated message rate.
   Each worker: its own event loop (uvloop) and QuestDB sender.
 - **Supervisor** (`src/ingest/supervisor.py`, the container's entry point): creates tables and views,
-  starts the workers and legacy feeds, restarts any that exit (backoff 1 s → 60 s).
-- **Shared writer** (the only ingest mode; the former `books_writer` key and
-  `BOOKS_WRITER` variable no longer exist and are ignored): the supervisor starts one more process
+  starts the workers and the `processes:` (perps; formerly `legacy:`, now a startup error that names `processes:`), restarts any that exit (backoff 1 s → 60 s).
+- **Shared writer** (the only ingest mode; the old per-worker mode switches no longer exist): the supervisor starts one more process
   (child `shared-writer`, `src/ingest/shared_writer.py`), and every `trades`, `orderbooks`, `bbo` and
   `perps_liquidity` row of the workers and the perps feed goes to it instead of to a producer's own QWP sender.
   Why: each sender flushes every `flush_ms` and each flush is one WAL commit per table, so N
@@ -171,7 +170,7 @@ Current config: `flush_ms: 50` and spot `books.interval_ms: 50` in `feeds.yaml` 
 ## `QuestDBWriter` (`src/questdb_writer.py`)
 
 The one class every process writes through (`write_trade`, `write_orderbook` with a 2D numpy array,
-`write_bbo` / `write_quote`, `write_liquidity`, `execute_sql` over REST). Facts worth knowing:
+`write_bbo`, `write_liquidity`, `execute_sql` over REST). Facts worth knowing:
 
 - **SDK**: `questdb` pinned 6.1.0. A `ws::` conf containing `max_in_flight` or `in_flight_window` fails at
   startup, UUID raw bytes are RFC 4122, QuestDB >= 10 is required; none of these is used here. QWP over

@@ -80,16 +80,16 @@ WRITE_AMP_TABLES = [
 
 
 def parse_feeds(text):
-    """The venues of feeds.yaml as [{exchange, trades, quotes, books}] (no YAML dependency)."""
+    """The venues of feeds.yaml as [{exchange, trades, bbo, books}] (no YAML dependency)."""
     venues, cur = [], None
     for line in text.splitlines():
         line = line.split("#", 1)[0].rstrip()
         m = re.match(r"^\s*-\s*exchange:\s*(\w+)", line)
         if m:
-            cur = {"exchange": m.group(1), "trades": False, "quotes": False, "books": False}
+            cur = {"exchange": m.group(1), "trades": False, "bbo": False, "books": False}
             venues.append(cur)
             continue
-        m = re.match(r"^\s+(trades|quotes|books):\s*(.*)$", line)
+        m = re.match(r"^\s+(trades|bbo|books):\s*(.*)$", line)
         if m and cur is not None:
             cur[m.group(1)] = m.group(2).strip().lower() not in ("false", "no", "off", "")
         elif re.match(r"^\S", line):
@@ -138,7 +138,7 @@ def expected_ages(feeds, perps, overrides=None, orderbooks=True):
         ages[(table, venue)] = AGE_OVERRIDE.get((table, venue), AGE_DEFAULT[table])
 
     for f in feeds:
-        for key, table in (("trades", "trades"), ("quotes", "bbo"), ("books", "orderbooks")):
+        for key, table in (("trades", "trades"), ("bbo", "bbo"), ("books", "orderbooks")):
             if f[key]:
                 add(table, f["exchange"].upper())
     for v in perps:

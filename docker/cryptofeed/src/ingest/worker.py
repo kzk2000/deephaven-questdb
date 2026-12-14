@@ -12,7 +12,7 @@ import socket
 import sys
 
 from src.ingest.config import Plan
-from src.ingest.handlers import BookConflator, QuoteHandler, TradeHandler
+from src.ingest.handlers import BboHandler, BookConflator, TradeHandler
 from src.ingest.stats import Stats
 from src.ingest.writer_channel import route_rows
 
@@ -30,7 +30,7 @@ def resolve_exchange(name):
         raise ValueError(f"unknown exchange {name!r}") from None
 
 
-def quote_channel(cls):
+def bbo_channel(cls):
     """L1_BOOK (bid/ask with sizes) where the venue has it, else TICKER."""
     from cryptofeed.defines import L1_BOOK, TICKER
 
@@ -50,11 +50,11 @@ def build_feeds(shards, writer, stats):
         if s.channel == "trades":
             trade_handler = trade_handler or TradeHandler(writer, stats)
             ch, cb = TRADES, trade_handler
-        elif s.channel == "quotes":
-            h = QuoteHandler(writer, stats, conflate_ms=s.params.get("conflate_ms", 0))
+        elif s.channel == "bbo":
+            h = BboHandler(writer, stats, conflate_ms=s.params.get("conflate_ms", 0))
             if h.interval:
                 tickers.append(h.tick)
-            ch, cb = quote_channel(cls), h
+            ch, cb = bbo_channel(cls), h
         elif s.channel == "books":
             h = BookConflator(
                 writer,
