@@ -28,16 +28,16 @@ import itertools
 import json
 import os
 import time
-import urllib.parse
-import urllib.request
 
 import numpy as np
 import questdb
 from questdb import Sender, ServerTimestamp, TimestampNanos
 
 try:  # run as a script (src/ on the path) or as src.questdb_writer from the ingest
+    from rest_sql import rest_sql
     from trade_seed import report_seed_window, seed_query
 except ImportError:
+    from .rest_sql import rest_sql
     from .trade_seed import report_seed_window, seed_query
 
 
@@ -101,8 +101,9 @@ DEFAULT_PROTOCOL = "ws"
 FALSE_VALUES = ("0", "false", "no", "off", "")
 # Short enough for near-real-time rows, long enough that a server outage of several seconds is
 # buffered and replayed instead of back-pressuring row() (10 ms stalled ~2.4 s in a 5 s outage,
-# 25 ms did not). The ingest sets 50 through QUESTDB_AUTO_FLUSH_MS / feeds.yaml.
-DEFAULT_AUTO_FLUSH_INTERVAL_MS = 25
+# 25 ms did not; 25 measured worse than 50 under host load). Compose and feeds.yaml set the same
+# 50 through QUESTDB_AUTO_FLUSH_MS.
+DEFAULT_AUTO_FLUSH_INTERVAL_MS = 50
 FLUSH_MODES = ("adaptive", "interval")
 DEFAULT_FLUSH_MODE = "adaptive"
 # Recently written trade ids kept to drop replays (see QuestDBWriter.write_trade)
@@ -714,23 +715,7 @@ class QuestDBWriter:
         Returns:
             dict: Query result with 'dataset', 'columns', etc., or {'ddl': 'OK'} for DDL
         """
-        try:
-            params = urllib.parse.urlencode({"query": sql})
-            full_url = f"{self.base_url}?{params}"
-            headers = {"Authorization": f"Bearer {self._token}"} if self._token else {}
-
-            with urllib.request.urlopen(
-                urllib.request.Request(full_url, headers=headers)
-            ) as response:
-                result_text = response.read().decode()
-                if result_text.strip() == "":
-                    return {"ddl": "OK"}
-
-                result = json.loads(result_text)
-                return result
-        except Exception as e:
-            print(f"Error executing SQL: {e}")
-            return None
+        return rest_sql(self.base_url, sql, self._token)
 
     # =========================================================================
     # Common Methods

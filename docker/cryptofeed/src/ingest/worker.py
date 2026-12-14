@@ -88,10 +88,9 @@ async def amain(plan, index):
         {s.exchange.split(":")[-1].upper() for s in shards if s.channel == "trades"}
     )
     if trade_venues:
-        print(
-            f"[{name}] seeded {writer.seed_seen_trades(exchanges=trade_venues)} recent trade ids",
-            flush=True,
-        )
+        seeded = writer.seed_seen_trades(exchanges=trade_venues)
+        if seeded:
+            print(f"[{name}] seeded {seeded} recent trade ids", flush=True)
     venues = ",".join(sorted({s.name for s in shards}))
     nsym = sum(len(s.symbols) for s in shards)
     stats = Stats(name, venues, nsym, writer, interval=plan.settings.get("stats_seconds", 10))

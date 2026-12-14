@@ -379,7 +379,6 @@ class BooksClient:
         self.acked = 0
         self.resent = 0  # in-flight frames sent again after a lost connection
         self.dropped = 0
-        self.reconnects = 0
         self._last_drop_log = 0.0
         self._drop_unlogged = 0
 
@@ -470,7 +469,6 @@ class BooksClient:
             s.close()
             raise
         self._sock = s
-        self.reconnects += 1
         try:  # acks are read by the loop; without one (sync callers) pump polls
             loop = asyncio.get_running_loop()
             loop.add_reader(s.fileno(), self._read_acks)

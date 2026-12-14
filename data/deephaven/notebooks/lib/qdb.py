@@ -9,6 +9,7 @@ import threading
 import deephaven.arrow as dhpa
 import pyarrow as pa
 import pyarrow.compute as pc
+import qdb_auth
 
 # How run_query() reads QuestDB: "qwp" (Arrow over QuestDB's WebSocket protocol, the default;
 # see qdb_qwp.py) or "pg" (ConnectorX over the Postgres wire, the previous path). Override per
@@ -38,8 +39,8 @@ def to_table(arrow_table):
 
 # Connection strings for QuestDB
 # ConnectorX uses 'redshift://' protocol, psycopg2/SQLAlchemy uses 'postgresql://'
-_CONNECTORX_STRING = "redshift://admin:quest@questdb:8812/qdb"
-_POSTGRES_STRING = "postgresql+psycopg2://admin:quest@questdb:8812/qdb"
+_CONNECTORX_STRING = f"redshift://admin:quest@{qdb_auth.host()}:8812/qdb"
+_POSTGRES_STRING = f"postgresql+psycopg2://admin:quest@{qdb_auth.host()}:8812/qdb"
 
 # Lazy-initialized SQLAlchemy engine (see get_engine)
 _engine = None

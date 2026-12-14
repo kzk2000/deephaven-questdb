@@ -28,7 +28,7 @@ import pyarrow as pa
 import qdb_auth
 import questdb
 
-DEFAULT_CONF = "ws::addr=questdb:9000;"
+DEFAULT_CONF = f"ws::addr={qdb_auth.host()}:9000;"
 
 # Arrow primitive -> Deephaven element type name (as used in deephaven:type metadata)
 _DH_ELEMENT_TYPES = {

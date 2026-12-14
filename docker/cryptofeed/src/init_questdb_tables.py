@@ -10,6 +10,7 @@ import sys
 import time
 
 import liquidity
+from rest_sql import rest_sql
 
 # Retention: every table and materialized view without a policy of its own keeps 3 days (QuestDB
 # drops older hourly partitions). Own policies: orderbooks 1 HOURS (orderbooks_1s keeps the
@@ -502,32 +503,8 @@ def refresh_invalid_views(host, http_port):
 
 
 def execute_sql(host, port, sql):
-    """Execute SQL via QuestDB HTTP REST API"""
-    import json
-    import urllib.parse
-    import urllib.request
-
-    url = f"http://{host}:{port}/exec"
-    params = urllib.parse.urlencode({"query": sql})
-    full_url = f"{url}?{params}"
-
-    # QUESTDB_TOKEN: bearer token when QuestDB runs with access control (multi-tenant mode)
-    headers = (
-        {"Authorization": f"Bearer {os.environ['QUESTDB_TOKEN']}"}
-        if os.environ.get("QUESTDB_TOKEN")
-        else {}
-    )
-    try:
-        with urllib.request.urlopen(urllib.request.Request(full_url, headers=headers)) as response:
-            result_text = response.read().decode()
-            if result_text.strip() == "":
-                # Empty response likely means successful DDL with no result
-                return {"ddl": "OK"}
-            result = json.loads(result_text)
-            return result
-    except Exception as e:
-        print(f"Error executing SQL: {e}")
-        return None
+    """Execute SQL via QuestDB HTTP REST API (QUESTDB_TOKEN: bearer token in multi-tenant mode)"""
+    return rest_sql(f"http://{host}:{port}/exec", sql, os.environ.get("QUESTDB_TOKEN") or None)
 
 
 def init_tables(host="localhost", http_port=9000, wait_for_db=True, max_retries=30):

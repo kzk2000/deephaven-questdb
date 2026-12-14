@@ -13,6 +13,11 @@ returned unchanged.
 import os
 
 
+def host():
+    """QuestDB host: QDB_HOST (the portal sets it in user containers), else the compose name."""
+    return os.environ.get("QDB_HOST") or "questdb"
+
+
 def token():
     path = os.environ.get("QDB_TOKEN_FILE")
     if path:

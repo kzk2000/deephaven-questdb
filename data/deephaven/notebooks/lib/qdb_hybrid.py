@@ -45,7 +45,7 @@ from qdb_hybrid_core import (
 )
 from qdb_pagecache import PageCache
 
-PUBSUB_CONF = "ws::addr=questdb:9010;"
+PUBSUB_CONF = f"ws::addr={qdb_auth.host()}:9010;"
 DEFAULT_SETTLE_SECONDS = 0.15  # starting point; adapts to the observed arrival lag
 MIN_SETTLE_SECONDS = 0.02
 MAX_SETTLE_SECONDS = 2.0

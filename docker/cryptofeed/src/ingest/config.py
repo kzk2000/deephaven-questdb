@@ -32,8 +32,6 @@ FLUSH_MODES = ("adaptive", "interval")
 DEFAULT_WEIGHT = {"trades": 1.0, "quotes": 4.0, "books": 6.0}
 LEGACY_SCRIPTS = {
     "perps": "src/script/cryptofeed_3_perps.py",
-    "trades": "src/script/cryptofeed_1_trades.py",
-    "orderbooks": "src/script/cryptofeed_2_orderbooks.py",
 }
 
 

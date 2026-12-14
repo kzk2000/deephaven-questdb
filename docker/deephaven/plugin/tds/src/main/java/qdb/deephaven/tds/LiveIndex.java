@@ -52,10 +52,10 @@ import java.util.Set;
  * pushed): wait until {@link #maxSeq()} reaches QuestDB's applied transaction and read again, as
  * {@code LiveFeed.read} does in Python.
  *
- * <p>Settle: a table whose designated timestamp is stamped by the client (e.g. {@code trades}, receipt time)
- * needs {@code settle >= its lateness} (rows can commit up to a flush after their stamp; 0.3 s measured
- * enough), otherwise rows arrive below the watermark as LATE rows. A table stamped by the writer in commit
- * order (server timestamps, e.g. {@code orderbooks}, {@code bbo}) runs at settle 0.
+ * <p>Settle: every table here ({@code trades}, {@code perps_liquidity}, {@code orderbooks}, {@code bbo}) is
+ * stamped by one writer clock in commit order and runs at settle 0. A table stamped by several clients would
+ * need {@code settle >= its lateness} (rows can commit up to a flush after their stamp), otherwise rows arrive
+ * below the watermark as LATE rows.
  *
  * <p>Subscription order: start the SUBSCRIBE before taking the HISTOGRAM that counts history (a row committed
  * between the two would otherwise be in neither); rows the stream re-sends below {@code w0} / {@code f0} are
@@ -81,8 +81,8 @@ public final class LiveIndex {
         public final long w0, f0;
         public final HistoryIndex.Bounds history;
         /**
-         * wait before rows below now are published; 0 = fold at once. Default 0. A client-stamped table needs
-         * at least its lateness (e.g. 0.3 s in ticks); a writer-stamped one runs at 0. SUBSCRIBE must start before
+         * wait before rows below now are published; 0 = fold at once. Default 0 (writer-stamped tables). A table
+         * stamped by several clients needs at least its lateness (e.g. 0.3 s in ticks). SUBSCRIBE must start before
          * the HISTOGRAM that supplies {@code history} / {@code f0}.
          */
         public long settleTicks = 0;

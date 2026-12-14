@@ -15,7 +15,7 @@ import java.time.Instant;
  * Per-hop latency of rows of a TDS table. The receiving thread stamps every published batch (positions
  * firstPos..firstPos+n, receive time, published time = after handleUpdate + requestRefresh); a listener on the
  * table stamps the end of the update cycle in which the rows are visible. Row timestamp = the designated
- * timestamp (the client's receipt time for trades).
+ * timestamp (the writer's stamp; the client receipt time is the receipt_timestamp column).
  * <pre>
  *   h_arrive   plugin receive - row timestamp   (client flush + QuestDB commit/apply + hub push + network)
  *   h_plugin   published - plugin receive       (decode, index.push, handleUpdate, requestRefresh)

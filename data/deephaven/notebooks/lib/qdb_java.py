@@ -17,11 +17,12 @@ import json
 import os
 
 import jpy
+import qdb_auth
 from deephaven.table import Table
 
 _QuestDb = jpy.get_type("qdb.deephaven.QuestDb")
 
-DEFAULT_HOST = "questdb"
+DEFAULT_HOST = qdb_auth.host()
 DEFAULT_PORT = 9010
 
 
@@ -63,14 +64,12 @@ def close_all():
     _QuestDb.closeAll()
 
 
-# Tables whose designated timestamp is stamped by one writer in commit order (server timestamps): settle 0.
-# Add trades / perps_liquidity here once ingest/trades-writer (one strictly increasing writer clock) is deployed.
-# Override without editing: `qdb_java.WRITER_STAMPED |= {"trades"}` before create, or env QDB_WRITER_STAMPED
-# (comma separated, replaces the default set).
-# trades and perps_liquidity join once branch ingest/trades-writer is deployed (default unchanged until then).
+# Tables whose designated timestamp comes from one writer clock in commit order: settle 0. On this tree all
+# four tables below are writer-stamped. Override without editing: `qdb_java.WRITER_STAMPED |= {...}` before
+# create, or env QDB_WRITER_STAMPED (comma separated, replaces the default set).
 WRITER_STAMPED = set(
     t.strip()
-    for t in os.environ.get("QDB_WRITER_STAMPED", "orderbooks,bbo").split(",")
+    for t in os.environ.get("QDB_WRITER_STAMPED", "orderbooks,bbo,trades,perps_liquidity").split(",")
     if t.strip()
 )
 CLIENT_STAMPED_SETTLE_MS = (
@@ -139,7 +138,3 @@ def tds_table(
     )
     return TdsTable(j_tds)
 
-
-def tds_stats(table_name):
-    """counters of the (first) running TDS table of `table_name`, as a dict"""
-    return json.loads(jpy.get_type("qdb.deephaven.tds.QuestDbTds").of(table_name).statsJson())
