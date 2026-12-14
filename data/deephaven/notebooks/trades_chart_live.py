@@ -21,7 +21,7 @@ Widgets created:
 import deephaven.plot.tradingview_lightweight as tvl
 import deephaven.ui as ui
 from deephaven import agg
-from qdb_backend import create_live_table
+from qdb_java import tds_table
 
 # =============================================================================
 # Configuration
@@ -35,11 +35,11 @@ WINDOW_SIZES = [500, 1000, 5000]
 BIN_SECONDS = {"1s": 1, "5s": 5, "30s": 30, "1m": 60}
 EXCHANGES = ["COINBASE", "BITSTAMP", "KRAKEN"]  # upper case in QuestDB
 
-# Live QuestDB-backed table (the backend registry makes re-running this file safe). The charts
-# show the last ~1000 rows, so only the last 10 minutes are loaded (an unbounded history would
-# be re-read and kept for the life of the server).
+# Live QuestDB-backed table (Java TableDataService: history paged from QuestDB, new rows pushed;
+# a re-run returns the same table). The charts show the last ~1000 rows, so only the last 10
+# minutes are loaded.
 HISTORY_SECONDS = 600
-trades_live = create_live_table("trades", refreshing=True, history_seconds=HISTORY_SECONDS)
+trades_live = tds_table("trades", history_seconds=HISTORY_SECONDS)
 
 
 # =============================================================================

@@ -1,8 +1,8 @@
 """
 QuestDB reads over QWP (QuestDB's WebSocket wire protocol) as pyarrow tables.
 
-Used by qdb_backend (transport="qwp", the default) and qdb_feed. Compared with the
-Postgres-wire path (psycopg2), measured on a 1M-row table in the Deephaven container:
+Used by qdb.run_query and qdb_feed. Compared with the former Postgres-wire path,
+measured on a 1M-row table in the Deephaven container:
 
     64k-row page   PG + ROW_NUMBER  ~90-120 ms   QWP + LIMIT lo,hi  ~3-6 ms
     schema         information_schema ~2 ms      SELECT ... LIMIT 0  ~0.4 ms

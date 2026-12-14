@@ -80,34 +80,12 @@ public final class HistoryIndex {
      * committed after the counted transaction is pushed (rows with seq &lt;= f0 and ts &lt; w0 are then dropped as
      * counted); counting first would lose rows committed between the count and the subscribe.
      *
-     * <p>Implementations: the plugin's {@code HISTOGRAM} (pinned to its reader's seqTxn, {@link #fromPinnedBuckets});
-     * with a symbol filter the plugin needs {@code HISTOGRAM ... WHERE <sym> IN (...)}, until then an unpinned SQL
-     * count accepted by {@link #acceptUnpinned}.
+     * <p>Implementation: the plugin's {@code HISTOGRAM} (pinned to its reader's seqTxn, {@link #fromPinnedBuckets};
+     * with a symbol filter {@code HISTOGRAM ... WHERE <sym> IN (...)}).
      */
     @FunctionalInterface
     public interface Counter {
         Frozen count(long start, long w0) throws java.io.IOException, InterruptedException;
-    }
-
-    /**
-     * An unpinned count (an ordinary SQL query, which reads whatever is applied while it runs) taken while
-     * QuestDB's applied transaction moved from {@code before} to {@code after}: exact as of {@code after} when no
-     * transaction in (before, after] added a row inside [start, w0) that the subscription matches. That is known
-     * once the stream delivered everything up to {@code after} ({@code streamCaughtUp >= after}, from rows or
-     * PROGRESS markers) and none of the pushed rows inside [start, w0) has a seq in (before, after].
-     *
-     * @param seqsInRange seqs of pushed rows with start &lt;= ts &lt; w0 (any order), {@code n} of them
-     * @return the frozen history, or null: retry (not caught up yet, or a row landed in the counted range)
-     */
-    public static Frozen acceptUnpinned(Bounds counted, long before, long after, long streamCaughtUp,
-            long[] seqsInRange, int n) {
-        if (after < before) throw new IllegalArgumentException("applied txn went back: " + before + " > " + after);
-        if (before == after) return new Frozen(counted, after); // nothing moved: exact (as freezeHistory)
-        if (streamCaughtUp < after) return null;
-        for (int i = 0; i < n; i++) {
-            if (seqsInRange[i] > before && seqsInRange[i] <= after) return null;
-        }
-        return new Frozen(counted, after);
     }
 
     /**

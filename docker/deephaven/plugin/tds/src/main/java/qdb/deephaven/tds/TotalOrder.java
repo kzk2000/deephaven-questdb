@@ -6,7 +6,7 @@ import java.util.List;
 import java.util.function.IntBinaryOperator;
 
 /**
- * The total order of a table's rows (port of qdb_prefix.order_by / tie_order): timestamp, the DEDUP upsert keys,
+ * The total order of a table's rows (port of the former Python order_by / tie_order): timestamp, the DEDUP upsert keys,
  * every other scalar column, then array columns by their raw double bits. Rows equal in every column are
  * identical, so their relative order is irrelevant. Positional paging needs an order that is the same on the first
  * read (hot rows sorted here) and on every re-read (QuestDB's ORDER BY + {@link #refineTies}).

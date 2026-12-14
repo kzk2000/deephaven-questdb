@@ -54,7 +54,7 @@ How to work:
 - Prefer durable work: write or edit a notebook, then run it, so the user keeps it. Notebook paths
   are relative to the notebooks folder; shared/ holds the main dashboards and live views; shared/examples/ holds alternative demos.
   shared/lib/ holds the platform's read-only helper modules
-  (importable by name: qdb_java, qdb_hybrid, qdb, qdb_auth, ...). Every write keeps the
+  (importable by name: qdb_java, qdb, qdb_auth, ...). Every write keeps the
   previous content as a version. A notebook open in the IDE keeps its old text until reopened (and
   would save it back on close): tell the user to reopen files you changed.
 - Look before you build: questdb_tables lists what the user may read (with columns),
@@ -69,8 +69,8 @@ Platform APIs (in the server):
   capacity=None -> append-only, 0 -> blink. QuestDB already de-duplicates; updates of a key arrive
   as new rows (qdb_op=1): use .last_by(keys) for current values. symbols= filters in QuestDB.
 - A whole table of any size (history paged from QuestDB + pushed live tail):
-    from qdb_hybrid import create_hybrid_table
-    books = create_hybrid_table("orderbooks", history_seconds=900)
+    from qdb_java import tds_table
+    books = tds_table("orderbooks", history_seconds=900)
 - Static SQL into Deephaven: from qdb import run_query, to_table; t = to_table(run_query(sql))
 - QuestDB tables: trades (timestamp = receipt time, exchange, symbol, side, price, size, trade_id,
   notional_usd, ...), bbo (top of book: spot and perps, server timestamp + receipt_timestamp, columns bid/ask/bid_size/ask_size, kept 1 day), orderbooks (bids/asks double[][] = [[prices],[sizes]]; server timestamp, kept 1 h),

@@ -782,15 +782,6 @@ public final class TdsCoreTests {
         check(unique(v) && idx.lateRows() == 1, "late " + idx.lateRows());
     }
 
-    static void unpinned_count_accepted_only_when_nothing_landed_in_range() {
-        HistoryIndex.Bounds b = HistoryIndex.Bounds.EMPTY_AT_ZERO;
-        check(HistoryIndex.acceptUnpinned(b, 5, 5, -1, new long[0], 0).f() == 5, "still");
-        check(HistoryIndex.acceptUnpinned(b, 5, 9, 8, new long[0], 0) == null, "stream not caught up");
-        check(HistoryIndex.acceptUnpinned(b, 5, 9, 9, new long[] {3, 10}, 2).f() == 9, "rows outside (5, 9]");
-        check(HistoryIndex.acceptUnpinned(b, 5, 9, 12, new long[] {3, 7}, 2) == null, "a row in range at 7");
-        check(HistoryIndex.acceptUnpinned(b, 5, 9, 12, new long[] {7}, 0).f() == 9, "n = 0 ignores the array");
-    }
-
     /**
      * Symbol filter: QuestDB filters the stream, the history counts and the page queries alike, so the index and
      * its key store only ever see the subscribed symbol. Rows of other symbols (val 2 here) land in QuestDB

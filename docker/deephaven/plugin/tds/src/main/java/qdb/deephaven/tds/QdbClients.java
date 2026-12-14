@@ -186,7 +186,7 @@ final class QdbClients {
         return new Histogram(s, n, txn[0]);
     }
 
-    /** the plugin did not understand the statement (an older plugin: no HISTOGRAM WHERE / no PROGRESS) */
+    /** the plugin did not understand the statement (an older plugin: no HISTOGRAM WHERE / no PROGRESS, which QuestDbTds reports as a startup error) */
     static boolean isUnsupported(Throwable e) {
         for (Throwable t = e; t != null; t = t.getCause()) {
             String m = String.valueOf(t.getMessage());
@@ -195,16 +195,5 @@ final class QdbClients {
             }
         }
         return false;
-    }
-
-    /** (long, long) rows of a two-column query (bucket counts over SQL) */
-    long[][] pairs(String sql) throws IOException {
-        List<long[]> rows = new ArrayList<>();
-        query(sql, b -> {
-            for (int r = 0; r < b.getRowCount(); r++) {
-                rows.add(new long[]{b.getLongValue(0, r), b.getLongValue(1, r)});
-            }
-        });
-        return rows.toArray(new long[0][]);
     }
 }

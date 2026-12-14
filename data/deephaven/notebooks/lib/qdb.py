@@ -1,7 +1,7 @@
 """Static QuestDB snapshots as Deephaven tables: run_query, get_trades, get_candles, get_orderbooks.
 
-Live tables are in qdb_backend / qdb_java / qdb_feed. get_engine() serves only the transport="pg"
-path of qdb_backend; get_connection() only the transport="pg" path of run_query.
+Live tables are in qdb_java (push / Java TDS) and qdb_feed (polled queries). Static reads go over
+QWP only (qdb_qwp).
 """
 
 import threading
@@ -9,17 +9,11 @@ import threading
 import deephaven.arrow as dhpa
 import pyarrow as pa
 import pyarrow.compute as pc
-import qdb_auth
-
-# How run_query() reads QuestDB: "qwp" (Arrow over QuestDB's WebSocket protocol, the default;
-# see qdb_qwp.py) or "pg" (ConnectorX over the Postgres wire, the previous path). Override per
-# call (run_query(sql, transport="pg")) or globally by setting qdb.DEFAULT_TRANSPORT.
-DEFAULT_TRANSPORT = "qwp"
 
 
 def _deephaven_field(field):
     """Type Deephaven reads for an Arrow field: timestamp[us] -> timestamp[ns, tz=UTC] (Deephaven
-    needs nanoseconds with a timezone, as qdb_backend's live tables have), large_list -> list."""
+    needs nanoseconds with a timezone, as the live tables have), large_list -> list."""
     if pa.types.is_timestamp(field.type) and field.type.unit == "us":
         return pa.field(field.name, pa.timestamp("ns", tz="UTC"))
     if pa.types.is_large_list(field.type):
@@ -37,37 +31,6 @@ def to_table(arrow_table):
     return dhpa.to_table(pa.table(columns, schema=pa.schema(fields)))
 
 
-# Connection strings for QuestDB
-# ConnectorX uses 'redshift://' protocol, psycopg2/SQLAlchemy uses 'postgresql://'
-_CONNECTORX_STRING = f"redshift://admin:quest@{qdb_auth.host()}:8812/qdb"
-_POSTGRES_STRING = f"postgresql+psycopg2://admin:quest@{qdb_auth.host()}:8812/qdb"
-
-# Lazy-initialized SQLAlchemy engine (see get_engine)
-_engine = None
-
-
-def get_connection():
-    """
-    Returns the connection string for ConnectorX (the transport="pg" path of run_query).
-    """
-    return _CONNECTORX_STRING
-
-
-def get_engine():
-    """
-    Returns a SQLAlchemy engine (Postgres wire) for qdb_backend.py's transport="pg" source.
-    The default QWP transport does not use it.
-
-    Creates engine lazily on first call.
-    """
-    global _engine
-    if _engine is None:
-        from sqlalchemy import create_engine
-
-        _engine = create_engine(_POSTGRES_STRING, pool_pre_ping=True)
-    return _engine
-
-
 _reader = None
 _reader_lock = threading.Lock()
 
@@ -83,37 +46,16 @@ def _qwp_reader():
         return _reader
 
 
-def _query_arrow(query, transport):
-    if transport == "qwp":
-        # nanosecond timestamps, SYMBOLs decoded to strings, nested arrays typed double[][]
-        import qdb_qwp
-
-        table = _qwp_reader().page_sql(query)
-        hinted = qdb_qwp.with_deephaven_hints(table.schema)
-        return table.cast(hinted) if hinted != table.schema else table
-    if transport == "pg":
-        import connectorx as cx  # only needed for the Postgres-wire path
-
-        return cx.read_sql(get_connection(), query, return_type="arrow")
-    raise ValueError(f"transport must be 'qwp' or 'pg', got {transport!r}")
-
-
-def run_query(query, transport=None):
+def run_query(query):
     """
-    Execute a SQL query and return a Deephaven table.
-
-    Reads Arrow from QuestDB over QWP by default (transport="pg" uses ConnectorX over the
-    Postgres wire), then uses custom to_table() for proper timestamp conversion.
-
-    Args:
-        query: SQL query string
-        transport: "qwp" or "pg"; defaults to qdb.DEFAULT_TRANSPORT
-
-    Returns:
-        Deephaven table
+    Execute a SQL query over QWP and return a Deephaven table (nanosecond timestamps, SYMBOLs as
+    strings, nested arrays typed double[][]; to_table() converts the timestamps).
     """
-    arrow_table = _query_arrow(query, transport or DEFAULT_TRANSPORT)
-    return to_table(arrow_table)
+    import qdb_qwp
+
+    table = _qwp_reader().page_sql(query)
+    hinted = qdb_qwp.with_deephaven_hints(table.schema)
+    return to_table(table.cast(hinted) if hinted != table.schema else table)
 
 
 def get_trades(last_nticks=1000, verbose=False):

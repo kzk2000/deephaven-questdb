@@ -11,7 +11,7 @@ import java.util.Set;
 
 /**
  * Position index of one live QuestDB table for a Deephaven TableDataService (Java port of
- * {@code qdb_hybrid_core.LiveIndex}). No Deephaven or QuestDB types: rows are {@link RowBatch}es supplied by
+ * the former Python LiveIndex). No Deephaven or QuestDB types: rows are {@link RowBatch}es supplied by
  * the integration layer.
  *
  * <p>Positions 0..size-1 are a sequence of segments, never reordered, never shrunk:

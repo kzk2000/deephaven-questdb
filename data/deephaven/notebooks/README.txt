@@ -4,14 +4,13 @@ Run these from the Deephaven File Explorer:
   perps_dashboard.py                 Perpetuals liquidity dashboard
   ingest_dashboard.py                Feed health and ingestion dashboard
   trades_live_java.py                 Recent live trades, using Java push
-  orderbooks_live_via_questdb_wal.py   Live order books, using paged polling
+  orderbooks_live.py                  Live order books (Java TableDataService)
   trades_chart_live.py                Interactive TradingView charts
   crossarb_dashboard.py               Cross-exchange arbitrage board (edge, size, profit)
 
 examples/ contains static snapshots and alternative trade-table demos:
   trades_static.py, orderbooks_static.py, trades_chart_simple.py,
-  trades_live_hybrid.py,
-  trades_live_via_questdb_wal.py, portal_publish_demo.py (portal publishing demo).
+  trades_live_tds.py, portal_publish_demo.py (portal publishing demo).
 
 lib/ contains support modules, not runnable notebooks. Existing Python imports
 stay the same: import qdb; from qdb_java import push_table; etc.

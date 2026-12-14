@@ -105,7 +105,7 @@ final class FakeTable {
         }
     }
 
-    /** history counts in 10 tick buckets below w0, like qdb_prefix */
+    /** history counts in 10 tick buckets below w0, like the former Python prefix */
     HistoryIndex.Bounds history(long w0) {
         List<Long> b = new ArrayList<>(List.of(0L)), c = new ArrayList<>(List.of(0L));
         for (long hi = 10; ; hi += 10) {

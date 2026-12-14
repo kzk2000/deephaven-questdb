@@ -47,8 +47,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * Options ({@code Map}): history_seconds (600; negative = the whole table), settle_ms (0), hot_rows (200000),
  * page_size (65536), read_wait_ms (500, or 5000 with progress markers), pool (3), symbols (a collection or array of
  * values: {@code SUBSCRIBE ... WHERE <symbol_column> IN (...)}, the same filter on history counts, key load and
- * page queries), symbol_column ("symbol"), progress (true: {@code SUBSCRIBE ... PROGRESS}, falls back to none on
- * an older plugin), progress_ms (100), key_store (true; used only for tables with DEDUP keys),
+ * page queries), symbol_column ("symbol"), progress (true: {@code SUBSCRIBE ... PROGRESS}; an older plugin is a startup error), progress_ms (100), key_store (true; used only for tables with DEDUP keys),
  * key_horizon_seconds (21600), max_late_rows (1000000), safety_net (true), settle_cap_ms (2000),
  * safety_late_rows (100 per 10 s).
  *
@@ -64,6 +63,9 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
     private static final long SEC = 1_000_000_000L;
 
     private static final long HOUR = 3600 * SEC;
+    private static final String PLUGIN_TOO_OLD = "the QuestDB pub/sub plugin (qdb.pubsub) is too old: this Deephaven "
+            + "image needs the one built from docker/questdb/plugin with HISTOGRAM ... WHERE and SUBSCRIBE ... "
+            + "PROGRESS (rebuild and redeploy the questdb image together with the Deephaven image)";
 
     private final String host, tableName, key;
     private final int httpPort, pubsubPort;
@@ -72,13 +74,8 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
     private volatile boolean progress;
     private final long progressMs, keyHorizonNs, maxLateRows, settleCapNs, safetyLateRows;
     private final boolean useKeyStore, safetyNet;
-    private boolean historyPinned;
     private int opB = -1, seqB = -1; // qdb_op / qdb_seq_txn in the current connection's batches
-    // before install: what the unpinned (filtered) count needs to be accepted
-    private volatile long streamSeen = -1; // highest seq / marker txn received
-    private final Chunks.LongBuf preSeqs = new Chunks.LongBuf(); // seqs of pushed rows with start <= ts < w0
-    private long countLo = Long.MIN_VALUE, countHi = Long.MIN_VALUE;
-    private long preProgress = -1;
+    private long preProgress = -1; // before install: highest PROGRESS marker txn
     private final int pageSize;
     private final UpdateGraph updateGraph;
     private final QdbClients clients;
@@ -294,23 +291,15 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         long now = Clock.system().currentTimeNanos();
         long w0 = now - Math.floorMod(now, SEC) - SEC; // a settled second behind: nothing late straddles it
         long start = historySeconds < 0 ? 0 : w0 - historySeconds * SEC;
-        synchronized (lock) {
-            countLo = start;
-            countHi = w0;
-        }
         // 1. SUBSCRIBE (before anything is counted or loaded)
         stream = openStream("SUBSCRIBE " + tableName + " SINCE " + w0 + subscribeTail());
         try {
             stream.start(); // first batch (schema) seen
         } catch (IllegalStateException e) {
-            if (!progress || !QdbClients.isUnsupported(e)) {
-                throw e;
+            if (progress && QdbClients.isUnsupported(e)) {
+                throw new IOException(PLUGIN_TOO_OLD + " (the SUBSCRIBE ... PROGRESS statement was refused)", e);
             }
-            log.warn().append("questdb tds ").append(tableName).append(": the pub/sub plugin has no PROGRESS marker; ")
-                    .append("cold page reads on quiet or filtered tables wait up to read_wait_ms").endl();
-            progress = false;
-            stream = openStream("SUBSCRIBE " + tableName + " SINCE " + w0 + subscribeTail());
-            stream.start();
+            throw e;
         }
         // 2. history keys for late upserts (DEDUP tables), 3. history counts pinned to one txn
         KeyStore keys = null;
@@ -355,8 +344,6 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
                 index.push((ChunkBatch) p[0], now(), (Long) p[1]);
             }
             pre.clear();
-            preSeqs.n = 0;
-            preSeqs.a = new long[8];
             if (preProgress >= 0) {
                 index.noteProgress(preProgress);
             }
@@ -375,59 +362,22 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         }
         log.info().append("questdb tds ").append(tableName).append(where == null ? "" : " where " + where)
                 .append(": ").append(size).append(" history rows from ").append(start).append(" to ").append(w0)
-                .append(" at txn ").append(f0).append(historyPinned ? " (pinned)" : " (unpinned, accepted)")
+                .append(" at txn ").append(f0).append(" (pinned)")
                 .append(", progress ").append(progress ? "on" : "off").append(", key store ")
                 .append(keys == null ? "off" : keys.size() + " keys").endl();
     }
 
-    /** HISTOGRAM pinned to one seqTxn; with a symbol filter HISTOGRAM ... WHERE, else an accepted unpinned count */
+    /** HISTOGRAM pinned to one seqTxn (with a symbol filter: HISTOGRAM ... WHERE) */
     private HistoryIndex.Frozen countHistory(long start, long w0) throws IOException, InterruptedException {
-        if (where == null) {
-            QdbClients.Histogram h = clients.histogram(tableName, start, w0, SEC);
-            historyPinned = true;
-            return HistoryIndex.fromPinnedBuckets(start, w0, h.starts(), h.counts(), h.txn());
-        }
         try {
             QdbClients.Histogram h = clients.histogram(tableName, start, w0, SEC, where);
-            historyPinned = true;
             return HistoryIndex.fromPinnedBuckets(start, w0, h.starts(), h.counts(), h.txn());
         } catch (IOException e) {
-            if (!QdbClients.isUnsupported(e)) {
-                throw e;
+            if (where != null && QdbClients.isUnsupported(e)) {
+                throw new IOException(PLUGIN_TOO_OLD + " (HISTOGRAM ... WHERE was refused)", e);
             }
+            throw e;
         }
-        // plugin without HISTOGRAM WHERE: count over SQL, accept only what is provably exact
-        historyPinned = false;
-        String ts = quote(schema.tsColumn);
-        String sql = "SELECT cast(" + ts + " as long) / 1000000000L b, count() n FROM '" + tableName.replace("'", "''")
-                + "' WHERE " + ts + " >= cast(" + start + " as TIMESTAMP_NS) AND " + ts + " < cast(" + w0
-                + " as TIMESTAMP_NS) AND " + where + " GROUP BY b ORDER BY b";
-        for (int attempt = 0; attempt < 20; attempt++) {
-            long before = clients.appliedTxn(tableName);
-            long[][] rows = clients.pairs(sql);
-            long after = clients.appliedTxn(tableName);
-            long deadline = System.nanoTime() + 2 * SEC;
-            while (streamSeen < after && System.nanoTime() < deadline) {
-                Thread.sleep(1);
-            }
-            long[] starts = new long[rows.length], counts = new long[rows.length];
-            for (int i = 0; i < rows.length; i++) {
-                starts[i] = rows[i][0] * SEC;
-                counts[i] = rows[i][1];
-            }
-            HistoryIndex.Bounds bounds = HistoryIndex.fromBuckets(start, w0, starts, counts);
-            HistoryIndex.Frozen fr;
-            synchronized (lock) {
-                fr = HistoryIndex.acceptUnpinned(bounds, before, after, streamSeen, preSeqs.a, preSeqs.n);
-            }
-            if (fr != null) {
-                return fr;
-            }
-            Thread.sleep(50L * (attempt + 1));
-        }
-        throw new IOException("cannot count the filtered history of " + tableName + " exactly: rows kept landing in it"
-                + (progress ? "" : " or the stream never caught up (no PROGRESS marker)") + ". Needs the plugin's "
-                + "HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <w> WHERE <symbol col> IN (...) (pinned to one txn).");
     }
 
     /** keys of the history rows in [lo, w0) (after SUBSCRIBE, before HISTOGRAM: see the class comment) */
@@ -544,11 +494,7 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
                 cb = build(b, keep, kept);
             }
         }
-        long seen = mk[0];
         if (cb != null) {
-            for (int r = 0; r < cb.n; r++) {
-                seen = Math.max(seen, cb.seq[r]);
-            }
             rowsPushed.addAndGet(cb.n);
             batchesPushed.incrementAndGet();
         }
@@ -565,17 +511,9 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
                     } catch (IllegalStateException e) { // cap exceeded: no retry helps
                         throw new qdb.deephaven.common.FatalStreamException(e.getMessage());
                     }
-                    for (int r = 0; r < cb.n; r++) { // for an unpinned history count (acceptUnpinned)
-                        if (cb.ts[r] >= countLo && cb.ts[r] < countHi) {
-                            preSeqs.add(cb.seq[r]);
-                        }
-                    }
                 }
                 if (mk[0] > preProgress) {
                     preProgress = mk[0];
-                }
-                if (seen > streamSeen) {
-                    streamSeen = seen;
                 }
                 return;
             }
@@ -587,9 +525,6 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
                 index.noteProgress(mk[0]); // after the rows before it: T covers them
             }
             size = index.size();
-        }
-        if (seen > streamSeen) {
-            streamSeen = seen;
         }
         if (grew) {
             publish(size, first, recv);
@@ -904,7 +839,6 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         m.put("ms_since_last_batch", stream == null ? -1 : stream.millisSinceLastBatch());
         m.put("progress", progress);
         m.put("markers", markers.get());
-        m.put("history_pinned", historyPinned);
         m.put("rows_pushed", rowsPushed.get());
         m.put("batches", batchesPushed.get());
         m.put("cold_reads", coldReads.get());
@@ -942,8 +876,6 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         }
         synchronized (lock) { // a stream thread inside onPush holds it only briefly
             pre.clear();
-            preSeqs.n = 0;
-            preSeqs.a = new long[8];
         }
         clients.close();
     }

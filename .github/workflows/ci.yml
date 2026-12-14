@@ -61,9 +61,6 @@ jobs:
           python -m pytest -q
           docker/cryptofeed/tests/unit/test_crossarb_lib.py
           docker/cryptofeed/tests/unit/test_perps_dash_lib.py
-          docker/cryptofeed/tests/unit/test_hybrid_core.py
-          docker/cryptofeed/tests/unit/test_pagecache.py
-          docker/cryptofeed/tests/unit/test_prefix.py
           docker/cryptofeed/tests/unit/test_qdb_feed.py
           docker/cryptofeed/tests/unit/test_qwp_normalize.py
 
