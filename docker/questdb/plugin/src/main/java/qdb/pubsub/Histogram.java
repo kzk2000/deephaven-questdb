@@ -87,64 +87,99 @@ final class Histogram {
                 if (rows <= 0) {
                     continue;
                 }
+                // A COMPOSITE partition (10.3.0 merge-append) is several pieces over one set of column
+                // files: each piece is sorted and sits at its own file rows, and the pieces follow each
+                // other in timestamp order. A plain partition is one piece at file rows [0, rows).
+                final boolean composite = r.getTxFile().isPartitionComposite(p);
+                final io.questdb.cairo.PartitionGeometry g = composite ? r.getGeometry() : null;
+                // column tops are FILE rows: compare them with the file extent, not the live row count
+                final long extent = composite ? g.getLiveFileExtent(p) : rows;
                 MemoryCR ts = r.getColumn(TableReader.getPrimaryColumnIndex(r.getColumnBase(p), tsIndex));
                 MemoryCR sym = null;
                 long top = 0;
                 if (wanted != null) {
                     top = r.getColumnTop(r.getColumnBase(p), colIndex);
-                    if (top >= rows) {
+                    if (top >= extent) {
                         continue; // column added after every row of this partition: all NULL
                     }
                     sym = r.getColumn(TableReader.getPrimaryColumnIndex(r.getColumnBase(p), colIndex));
                 }
-                long i = lowerBound(ts, 0, rows, lo);
-                while (i < rows) {
-                    long t = ts.getLong(i << 3);
-                    if (t >= hi) {
-                        break;
-                    }
-                    long start = t - Math.floorMod(t, width);
-                    long next = Math.min(start + width, hi);
-                    long j = lowerBound(ts, i, rows, next);
-                    if (wanted == null) {
-                        h.add(start, j - i);
-                    } else {
-                        long from = Math.max(i, top);
-                        if (j > from) {
-                            if (Guards.rowCapExceeded(scanned, j - from, maxRows)) {
-                                throw new IllegalStateException("filtered HISTOGRAM would read more than " + maxRows
-                                        + " rows (pubsub.histogram.max.rows); narrow FROM/TO or use SQL");
-                            }
-                            scanned += j - from;
-                        }
-                        if (cancelled.getAsBoolean()) {
-                            throw new IllegalStateException("cancelled");
-                        }
-                        long c = 0;
-                        for (long x = from; x < j; x++) {
-                            int key = sym.getInt((x - top) << 2);
-                            if (key >= 0 && key < wanted.length && wanted[key]) {
-                                c++;
-                            }
-                        }
-                        if (c > 0) {
-                            h.add(start, c);
-                        }
-                    }
-                    i = j;
+                final int pieces = composite ? g.getPieceCount(p) : 1;
+                for (int k = 0; k < pieces; k++) {
+                    long a = composite ? g.getPieceRowOffset(p, k) : 0;
+                    long b = composite ? a + g.getPieceRowCount(p, k) : rows;
+                    scanned = h.countRun(ts, sym, top, wanted, a, b, lo, hi, width, scanned, maxRows, cancelled);
                 }
             }
         }
         return h;
     }
 
+    /**
+     * Counts one sorted run of file rows [a, b) into the buckets; returns the updated scan count.
+     * {@code top} is the filter column's column top (a file row): rows below it are NULL.
+     */
+    private long countRun(MemoryCR ts, MemoryCR sym, long top, boolean[] wanted, long a, long b,
+                          long lo, long hi, long width, long scanned, long maxRows,
+                          java.util.function.BooleanSupplier cancelled) {
+        long i = lowerBound(ts, a, b, lo);
+        while (i < b) {
+            long t = ts.getLong(i << 3);
+            if (t >= hi) {
+                break;
+            }
+            long start = t - Math.floorMod(t, width);
+            long next = Math.min(start + width, hi);
+            long j = lowerBound(ts, i, b, next);
+            if (wanted == null) {
+                add(start, j - i);
+            } else {
+                long from = Math.max(i, top);
+                if (j > from) {
+                    if (Guards.rowCapExceeded(scanned, j - from, maxRows)) {
+                        throw new IllegalStateException("filtered HISTOGRAM would read more than " + maxRows
+                                + " rows (pubsub.histogram.max.rows); narrow FROM/TO or use SQL");
+                    }
+                    scanned += j - from;
+                }
+                if (cancelled.getAsBoolean()) {
+                    throw new IllegalStateException("cancelled");
+                }
+                long c = 0;
+                for (long x = from; x < j; x++) {
+                    int key = sym.getInt((x - top) << 2);
+                    if (key >= 0 && key < wanted.length && wanted[key]) {
+                        c++;
+                    }
+                }
+                if (c > 0) {
+                    add(start, c);
+                }
+            }
+            i = j;
+        }
+        return scanned;
+    }
+
     private void add(long bucket, long n) {
+        // Runs arrive in timestamp order, so the bucket is the last one or a new one; a run that
+        // starts below the last bucket (overlapping pieces) is merged into its existing entry.
         int sz = buckets.size();
-        if (sz >= 2 && buckets.getQuick(sz - 2) == bucket) {
-            buckets.setQuick(sz - 1, buckets.getQuick(sz - 1) + n); // same bucket across partitions
+        int at = sz - 2;
+        while (at >= 0 && buckets.getQuick(at) > bucket) {
+            at -= 2;
+        }
+        if (at >= 0 && buckets.getQuick(at) == bucket) {
+            buckets.setQuick(at + 1, buckets.getQuick(at + 1) + n); // same bucket across partitions or pieces
         } else {
             buckets.add(bucket);
             buckets.add(n);
+            for (int x = buckets.size() - 2; x > at + 2; x -= 2) { // keep ascending order
+                buckets.setQuick(x, buckets.getQuick(x - 2));
+                buckets.setQuick(x + 1, buckets.getQuick(x - 1));
+            }
+            buckets.setQuick(at + 2, bucket);
+            buckets.setQuick(at + 3, n);
         }
         total += n;
     }
