@@ -62,6 +62,17 @@ def books_writer_env(settings):
     return env
 
 
+def per_worker_env(env=None):
+    """books_writer: per_worker: several processes stamp orderbooks / bbo from their own
+    clocks, so commits interleave out of order and readers (TDS settle, `LATEST ON`) that
+    assume commit-ordered stamps see late rows. Unless QUESTDB_SERVER_TS is set explicitly,
+    those two tables then use QuestDB's server stamp (commit order; trades never do)."""
+    env = os.environ if env is None else env
+    if not env.get("QUESTDB_SERVER_TS"):
+        env["QUESTDB_SERVER_TS"] = "1"
+    return env
+
+
 def init_tables():
     host = default_host()
     subprocess.run([sys.executable, "src/init_questdb_tables.py", host], check=False)
@@ -96,6 +107,8 @@ def main():
         ]
     else:
         os.environ.pop("BOOKS_SOCKET", None)
+        per_worker_env()
+        print(f"[supervisor] QUESTDB_SERVER_TS={os.environ['QUESTDB_SERVER_TS']}", flush=True)
     print(f"[supervisor] books_writer: {mode}", flush=True)
     children = (
         shared

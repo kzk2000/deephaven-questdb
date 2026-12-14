@@ -208,11 +208,11 @@ def liquidity_callback(
             if deep_books is not None and len(bid_prices) and len(ask_prices):
                 # what the venue's own book covers exactly, before aggregated levels are added
                 raw_reach = (float(bid_prices.min()), float(ask_prices.max()))
-                bid_prices, bid_sizes, ask_prices, ask_sizes = deep_books.extend(
+                # the metric is computed from these too: its receipt is the newest input's
+                # (taken with the books under one lock)
+                bid_prices, bid_sizes, ask_prices, ask_sizes, deep = deep_books.extend_with_receipt(
                     book.symbol, bid_prices, bid_sizes, ask_prices, ask_sizes
                 )
-                # the metric is computed from these too: its receipt is the newest input's
-                deep = deep_books.newest_receipt(book.symbol)
                 if deep is not None and receipt is not None:
                     receipt = max(receipt, deep)
             metrics = liquidity.compute_liquidity(

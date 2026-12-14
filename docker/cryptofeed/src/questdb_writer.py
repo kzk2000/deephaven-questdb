@@ -59,6 +59,30 @@ def _ns(seconds):
     return TimestampNanos(ns_int(seconds))
 
 
+def batch_too_large(exc):
+    """Classify an SDK exception from row(): None (not BatchTooLarge), "row" (this row alone
+    does not fit in a QWP frame; the rows buffered before it were kept or published) or
+    "discarded" (the rows buffered before it did not fit either and the SDK DROPPED them, e.g.
+    after the frame cap shrank on reconnect)."""
+    code = getattr(exc, "code", None)
+    if code is None or getattr(code, "name", str(code)).split(".")[-1] != "BatchTooLarge":
+        return None
+    return "discarded" if "discarded" in str(exc) else "row"
+
+
+def iso_to_ns(value):
+    """A timestamp from QuestDB's REST JSON ('2026-12-13T10:00:00.123456789Z', micro or nano
+    digits) -> epoch nanoseconds; None for None."""
+    if not value:
+        return None
+    import datetime
+
+    text = str(value).rstrip("Z")
+    base, _, frac = text.partition(".")
+    dt = datetime.datetime.fromisoformat(base).replace(tzinfo=datetime.timezone.utc)
+    return int(dt.timestamp()) * 1_000_000_000 + int((frac + "000000000")[:9])
+
+
 def _rejection_handler(counter):
     """Build a QWP error handler that holds only a counter, never the writer.
 
@@ -130,7 +154,9 @@ class QuestDBWriter:
                 at once (next loop iteration, so rows of one tick share a frame); otherwise a
                 flush is armed for last flush + interval. Under load that is the same one
                 flush per interval (same WAL commits/s), after a quiet gap the first row
-                skips the wait. Defaults to the QUESTDB_FLUSH_MODE environment variable.
+                skips the wait. Without a running event loop (sync callers) adaptive applies
+                the SDK's interval rule itself (see _arm_flush). Defaults to the
+                QUESTDB_FLUSH_MODE environment variable.
             verbose: Print initialization messages (default: True)
             http_port: HTTP port for SQL queries via REST (default: 9000)
             trades_table: Destination table for trades (default: 'trades')
@@ -144,7 +170,8 @@ class QuestDBWriter:
                 (whose DEDUP keys include the timestamp) can use the same logic. The client's
                 receipt time is kept in ``receipt_timestamp`` on all three tables. Only the
                 rows of ONE process are ordered: with several writers (books_writer: per_worker)
-                their clocks interleave and commits are out of order again.
+                their clocks interleave and commits are out of order again, so the supervisor
+                sets QUESTDB_SERVER_TS=1 in that mode unless it is set explicitly.
         """
         host = host or default_host()
         protocol = protocol or os.environ.get("QUESTDB_PROTOCOL") or DEFAULT_PROTOCOL
@@ -194,11 +221,14 @@ class QuestDBWriter:
         # producers the rows that are now in the sender
         self.after_flush = None
 
+        self._pending_since = None  # adaptive without a loop: when the buffer got its first row
+
         # Build configuration string for the SDK
         self.conf = f"{protocol}::addr={host}:{ilp_port};"
         if protocol in ("ws", "wss"):
             # adaptive drives the time-based flush itself: the SDK's interval would add flushes
-            # (the row-count trigger, 600 rows, stays as a safety valve)
+            # (the row-count trigger, 600 rows, stays as a safety valve). Outside an event loop
+            # (sync callers) _arm_flush applies the SDK's interval rule itself.
             if self.flush_mode == "adaptive":
                 self.conf += "auto_flush_interval=off;"
             else:
@@ -258,14 +288,27 @@ class QuestDBWriter:
         """Publish buffered rows within the flush interval even if no further row arrives.
 
         Called from the feed callbacks, i.e. on the event loop thread, so the SDK sender is
-        only ever touched from one thread. Outside a running loop (sync callers, tests) it is
-        a no-op and the SDK's own triggers apply.
+        only ever touched from one thread. Outside a running loop (sync callers such as
+        tests/utils/synthetic_feed.py and tests/conftest.py): in interval mode the SDK's own
+        interval applies; in adaptive mode (SDK interval off) the same rule is applied here,
+        i.e. the buffer is published when a row is appended and the buffer's first row is at
+        least one interval old (the last rows of a burst wait for the next row or an explicit
+        flush / close, as with the SDK interval).
         """
         if self._flush_armed or self.protocol not in ("ws", "wss"):
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
+            if self.flush_mode == "adaptive":
+                now = self._clock()
+                if self._pending_since is None:
+                    self._pending_since = now
+                elif now - self._pending_since >= self._flush_interval_s:
+                    try:
+                        self.flush()
+                    except Exception as e:
+                        print(f"Error flushing QuestDB writer: {e}")
             return
         self._flush_armed = True
         if self.flush_mode == "adaptive":
@@ -293,6 +336,7 @@ class QuestDBWriter:
     def _publish(self, wait=False):
         """Publish the buffer; on QWP also record the newest published frame sequence number
         (last_fsn: it covers this flush and whatever the SDK auto-flushed before it)."""
+        self._pending_since = None
         if self._db is None:
             self._sender.flush()
             return
@@ -300,6 +344,37 @@ class QuestDBWriter:
         fsn = self._sender.published_fsn()
         if fsn is not None:
             self.last_fsn = fsn
+
+    def buffered_rows(self):
+        """Rows in the SDK buffer (not yet published), None if the sender cannot tell."""
+        try:
+            return len(self._sender)
+        except Exception:
+            return None
+
+    def forget_trade(self, key):
+        """Drop (exchange, symbol, trade_id) from the replay guard: its row never reached the
+        spool or QuestDB (a discarded SDK buffer), so a resend of it must be written."""
+        self._seen_trades.pop(key, None)
+
+    def seed_stamp(self, tables):
+        """Start the stamp clock above the newest designated timestamp already stored in
+        `tables` (a host clock behind the previous writer's newest stamp would otherwise put
+        new rows below max(timestamp): late rows for readers, O3 commits). Returns that newest
+        stamp in ns (None if nothing was read). Best effort."""
+        newest = None
+        for t in tables:
+            try:
+                res = self.execute_sql(f"SELECT max(timestamp) FROM {t}") or {}
+                ns = iso_to_ns((res.get("dataset") or [[None]])[0][0])
+            except Exception as e:
+                print(f"Could not read max(timestamp) of {t}: {e}")
+                continue
+            if ns is not None and (newest is None or ns > newest):
+                newest = ns
+        if newest is not None and newest > self._last_stamp:
+            self._last_stamp = newest  # _stamp() gives at least newest + 1
+        return newest
 
     def acked_fsn(self):
         """Highest frame sequence number QuestDB has confirmed (committed to its WAL, or
@@ -353,6 +428,8 @@ class QuestDBWriter:
         lost connection; every row gets a fresh designated timestamp, so a replay would be a
         new row to the table's DEDUP and is recognised here by (exchange, symbol, id)."""
         if trade_id is None or trade_id == "":
+            # the shared writer's producers assign this id themselves (books_channel.encode_trade),
+            # so a resend of such a trade carries the same id and is recognised
             return f"rx-{self._time_ns()}-{next(self._synthetic_ids)}", None
         trade_id = str(trade_id)
         key = (exchange, symbol, trade_id)

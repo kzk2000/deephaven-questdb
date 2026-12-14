@@ -50,11 +50,12 @@ from src.ingest.books_channel import DEFAULT_SOCKET, FrameParser
 from src.ingest.stats import Stats
 
 try:
-    from src.questdb_writer import ns_int
+    from src.questdb_writer import batch_too_large, ns_int
 except ImportError:  # src/ on the path
-    from questdb_writer import ns_int
+    from questdb_writer import batch_too_large, ns_int
 
 _ACK = struct.Struct("<Q")
+_UNKEYED = object()  # a row appended without a guard key
 # orderbooks / bbo rows remembered for resend checks: a resend repeats at most the frames of
 # about one flush window, so this only has to cover seconds (~3 min at 500 rows/s)
 SEEN_BOOKS_CAPACITY = 100_000
@@ -63,26 +64,37 @@ SEED_BOOKS_SECONDS = 120
 
 
 class ResendGuard:
-    """Recent orderbooks / bbo rows by (kind, exchange, symbol, receipt ns), bounded, oldest
-    evicted. A row is added when it is appended to the sender; a frame flagged as a resend is
-    dropped when its key is here (it was stored before the producer lost its connection)."""
+    """Recent orderbooks / bbo / perps_liquidity rows by (kind, exchange, symbol, receipt ns),
+    bounded PER KIND (`capacity` each), oldest evicted. A row is added when it is appended to
+    the sender; a frame flagged as a resend is dropped when its key is here (it was stored before
+    the producer lost its connection). Per kind, so a busy table (orderbooks) never evicts the
+    newest keys of another (the seed loads the kinds one after the other)."""
 
     def __init__(self, capacity=None):
         self.capacity = int(capacity or os.environ.get("QUESTDB_SEEN_BOOKS") or SEEN_BOOKS_CAPACITY)
-        self._seen = collections.OrderedDict()
+        self._seen = {}  # kind -> OrderedDict of keys
         self.dropped = 0
 
     def __contains__(self, key):
-        return key in self._seen
+        seen = self._seen.get(key[0])
+        return seen is not None and key in seen
 
     def __len__(self):
-        return len(self._seen)
+        return sum(len(s) for s in self._seen.values())
 
     def add(self, key):
-        seen = self._seen
+        seen = self._seen.get(key[0])
+        if seen is None:
+            seen = self._seen[key[0]] = collections.OrderedDict()
         seen[key] = None
         if len(seen) > self.capacity:
             seen.popitem(last=False)
+
+    def discard(self, key):
+        """Forget a key (its row was discarded before it reached QuestDB)."""
+        seen = self._seen.get(key[0])
+        if seen is not None:
+            seen.pop(key, None)
 
     def seed(
         self,
@@ -93,7 +105,7 @@ class ResendGuard:
         """Load the rows of the last `seconds` before each table's newest row (oldest first).
         Returns the number of keys loaded; a failure only means a resend may be stored twice."""
         seconds = int(seconds or SEED_BOOKS_SECONDS)
-        rows = []
+        n = 0
         for kind, table in tables:
             res = execute_sql(f"SELECT max(timestamp) FROM {table}") or {}
             newest = (res.get("dataset") or [[None]])[0][0]
@@ -107,62 +119,132 @@ class ResendGuard:
             got = (res or {}).get("dataset")
             if got is None:
                 print(f"[books-writer] could not seed {table} keys: {res}", flush=True)
-            rows += [(kind, r[0], r[1], r[2]) for r in reversed(got or [])]
-        for key in rows:
-            self.add(key)
-        return len(rows)
+            for r in reversed(got or []):
+                self.add((kind, r[0], r[1], r[2]))
+                n += 1
+        return n
 
 
 class AckHub:
-    """The open connections; `ack_all` runs after every flush of the QuestDB sender.
+    """The open connections; `ack_all` runs after every successful flush of the QuestDB sender.
 
     spool mode (default, `writer` None or writer.spooled): the flushed frames are in the
     sender's on-disk spool, so they are acknowledged at once. Without a spool they are
     acknowledged once QuestDB confirmed the flush's frame (writer.last_fsn <= acked_fsn),
-    polled every `poll_s` while some are pending."""
+    polled while some are pending: every `poll_s` (2 ms), backing off to `max_poll_s` (100 ms)
+    while nothing is confirmed (an outage). Pending entries are coalesced per FSN and bounded
+    (`MAX_PENDING`: the oldest two merge, which only delays an ack, never advances one).
 
-    def __init__(self, writer=None, poll_s=0.002):
+    Also keeps what poison detection and a discarded SDK buffer need: `failures` (bounded LRU of
+    frame signature -> failed writes), `ok_since_failure` (some row() succeeded since the last
+    failure) and `unflushed` (the rows appended since the last good flush, with the sink and the
+    guard key of each)."""
+
+    MAX_PENDING = 256
+    MAX_FAILURES = 1024
+
+    def __init__(self, writer=None, poll_s=0.002, max_poll_s=0.1):
         self.sinks = set()
-        self.failures = {}  # frame signature -> consecutive failed writes
+        self.failures = collections.OrderedDict()  # frame signature -> failed writes (LRU)
+        self.ok_since_failure = True
+        self.unflushed = []  # (sink, kind, key) of rows appended since the last good flush
         self.guard = ResendGuard()
         self.writer = writer
         self.confirm = writer is not None and not getattr(writer, "spooled", True)
         self.poll_s = poll_s
-        self._pending = collections.deque()  # (fsn, [(sink, applied)])
+        self.max_poll_s = max_poll_s
+        self._delay = poll_s
+        self._pending = collections.deque()  # (fsn, {sink: applied})
         self._armed = False
 
     def ack_all(self):
+        self.unflushed.clear()  # flushed: in the spool, or published and awaiting confirmation
         if not self.confirm:
             for s in list(self.sinks):
                 s.ack()
             return
-        snap = [(s, s.applied) for s in self.sinks if s.applied != s.acked]
+        snap = {s: s.applied for s in self.sinks if s.applied != s.acked}
         if not snap:
             return
         fsn = self.writer.last_fsn
         if fsn is None:  # nothing was published (every frame skipped): nothing to wait for
-            for s, n in snap:
+            for s, n in snap.items():
                 s.ack(n)
             return
-        self._pending.append((fsn, snap))
-        self._poll()
+        if not self._pending:
+            self._delay = self.poll_s  # a new wait starts fast
+        if self._pending and self._pending[-1][0] == fsn:
+            self._pending[-1][1].update(snap)  # same frame: one entry, newest counts
+        else:
+            self._pending.append((fsn, snap))
+        if len(self._pending) > self.MAX_PENDING:
+            _, older = self._pending.popleft()
+            newer = self._pending[0][1]
+            for s, n in older.items():
+                newer[s] = max(n, newer.get(s, 0))
+        self._check()
+        self._arm()
 
-    def _poll(self):
-        self._armed = False
+    def _check(self):
+        """Acknowledge every pending entry QuestDB has confirmed; True if any was."""
         try:
             acked = self.writer.acked_fsn()
         except Exception as e:
             print(f"[books-writer] acked_fsn failed: {e}", flush=True)
             acked = None
+        progressed = False
         while self._pending and acked is not None and acked >= self._pending[0][0]:
-            for s, n in self._pending.popleft()[1]:
+            for s, n in self._pending.popleft()[1].items():
                 s.ack(n)
+            progressed = True
+        return progressed
+
+    def _arm(self):
         if self._pending and not self._armed:
             try:
-                asyncio.get_running_loop().call_later(self.poll_s, self._poll)
+                asyncio.get_running_loop().call_later(self._delay, self._poll)
                 self._armed = True
             except RuntimeError:  # no loop (tests, shutdown): the next flush polls again
                 pass
+
+    def _poll(self):
+        self._armed = False
+        if self._check():
+            self._delay = self.poll_s
+        else:
+            self._delay = min(self._delay * 2, self.max_poll_s)
+        self._arm()
+
+    def note_failure(self, sig):
+        """Count a failed write of the frame `sig` toward poison, but only when the sender
+        wrote some row since the previous failure: a sender that fails on every row (spool
+        full, closed, ...) says nothing about this frame. Returns the frame's count."""
+        if not self.ok_since_failure:
+            return self.failures.get(sig, 0)
+        self.ok_since_failure = False
+        n = self.failures.pop(sig, 0) + 1
+        self.failures[sig] = n
+        while len(self.failures) > self.MAX_FAILURES:
+            self.failures.popitem(last=False)
+        return n
+
+    def discard_unflushed(self, writer):
+        """The SDK discarded its buffer (BatchTooLarge): none of the rows appended since the
+        last good flush reached the spool or QuestDB. Forget their guard keys (so their resends
+        are written) and drop the connections that sent them WITHOUT acknowledging, so every
+        producer resends its unacknowledged frames. Returns the number of rows."""
+        rows = self.unflushed
+        self.unflushed = []
+        sinks = set()
+        for sink, kind, key in rows:
+            sinks.add(sink)
+            if kind == "trade":
+                writer.forget_trade(key)
+            else:
+                self.guard.discard(key)
+        for sink in sinks:
+            sink.abort()
+        return len(rows)
 
 
 class Sink(asyncio.Protocol):
@@ -177,6 +259,7 @@ class Sink(asyncio.Protocol):
         self.transport = None
         self.applied = 0  # frames handled on this connection (the producer's numbering)
         self.acked = 0
+        self.aborted = False  # never acknowledge again (rows of it were discarded)
 
     def connection_made(self, transport):
         self.transport = transport
@@ -188,10 +271,21 @@ class Sink(asyncio.Protocol):
 
     def ack(self, count=None):
         """Tell the producer how many frames are durable (default: every frame applied)."""
+        if self.aborted:
+            return
         count = self.applied if count is None else count
         if count > self.acked and self.transport is not None:
             self.transport.write(_ACK.pack(count))
             self.acked = count
+
+    def abort(self):
+        """Close without a further ack: the producer resends everything unacknowledged."""
+        if self.aborted:
+            return
+        self.aborted = True
+        self.hub.sinks.discard(self)
+        if self.transport is not None:
+            self.transport.close()
 
     def _stat(self, kind):
         return {
@@ -202,6 +296,8 @@ class Sink(asyncio.Protocol):
         }[kind]
 
     def data_received(self, data):
+        if self.aborted:
+            return
         frames, err = self.parser.feed_partial(data)
         failed = False
         for kind, f in frames:
@@ -211,7 +307,7 @@ class Sink(asyncio.Protocol):
                 self.books.skipped += 1
                 continue
             try:
-                self._apply(kind, f)
+                key = self._apply(kind, f)
             except (ValueError, TypeError, KeyError) as e:
                 # this row can never be written (bad value): skip it, do not resend it forever
                 self.applied += 1
@@ -219,13 +315,30 @@ class Sink(asyncio.Protocol):
                 self._stat(kind).skipped += 1
                 continue
             except Exception as e:
-                # the sender failed: this frame is NOT acknowledged. Close the connection after
-                # acknowledging the frames before it; the producer resends from this one (the
-                # frames after it in this chunk were not applied either)
-                # A frame that keeps failing (3 times, across reconnects) is a poison row:
-                # skipped, so it cannot loop forever.
+                if batch_too_large(e) == "row":  # this row alone does not fit in a frame
+                    self.applied += 1
+                    print(f"[books-writer] row skipped (too large): {e}", flush=True)
+                    self._stat(kind).skipped += 1
+                    continue
+                if batch_too_large(e) == "discarded":
+                    # the SDK dropped the rows buffered before this one: not in the spool, not
+                    # in QuestDB. No connection that contributed is acknowledged; all resend
+                    n = self.hub.discard_unflushed(self.writer)
+                    print(
+                        f"[books-writer] sender discarded {n} buffered rows ({e}); "
+                        "their connections close unacknowledged and resend",
+                        flush=True,
+                    )
+                    self.abort()
+                    return
+                # the sender failed: this frame is NOT acknowledged. Close the connection; the
+                # frames before it are acknowledged by the flush below (after_flush), the
+                # producer resends from this one (the frames after it in this chunk were not
+                # applied either). A frame that keeps failing while the sender writes other
+                # rows (3 times, across reconnects) is a poison row: skipped, so it cannot loop
+                # forever. A sender failing on every row never makes a frame poison.
                 sig = (kind, f.get("exchange"), f.get("symbol"), f.get("receipt"))
-                n = self.hub.failures[sig] = self.hub.failures.get(sig, 0) + 1
+                n = self.hub.note_failure(sig)
                 if n >= 3:
                     self.hub.failures.pop(sig, None)
                     self.applied += 1
@@ -236,9 +349,13 @@ class Sink(asyncio.Protocol):
                 failed = True
                 break
             self.applied += 1
+            if key is not None:
+                self._track(kind, key)
         if err is not None or failed:
-            # the frames before the broken one were applied: flush and ack them first, so the
-            # producer does not send them again, then drop the connection
+            # the frames before the broken one were applied: flush them, so the producer does
+            # not send them again, then drop the connection. Only a flush that succeeded
+            # acknowledges (after_flush -> hub.ack_all); if it raised, the rows may still be
+            # only in the SDK buffer, so nothing is acknowledged and the producer resends
             if err is not None:
                 print(f"[books-writer] bad stream, closing connection: {err}", flush=True)
             flush = getattr(self.writer, "flush", None)
@@ -246,13 +363,27 @@ class Sink(asyncio.Protocol):
                 try:
                     flush()
                 except Exception as e:
-                    print(f"[books-writer] flush failed: {e}", flush=True)
-            if not self.hub.confirm:  # no spool: only a QuestDB confirmation acknowledges
-                self.ack()
+                    print(f"[books-writer] flush failed, nothing acknowledged: {e}", flush=True)
             if self.transport is not None:
                 self.transport.close()
 
+    def _track(self, kind, key):
+        """Remember a row appended to the sender until the next good flush (a discarded SDK
+        buffer must forget its guard key). Rows the SDK published on its own (its row-count or
+        byte trigger inside row()) are no longer buffered: trimmed by the buffer's row count."""
+        hub = self.hub
+        hub.ok_since_failure = True
+        if key is _UNKEYED:
+            return
+        hub.unflushed.append((self, kind, key))
+        buffered = getattr(self.writer, "buffered_rows", None)
+        n = buffered() if buffered is not None else None
+        if n is not None and n < len(hub.unflushed):
+            del hub.unflushed[: len(hub.unflushed) - n]
+
     def _apply(self, kind, f):
+        """Append one row. Returns its guard key when a row was appended (_UNKEYED for a row
+        without one), None when nothing was (a replay or a resend dropped by a guard)."""
         w = self.writer
         st = self._stat(kind)
         st.msgs += 1
@@ -264,40 +395,46 @@ class Sink(asyncio.Protocol):
                 f["exchange_ts"], f["receipt"], f["size_native"], f["contract_size"],
                 f["notional_usd"], f["size_unit"], f["contract_type"],
             )  # fmt: skip
-        else:
-            guard = self.hub.guard
-            key = (kind, f["exchange"], f["symbol"], ns_int(f["receipt"]))
-            if f.get("resend") and key in guard:  # stored before the connection was lost
-                guard.dropped += 1
+            if ok is False:
                 st.skipped += 1
-                return
-            if kind == "liquidity":
-                ok = w.write_liquidity_row(
-                    "perps_liquidity",
-                    {
-                        "exchange": f["exchange"],
-                        "symbol": f["symbol"],
-                        "contract_type": f["contract_type"],
-                    },
-                    f["columns"],
-                    f["exchange_ts"],
-                    f["receipt"],
-                )
-            elif kind == "book":
-                ok = w.write_orderbook_arrays(
-                    f["exchange"], f["symbol"], f["bids"], f["asks"], f["receipt"],
-                    f["exchange_ts"],
-                )  # fmt: skip
-            else:
-                ok = w.write_bbo(
-                    f["exchange"], f["symbol"], f["bid"], f["bid_size"], f["ask"], f["ask_size"],
-                    f["exchange_ts"], f["receipt"],
-                )  # fmt: skip
-            guard.add(key)
+                return None
+            st.rows += 1
+            tid = f["trade_id"]
+            return (f["exchange"], f["symbol"], str(tid)) if tid else _UNKEYED
+        guard = self.hub.guard
+        key = (kind, f["exchange"], f["symbol"], ns_int(f["receipt"]))
+        if f.get("resend") and key in guard:  # stored before the connection was lost
+            guard.dropped += 1
+            st.skipped += 1
+            return None
+        if kind == "liquidity":
+            ok = w.write_liquidity_row(
+                "perps_liquidity",
+                {
+                    "exchange": f["exchange"],
+                    "symbol": f["symbol"],
+                    "contract_type": f["contract_type"],
+                },
+                f["columns"],
+                f["exchange_ts"],
+                f["receipt"],
+            )
+        elif kind == "book":
+            ok = w.write_orderbook_arrays(
+                f["exchange"], f["symbol"], f["bids"], f["asks"], f["receipt"],
+                f["exchange_ts"],
+            )  # fmt: skip
+        else:
+            ok = w.write_bbo(
+                f["exchange"], f["symbol"], f["bid"], f["bid_size"], f["ask"], f["ask_size"],
+                f["exchange_ts"], f["receipt"],
+            )  # fmt: skip
+        guard.add(key)
         if ok is False:
             st.skipped += 1
         else:
             st.rows += 1
+        return key
 
 
 async def amain(path):
@@ -319,6 +456,7 @@ async def amain(path):
     # half-created socket, and a stale file from a killed predecessor is replaced
     server = await loop.create_unix_server(lambda: Sink(writer, stats, hub), path=tmp, backlog=128)
     os.replace(tmp, path)
+    ino = os.stat(path).st_ino  # ours; a newer writer may replace it before we exit
     print(f"[{name}] listening on {path}", flush=True)
     stop = asyncio.Event()
     for sig in ("SIGTERM", "SIGINT"):
@@ -332,15 +470,22 @@ async def amain(path):
         # stop accepting, then read what the producers still send until they close (they
         # were stopped first and close on exit); the flush below publishes all of it
         server.close()
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+        unlink_if_ours(path, ino)
         await drain(hub, float(os.environ.get("BOOKS_DRAIN_SECONDS", 8)), name)
         for t in bg:
             t.cancel()
         writer.close()
         print(f"[{name}] stopped", flush=True)
+
+
+def unlink_if_ours(path, ino):
+    """Remove the socket file only if it is still the one this writer bound (same inode): a
+    newer writer that already replaced it keeps its socket."""
+    try:
+        if os.stat(path).st_ino == ino:
+            os.unlink(path)
+    except OSError:
+        pass
 
 
 def prepare(writer, hub, name="books-writer", wait_s=None, tables=None):
@@ -356,6 +501,9 @@ def prepare(writer, hub, name="books-writer", wait_s=None, tables=None):
         print(f"[{name}] WARNING: spool not confirmed after {wait_s:.0f} s", flush=True)
     if not wait_wal_applied(writer.execute_sql, tables, wait_s):
         print(f"[{name}] WARNING: WAL of {tables} not applied after {wait_s:.0f} s", flush=True)
+    # the clock starts above every stamp already stored (a host clock behind the previous
+    # writer's newest stamp would otherwise put new rows below max(timestamp): late, O3)
+    newest = writer.seed_stamp(tables)
     # the only replay guard of trades: every exchange, before the first frame is stamped
     n_trades = writer.seed_seen_trades()
     n_books = hub.guard.seed(
@@ -368,7 +516,8 @@ def prepare(writer, hub, name="books-writer", wait_s=None, tables=None):
     )
     print(
         f"[{name}] ready in {time.monotonic() - t0:.2f} s: spool confirmed, WAL applied, "
-        f"seeded {n_trades} trade ids and {n_books} orderbooks/bbo/liquidity keys",
+        f"seeded {n_trades} trade ids and {n_books} orderbooks/bbo/liquidity keys, "
+        f"stamps start above {newest}",
         flush=True,
     )
 

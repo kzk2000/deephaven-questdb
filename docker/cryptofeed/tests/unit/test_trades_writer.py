@@ -55,7 +55,7 @@ class Codec(unittest.TestCase):
 
     def test_trade_without_optionals(self):
         _, f = decode(memoryview(encode_trade("K", "B-U", "sell", 1.0, 2.0, None, None, 3.0))[4:])
-        self.assertIsNone(f["trade_id"])
+        self.assertTrue(f["trade_id"].startswith("rx-3000000000-"))  # the producer's id
         self.assertIsNone(f["exchange_ts"])
         self.assertIsNone(f["size_native"])
         self.assertIsNone(f["size_unit"])
@@ -123,12 +123,22 @@ class WriterSide(unittest.TestCase):
         self.assertEqual(ids, ["a", "b", "b", "c"])  # b: failed once, then written
 
     def test_a_poison_row_is_skipped_after_three_failures(self):
-        self.row.side_effect = RuntimeError("never works")
+        """The sender keeps writing other producers' rows, only this frame fails."""
+        good = iter(range(100))
+
+        def row(table, symbols, columns, at):
+            if columns["trade_id"] == "p":
+                raise RuntimeError("this row never works")
+
+        self.row.side_effect = row
+        other = Sink(self.w, Stats("o", "all", 0, self.w), self.hub)
+        other.connection_made(NS(write=lambda b: None, close=lambda: None))
         for _ in range(2):
             s = Sink(self.w, Stats("t", "all", 0, self.w), self.hub)
             s.connection_made(NS(write=lambda b: None, close=lambda: None))
             s.data_received(self.trade("p"))
             self.assertEqual(s.applied, 0)
+            other.data_received(self.trade(f"g{next(good)}"))  # the sender works
         s = Sink(self.w, Stats("t", "all", 0, self.w), self.hub)
         s.connection_made(NS(write=lambda b: None, close=lambda: None))
         s.data_received(self.trade("p"))

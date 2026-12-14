@@ -133,9 +133,10 @@ class Guard(unittest.TestCase):
 
     def test_capacity_evicts_the_oldest(self):
         g = ResendGuard(capacity=2)
-        for k in ("a", "b", "c"):
+        a, b, c = (("book", k) for k in "abc")
+        for k in (a, b, c):
             g.add(k)
-        self.assertEqual((len(g), "a" in g, "c" in g), (2, False, True))
+        self.assertEqual((len(g), a in g, c in g), (2, False, True))
 
     def test_seed_reads_the_window_before_each_tables_newest_row(self):
         queries = []
@@ -150,7 +151,7 @@ class Guard(unittest.TestCase):
         n = g.seed(sql, (("book", "orderbooks"),), seconds=60)
         self.assertEqual(n, 2)
         self.assertIn(("book", "K", "S", 2), g)
-        self.assertEqual(list(g._seen)[-1], ("book", "K", "S", 3))  # newest evicted last
+        self.assertEqual(list(g._seen["book"])[-1], ("book", "K", "S", 3))  # newest evicted last
         self.assertIn(
             "dateadd('s', -60, '2026-12-13T10:00:00.000000000Z'::timestamp_ns)", queries[1]
         )

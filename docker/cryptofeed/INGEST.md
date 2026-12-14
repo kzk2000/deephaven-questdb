@@ -91,27 +91,59 @@ feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: bin
       (oldest dropped, `ingest_stats.discarded`, logged; frames the writer already has but did
       not ack yet are released first and counted too, so the number can over-count) and rows
       unacknowledged when a producer's shutdown deadline passes (counted).
-    - Trades without a venue id get a unique `rx-` id, so a resend of one is not recognised
-      (none of the configured venues sends trades without ids).
+    - Trades without a venue id get a unique `rx-<receipt ns>-<pid>-<n>` id from the producer
+      (`encode_trade`), so the frame and any resend of it carry the same id and the trade-id
+      guard recognises the resend (none of the configured venues sends trades without ids).
+    - A failed flush acknowledges nothing (only `after_flush` of a successful flush does), so
+      rows still in the SDK buffer are never acknowledged. If the SDK discards its buffer
+      (`BatchTooLarge` "... rows were discarded", e.g. the frame cap shrank on reconnect), the
+      writer forgets the guard keys of every row appended since the last good flush and closes
+      the connections that sent them without an ack: their producers resend and the rows are
+      written again. A row too large for a frame on its own is skipped (counted).
+    - The stamp clock starts above the newest designated timestamp of the four tables
+      (`QuestDBWriter.seed_stamp` in `prepare`), so a host clock behind the previous writer's
+      newest stamp cannot put new rows below `max(timestamp)`.
+    - Server rejections: QuestDB answers per QWP frame (the SDK's `SenderError` carries
+      `from_fsn`..`to_fsn`), and one frame is one writer flush, i.e. rows of EVERY producer and
+      of all four tables. A retriable rejection is replayed by the SDK (nothing lost). A
+      terminal / drop-and-continue rejection completes the frame (`acked_fsn` moves past it)
+      and its rows are not stored, including other producers' rows the writer has already
+      acknowledged (spool mode acks at the flush; no-spool mode at `acked_fsn`, which also
+      advances on such a rejection). Rows are type-checked by the SDK in `row()` (those errors
+      are skipped per row), so a server rejection means a schema / permission / table state
+      problem that hits every frame of that table, not one bad producer row; it is counted in
+      `writer.rejections` / `ingest_stats` and logged. Not verified against a real QuestDB:
+      whether QuestDB applies the other tables of a rejected frame (needs a disposable test).
     - Measured send path unchanged (`send_book` p50 ~11 us; frame -> writer 1.1 ms).
   - Graceful stop: the supervisor stops the producers first (they send, wait for the acks up to
     2 s and close their side), then gives the books writer its own 10 s: it stops accepting, reads
     every connection to EOF (`BOOKS_DRAIN_SECONDS`, default 8), flushes and exits (compose
     `stop_grace_period: 30s`). Perps reprobe restarts go through SIGTERM too, not `os._exit`.
+  - Deploy note: with this writer the designated `timestamp` of `perps_liquidity` changes meaning
+    at deploy, from the venue's book time to the writer stamp (venue time is now
+    `exchange_timestamp`, receipt `receipt_timestamp`); rows before and after the deploy differ.
   - The writer takes `flush_ms` and `stats_seconds` from `feeds.yaml` `defaults` like the workers
     (the supervisor passes them as `QUESTDB_AUTO_FLUSH_MS` / `STATS_SECONDS`).
   - A frame whose body does not decode is skipped (counted, acknowledged); a broken length closes
     the connection after the earlier frames were applied, flushed and acknowledged. A row the
     sender rejects with ValueError/TypeError/KeyError is skipped and acknowledged; any other write
     exception is NOT acknowledged: the connection closes after the earlier frames are flushed and
-    acked, the producer resends from that frame, and a frame failing 3 times is skipped (poison).
+    acked, the producer resends from that frame, and a frame failing 3 times is skipped (poison),
+    counted only when the sender wrote some other row since the previous failure (a sender that
+    fails on every row, e.g. a full or closed spool, never makes a frame poison; the failure
+    table is a bounded LRU of 1,024 frames). Without a spool, pending acks are coalesced per
+    QWP frame (at most 256 entries) and polled every 2 ms, backing off to 100 ms while QuestDB
+    confirms nothing.
   - The writer reports as worker `<host>-books`, channels `trades`, `orderbooks` and `bbo` (rows/s,
     loop lag, rejections; `skipped` on trades = replays dropped). Producers still count `rows` for
     what they hand over. `QUESTDB_SERVER_TS=1` (opt-in server stamps for orderbooks/bbo) is read by
     the writer; trades never use it.
   - `per_worker` is the fallback (each process writes its own trades, books and bbo and keeps its own
-    replay guard); each process stamps its own rows from its own clock, so timestamps are ordered
-    only per process and commits from several processes are out of order again; switching is a restart.
+    replay guard); each process stamps its trades from its own clock, so trade timestamps are
+    ordered only per process and commits from several processes are out of order again. For
+    `orderbooks` / `bbo` the supervisor therefore exports `QUESTDB_SERVER_TS=1` in this mode
+    (server stamps: commit order, what readers such as the TDS settle assume) unless
+    `QUESTDB_SERVER_TS` is set explicitly; switching is a restart.
   - Measured on the live stack (10 min each, 173 orderbooks rows/s, 57 bbo rows/s, same rows per
     exchange in both modes): orderbooks commits/s 62.4 -> 18.4 (2.8 -> 9.3 rows/commit), QuestDB CPU
     4.64 -> 3.50 cores, receipt -> pushed p50/p90/p99 44/60/92 -> 34/55/80 ms (a 5-min repeat of

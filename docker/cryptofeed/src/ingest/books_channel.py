@@ -18,7 +18,7 @@ Wire format (Unix stream socket, little endian), one frame per row:
     trade (3): f64 receipt, f64 exchange_ts (NaN = none), f64 price, f64 size, f64 size_native,
               f64 contract_size, f64 notional_usd (NaN = none for the last three), u16 lengths of
               exchange, symbol, side, trade_id, size_unit, contract_type, then those six strings
-              (an empty trade_id = the venue gave none)
+              (a trade the venue gave no id gets an `rx-` id from the producer, encode_trade)
 
     liquidity (4): f64 receipt, f64 exchange_ts (NaN = none), u16 lengths of exchange, symbol,
               contract_type, u16 n, those three strings, then n f64 values in the order of
@@ -52,6 +52,7 @@ unflushed buffer. Rows keep their own receipt time; the designated timestamp is 
 import asyncio
 import collections
 import errno
+import itertools
 import math
 import os
 import socket
@@ -81,6 +82,9 @@ _TRADE = struct.Struct("<dddddddHHHHHH")
 _LIQ = struct.Struct("<ddHHHH")
 MAX_FRAME = 8 * 1024 * 1024
 DEFAULT_SOCKET = "/tmp/qdb-books.sock"
+
+
+_RX_IDS = itertools.count(1)
 
 
 def _none_nan(v):
@@ -154,7 +158,12 @@ def encode_trade(
     size_unit=None,
     contract_type=None,
 ):
-    """One trades row (same arguments as QuestDBWriter.write_trade_row)."""
+    """One trades row (same arguments as QuestDBWriter.write_trade_row). A trade without a
+    venue id gets its unique `rx-<receipt ns>-<pid>-<n>` id HERE, at the producer, so the frame
+    (and a resend of it after a lost connection) always carries the same id and the writer's
+    trade-id guard recognises the resend."""
+    if trade_id is None or trade_id == "":
+        trade_id = f"rx-{int(float(receipt) * 1_000_000_000)}-{os.getpid()}-{next(_RX_IDS)}"
     parts = [
         str(x or "").encode() for x in (exchange, symbol, side, trade_id, size_unit, contract_type)
     ]
