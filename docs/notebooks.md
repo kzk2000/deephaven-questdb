@@ -99,7 +99,11 @@ per-venue latest quote is `agg sorted_last` on it (merging the `orderbooks` and 
   tab), after waiting for the update graph's shared lock, and re-rendered once per table, so a sample cost several
   renders and whole-document patches per tab (the browser rebuilds the whole element tree per patch). Measured
   before (e2e, loaded host): KPI sample -> tile in the browser p50 1061 / p90 1742 ms. Measure with
-  `docker/e2e/crossarb_tile_latency.py --url <deephaven>` (read-only, Playwright + Chrome).
+  `docker/e2e/crossarb_tile_latency.py --url <deephaven>` (read-only, Playwright + Chrome). The history chart
+  then dominated: at 2 Hz with plotly's WebGL lines (the default above a row count) the browser's main thread was
+  busy (long tasks p90 250-320 ms) and each patch waited for it. Now 1 Hz (`CA_HIST_SAMPLE`, ring 18,000 rows =
+  6 min) and `render_mode="svg"`: receipt -> tile p50 / p90 0.78-1.15 / 1.04-1.65 s -> 0.34 / 0.50 s, long tasks
+  p90 86 ms (e2e, Deephaven capped at 2 CPUs, 120 s each, final release check 2026-12-14).
 - `ca_hist_raw` is `ring_table(blink tick view .join(pairs, on=[]))`: `snapshot_when(blink_trigger, history=True)`
   throws `AssertionFailure updateToSend.removed.empty()` (removals reach the append-only result), and a
   `ring_table` of an append-only parent never frees it.

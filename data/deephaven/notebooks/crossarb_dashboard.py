@@ -83,8 +83,11 @@ ca_scope = LivenessScope()
 # =============================================================================
 
 CA_SAMPLE = "PT0.2S"  # live tables tick at 5 Hz (the push itself is faster)
-CA_HIST_SAMPLE = "PT0.5S"  # chart / KPI history
-CA_HIST_ROWS = 36_000  # ~6 min at ~50 pairs x 2 Hz
+# chart / KPI history: 1 Hz and an SVG chart (render_mode="svg" in ca_chart) keep the browser's main thread free
+# for the tiles: measured on the e2e stack, receipt -> tile p50 / p90 0.8-1.2 s / 1.0-1.7 s with 2 Hz WebGL,
+# 0.34 s / 0.50 s with this (browser long tasks p90 250-320 -> 86 ms)
+CA_HIST_SAMPLE = "PT1S"
+CA_HIST_ROWS = 18_000  # ~6 min at ~50 pairs x 1 Hz
 CA_SNAPSHOT = "2m"  # initial rows of the subscription (a quiet venue still shows a quote)
 CA_DEFAULT_STALE_S = 2.0
 CA_DEFAULT_THRESHOLD_BPS = 0.5  # 0 shows every sub-bp flicker (hundreds of episodes a minute)
@@ -879,6 +882,7 @@ def ca_chart(hist):
         y="NetBps",
         by="Pair",
         labels={"SampleTs": "time", "NetBps": "net edge (bp)", "Pair": "buy > sell"},
+        render_mode="svg",
     )
 
 
