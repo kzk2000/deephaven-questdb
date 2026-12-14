@@ -24,14 +24,15 @@ check() {  # $1 label, $2 kill time (epoch s)
   echo "  ingest_stats over the window: $(curl -sG "$Q/exec" --data-urlencode "query=select channel, max(rejections) - min(rejections) rej, max(discarded) - min(discarded) disc from ingest_stats where timestamp >= ${t0}000000::timestamp and timestamp < ${t1}000000::timestamp group by channel" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("dataset"))')"
   python3 "$ID" --from "$t0" --to "$t1" | sed 's/^/  ids: /'
 }
-for k in ${@:-writer_spool qdb_restart qdb_kill cf_kill writer_nospool graceful}; do
+[ $# -gt 0 ] || set -- writer_spool qdb_restart qdb_kill cf_kill writer_nospool graceful
+for k in "$@"; do
   sleep 30; gate; t=$(date +%s)
   case $k in
     writer_spool) docker exec e2e-cryptofeed pkill -KILL -f src.ingest.shared_writer; sleep "$WAIT"; check "shared writer SIGKILL, spool on" "$t" ;;
     qdb_restart) "${DC[@]}" restart questdb >/dev/null 2>&1; sleep "$WAIT"; check "questdb restart" "$t" ;;
     qdb_kill) docker kill -s KILL e2e-questdb >/dev/null; sleep 5; up_q; sleep "$WAIT"; check "questdb SIGKILL + start" "$t" ;;
     cf_kill) "${DC[@]}" kill -s KILL cryptofeed >/dev/null 2>&1; up_cf; sleep "$WAIT"; check "cryptofeed container SIGKILL + start (spool replay)" "$t" ;;
-    writer_nospool) E2E_SF_DIR= up_cf --force-recreate; echo "  spool env: $(docker exec e2e-cryptofeed env | grep SF_DIR)"; sleep 60; gate; t=$(date +%s)
+    writer_nospool) E2E_SF_DIR='' up_cf --force-recreate; echo "  spool env: $(docker exec e2e-cryptofeed env | grep SF_DIR)"; sleep 60; gate; t=$(date +%s)
        docker exec e2e-cryptofeed pkill -KILL -f src.ingest.shared_writer; sleep "$WAIT"; check "shared writer SIGKILL, no spool" "$t"
        up_cf --force-recreate; echo "  spool env back: $(docker exec e2e-cryptofeed env | grep SF_DIR)" ;;
     graceful) "${DC[@]}" stop -t 30 cryptofeed >/dev/null 2>&1; up_cf; sleep "$WAIT"; check "graceful cryptofeed stop + start" "$t" ;;
