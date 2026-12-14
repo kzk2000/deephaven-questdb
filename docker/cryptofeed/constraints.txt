@@ -1,4 +1,4 @@
-# Exact versions of every package in the cryptofeed image (python:3.13.16-bookworm).
+# Exact versions of every package in the cryptofeed image (python:3.13.18-bookworm).
 # Applied with `pip install -c`, so transitive dependencies cannot drift between builds.
 # Regenerate deliberately with `make lock-cryptofeed`, then rebuild and run the tests.
 aiodns==4.0.4

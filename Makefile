@@ -100,7 +100,7 @@ rebuild:
 
 # Restart all services
 restart:
-	docker compose down
+	python3 -B scripts/stack_down.py
 	docker compose up -d
 
 # Clean everything: stop the stack and remove its compose volumes (`down -v`: the cryptofeed
@@ -215,7 +215,7 @@ test:
 # Python tests (unit + integration + simulation; needs the stack running for the latter two).
 # Tool and library versions are pinned so the result does not depend on what is latest today.
 pytest:
-	uvx --with numpy==2.5.3 --with questdb==6.1.0 --with pyarrow==26.0.0 --with PyYAML==6.0.3 pytest@9.1.1 docker/cryptofeed/tests -q
+	uvx --with numpy==2.5.5 --with questdb==6.1.0 --with pyarrow==26.0.0 --with PyYAML==6.0.4 pytest@9.1.1 docker/cryptofeed/tests -q
 
 # Health check of the running stack (exit 1 + one line per problem). Includes the :9010 push probe.
 # Thresholds: scripts/health_check.py --help; `make health ARGS="--json --set lag_p99_ms=80"`.
@@ -224,7 +224,7 @@ health:
 
 # Regenerate the pinned dependency sets. Deliberate upgrades only: review the diff, rebuild, run tests.
 lock-cryptofeed:
-	docker run --rm -v "$(CURDIR)/docker/cryptofeed/requirements.txt:/r.txt:ro" python:3.13.16-bookworm \
+	docker run --rm -v "$(CURDIR)/docker/cryptofeed/requirements.txt:/r.txt:ro" python:3.13.18-bookworm \
 		sh -c "pip install -q -r /r.txt && pip freeze --exclude-editable" \
 		> docker/cryptofeed/constraints.txt.new && mv docker/cryptofeed/constraints.txt.new docker/cryptofeed/constraints.txt
 	@echo "Updated docker/cryptofeed/constraints.txt (re-add the header comment if you want it back)"
