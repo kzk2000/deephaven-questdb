@@ -81,7 +81,7 @@ _BBO = struct.Struct("<ddddddHH")
 _TRADE = struct.Struct("<dddddddHHHHHH")
 _LIQ = struct.Struct("<ddHHHH")
 MAX_FRAME = 8 * 1024 * 1024
-DEFAULT_SOCKET = "/tmp/qdb-books.sock"
+DEFAULT_SOCKET = "/tmp/qdb-writer.sock"
 
 
 _RX_IDS = itertools.count(1)

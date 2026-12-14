@@ -65,7 +65,7 @@ def test_counters_and_lag():
 
 
 def test_missing_resent_and_null_counters_tolerated():
-    c = {"worker": "books", "rejections": None, "discarded": None, "lag_p99_ms": None, "last": NOW}
+    c = {"worker": "writer", "rejections": None, "discarded": None, "lag_p99_ms": None, "last": NOW}
     assert hc.evaluate(snap(counters=[c]), cfg(), AGES) == []
 
 

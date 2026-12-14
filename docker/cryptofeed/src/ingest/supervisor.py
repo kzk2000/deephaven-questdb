@@ -79,12 +79,6 @@ def main():
     os.environ["QUESTDB_FLUSH_MODE"] = os.environ.get("QUESTDB_FLUSH_MODE") or plan.settings.get(
         "flush_mode", "adaptive"
     )
-    retired = (os.environ.get("BOOKS_WRITER") or "shared").lower()
-    if retired != "shared":
-        sys.exit(
-            f"BOOKS_WRITER={retired} is retired: the shared writer is the only ingest mode "
-            "(unset BOOKS_WRITER)"
-        )
     # children inherit the socket path: workers and the perps feed route trades, orderbooks, bbo
     # and perps_liquidity rows to the shared writer; it is started first and stopped last
     os.environ["WRITER_SOCKET"] = os.environ.get("WRITER_SOCKET") or DEFAULT_SOCKET

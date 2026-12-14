@@ -4,9 +4,9 @@ the only ingest writer (the supervisor starts it before the workers).
     python -m src.ingest.shared_writer
 
 Listens on a Unix socket (WRITER_SOCKET), decodes the frames of src/ingest/writer_channel.py
-and appends them to ONE QWP sender (store-and-forward spool, sender id `ingest-books`), so every
+and appends them to ONE QWP sender (store-and-forward spool, sender id `ingest-writer`), so every
 producer's rows share the same flush and the same WAL commit. Reports its own rows/s,
-loop lag and rejections to `ingest_stats` as worker `<host>-books`, channels `orderbooks` / `bbo`.
+loop lag and rejections to `ingest_stats` as worker `<host>-writer`, channels `orderbooks` / `bbo`.
 Started and restarted by the supervisor; producers buffer while it is down.
 
 Timestamps: the writer stamps every row of the three tables from ONE strictly increasing clock
@@ -440,8 +440,8 @@ class Sink(asyncio.Protocol):
 async def amain(path):
     from src.questdb_writer import QuestDBWriter
 
-    name = f"{os.environ.get('INGEST_NAME') or socket.gethostname()}-books"
-    writer = QuestDBWriter(sender_id="ingest-books")
+    name = f"{os.environ.get('INGEST_NAME') or socket.gethostname()}-writer"
+    writer = QuestDBWriter(sender_id="ingest-writer")
     hub = AckHub(writer)
     writer.after_flush = hub.ack_all  # rows are durable (spool) or pending confirmation
     # nothing is accepted before the guards can see every row a predecessor stored: see the

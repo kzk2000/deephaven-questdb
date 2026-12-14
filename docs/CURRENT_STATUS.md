@@ -61,8 +61,7 @@ freshness and ordering, `receipt_timestamp` for as-of joins and latency, `exchan
 venue time (details: [INGEST.md](../docker/cryptofeed/INGEST.md)). `trades` is deduplicated on
 `(timestamp, exchange, symbol, trade_id)`, `orderbooks` / `bbo` / `perps_liquidity` on
 `(timestamp, exchange, symbol, receipt_timestamp)`. The shared writer is the only ingest mode (the
-former `per_worker` mode and the server-stamp option `QUESTDB_SERVER_TS` are retired and fail at
-start). `INGEST_ORDERBOOKS=0` turns the books
+former `per_worker` mode and the server-stamp option `QUESTDB_SERVER_TS` are retired). `INGEST_ORDERBOOKS=0` turns the books
 channel off (no `orderbooks` rows; perps liquidity metrics are still computed). Perps liquidity is
 computed from the in-memory book, not just the stored depth. Existing tables can differ from these
 creation defaults: inspect `SHOW CREATE TABLE` and `table_partitions()` before changing retention

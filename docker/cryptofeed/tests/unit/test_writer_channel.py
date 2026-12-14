@@ -61,7 +61,7 @@ class FakeQuestDB:
 
 
 def make_sink(writer, hub=None):
-    return Sink(writer, Stats("t-books", "all", 0, writer), hub)
+    return Sink(writer, Stats("t-writer", "all", 0, writer), hub)
 
 
 class Codec(unittest.TestCase):
@@ -169,15 +169,6 @@ class Plan(unittest.TestCase):
         self.assertEqual(build_plan(cfg).settings["flush_mode"], "interval")
         cfg["defaults"] = {"flush_mode": "eager"}
         with self.assertRaises(ValueError):
-            build_plan(cfg)
-
-    def test_books_writer_key_is_retired(self):
-        cfg = {"venues": [{"exchange": "KRAKEN", "symbols": ["BTC-USD"], "trades": True}]}
-        self.assertNotIn("books_writer", build_plan(cfg).settings)
-        cfg["defaults"] = {"books_writer": "Shared"}  # the only value that ever meant this
-        build_plan(cfg)
-        cfg["defaults"] = {"books_writer": "per_worker"}
-        with self.assertRaisesRegex(ValueError, "retired"):
             build_plan(cfg)
 
     def test_route_rows_always_wraps(self):

@@ -150,12 +150,6 @@ def build_plan(cfg, cpu_count=None, env=None):
     for x in legacy:
         if x not in LEGACY_SCRIPTS:
             raise ValueError(f"unknown legacy feed {x!r} (known: {', '.join(LEGACY_SCRIPTS)})")
-    retired = str(defaults.get("books_writer", "shared")).lower()
-    if retired != "shared":
-        raise ValueError(
-            f"books_writer: {retired} is retired: the shared writer is the only ingest mode "
-            "(remove the key from feeds.yaml)"
-        )
     flush_mode = str(defaults.get("flush_mode", "adaptive")).lower()
     if flush_mode not in FLUSH_MODES:
         raise ValueError(f"flush_mode must be one of {FLUSH_MODES}, got {flush_mode!r}")

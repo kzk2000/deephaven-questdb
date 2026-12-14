@@ -66,7 +66,7 @@ class WriterSide(unittest.TestCase):
         self.w, self.row, self.patch = _writer()
         self.hub = AckHub()
         self.w.after_flush = self.hub.ack_all
-        self.sink = Sink(self.w, Stats("t-books", "all", 0, self.w), self.hub)
+        self.sink = Sink(self.w, Stats("t-writer", "all", 0, self.w), self.hub)
         self.out = []
         self.sink.connection_made(
             NS(write=lambda b: self.out.append(b), close=lambda: self.out.append("closed"))

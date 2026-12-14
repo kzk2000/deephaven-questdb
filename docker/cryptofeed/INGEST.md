@@ -21,8 +21,8 @@ feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: bin
   Each worker: its own event loop (uvloop) and QuestDB sender.
 - **Supervisor** (`src/ingest/supervisor.py`, the container's entry point): creates tables and views,
   starts the workers and legacy feeds, restarts any that exit (backoff 1 s → 60 s).
-- **Shared writer** (the only ingest mode; `books_writer: per_worker` in `feeds.yaml` or
-  `BOOKS_WRITER=per_worker` fails at start with "retired"): the supervisor starts one more process
+- **Shared writer** (the only ingest mode; the former `books_writer` key and
+  `BOOKS_WRITER` variable no longer exist and are ignored): the supervisor starts one more process
   (child `shared-writer`, `src/ingest/shared_writer.py`), and every `trades`, `orderbooks`, `bbo` and
   `perps_liquidity` row of the workers and the perps feed goes to it instead of to a producer's own QWP sender.
   Why: each sender flushes every `flush_ms` and each flush is one WAL commit per table, so N
@@ -50,7 +50,7 @@ feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: bin
     connection is dropped before it is stamped (a second stamp would be a new row to DEDUP
     `(timestamp, exchange, symbol, trade_id)`).
   - Channel (`src/ingest/writer_channel.py`; client `WriterClient`): a Unix stream socket (`WRITER_SOCKET`, default
-    `/tmp/qdb-books.sock`), one length-prefixed frame per row; the 2 x n float64 level arrays travel as
+    `/tmp/qdb-writer.sock`), one length-prefixed frame per row; the 2 x n float64 level arrays travel as
     raw bytes (no pickle). The producer extracts the levels (as before) and writes the frame with a
     non-blocking `send`, so it adds ~tens of microseconds, no thread hop and no extra flush wait.
   - Delivery and hard kills (exactly once for rows the writer acknowledged):
@@ -116,7 +116,7 @@ feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: bin
       whether QuestDB applies the other tables of a rejected frame (needs a disposable test).
     - Measured send path unchanged (`send_book` p50 ~11 us; frame -> writer 1.1 ms).
   - Graceful stop: the supervisor stops the producers first (they send, wait for the acks up to
-    2 s and close their side), then gives the books writer its own 10 s: it stops accepting, reads
+    2 s and close their side), then gives the shared writer its own 10 s: it stops accepting, reads
     every connection to EOF (`WRITER_DRAIN_SECONDS`, default 8), flushes and exits (compose
     `stop_grace_period: 30s`). Perps reprobe restarts go through SIGTERM too, not `os._exit`.
   - Deploy note: with this writer the designated `timestamp` of `perps_liquidity` changes meaning
@@ -134,7 +134,7 @@ feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: bin
     table is a bounded LRU of 1,024 frames). Without a spool, pending acks are coalesced per
     QWP frame (at most 256 entries) and polled every 2 ms, backing off to 100 ms while QuestDB
     confirms nothing.
-  - The writer reports as worker `<host>-books` (name prefix `INGEST_NAME`), channels `trades`, `orderbooks`
+  - The writer reports as worker `<host>-writer` (name prefix `INGEST_NAME`), channels `trades`, `orderbooks`
     and `bbo` (rows/s, loop lag, rejections; `skipped` on trades = replays dropped). Producers still count
     `rows` for what they hand over. Server stamps (`QUESTDB_SERVER_TS`, `server_timestamps`) are gone: all four
     tables are writer-stamped.
@@ -183,7 +183,7 @@ The one class every process writes through (`write_trade`, `write_orderbook` wit
   call `flush(wait=True)` per tick (~10 ms each). Server rejections arrive asynchronously
   (`writer.rejections`, logged).
 - **Flush mode** (`QUESTDB_FLUSH_MODE=adaptive|interval`, `flush_mode` in `feeds.yaml` defaults, default
-  adaptive; the supervisor exports it to every child, so workers, the books writer and the perps feed agree).
+  adaptive; the supervisor exports it to every child, so workers, the shared writer and the perps feed agree).
   Adaptive sets the SDK's `auto_flush_interval=off` and drives flushes itself from `_arm_flush` (leading +
   trailing edge throttle: a row arriving at least `flush_ms` after the last flush is published on the next loop
   iteration, otherwise a flush is armed for last flush + `flush_ms`; at most one flush per interval, so WAL
@@ -211,15 +211,15 @@ The one class every process writes through (`write_trade`, `write_orderbook` wit
 | Variable | Default | Meaning |
 |---|---|---|
 | `INGEST_ORDERBOOKS` | `1` (compose passes `${INGEST_ORDERBOOKS:-1}`) | `0` / `false` / `no` / `off` drops the `books` channel from the plan: no `orderbooks` rows from spot workers or the perps feed (perps liquidity metrics are still computed and written); `make health` follows it (`--orderbooks auto`). QuestDB CPU measured 2026-12: ~2.1 cores off vs 4.4-5.8 on ([performance.md](../../docs/performance.md)). Restart cryptofeed after changing it |
-| `INGEST_NAME` | container hostname | Prefix of the worker names reported to `ingest_stats` / `ingest_health` (`<name>-w<i>`, `<name>-books`); set it to tell several cryptofeed deployments apart |
+| `INGEST_NAME` | container hostname | Prefix of the worker names reported to `ingest_stats` / `ingest_health` (`<name>-w<i>`, `<name>-writer`); set it to tell several cryptofeed deployments apart |
 | `INGEST_PLAN` | `/tmp/ingest-plan.json` | Where the supervisor writes the shard plan (JSON) that workers read |
 | `INGEST_SKIP_INIT` | unset | `1` skips `init_tables()` at supervisor start (tests, or when another process owns the DDL) |
 | `FEEDS_CONFIG` | `/cryptofeed/feeds.yaml` | The feeds file |
-| `QUESTDB_SENDER_ID` | `writer` | Store-and-forward `sender_id` of a `QuestDBWriter` that was not given one (workers use `ingest-w<i>`, the books writer `ingest-books`); must be stable per process and unique per spool directory |
+| `QUESTDB_SENDER_ID` | `writer` | Store-and-forward `sender_id` of a `QuestDBWriter` that was not given one (workers use `ingest-w<i>`, the shared writer `ingest-writer`); must be stable per process and unique per spool directory |
 | `QUESTDB_SF_DIR` | compose: the spool volume | Store-and-forward spool (QWP only) |
 | `QUESTDB_AUTO_FLUSH_MS`, `QUESTDB_FLUSH_MODE` | 50 (compose, `feeds.yaml`), adaptive | see above; the supervisor sets them from `feeds.yaml` |
 | `QUESTDB_SEEN_TRADES`, `QUESTDB_SEEN_BOOKS` | 500,000; 100,000 | Trade replay guard cap; `ResendGuard` size |
-| `WRITER_SOCKET`, `WRITER_BUFFER_MB`, `WRITER_DRAIN_SECONDS`, `WRITER_START_WAIT_SECONDS` | `/tmp/qdb-books.sock` (set by the supervisor), 64, 8, 60 | the shared writer (see above); the socket file name still says `books` |
+| `WRITER_SOCKET`, `WRITER_BUFFER_MB`, `WRITER_DRAIN_SECONDS`, `WRITER_START_WAIT_SECONDS` | `/tmp/qdb-writer.sock` (set by the supervisor), 64, 8, 60 | the shared writer (see above); the socket file name still says `books` |
 | `PERP_VENUES`, `PERP_REPROBE_SECONDS` | all five, 600 | perps process, see [perps.md](../../docs/perps.md) |
 | `QUESTDB_HOST`, `QUESTDB_PORT`, `QUESTDB_PROTOCOL`, `QUESTDB_TOKEN` | `questdb`, 9000, ws, unset | connection (the token for tenant mode) |
 
