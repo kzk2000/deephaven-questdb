@@ -44,6 +44,7 @@ jobs:
           pip install -r docker/cryptofeed/requirements.txt -c docker/cryptofeed/constraints.txt
           pip install pytest==9.1.1 pyarrow==26.0.0
       - run: python -m pytest docker/cryptofeed/tests/unit -q -rs
+      - run: python -m unittest discover -s tests/ops -v
 
   notebook-lib-py312:
     timeout-minutes: 15
@@ -247,10 +248,11 @@ jobs:
           QDB_PUBSUB: 127.0.0.1:19010
           ACL_FILE: ${{ runner.temp }}/acl/acl.conf
           ACL_SECRET: acl-test-secret-0123456789abcdef
+          QDB_ILP_PORT: "19009"
         run: |
           mkdir -p "${{ runner.temp }}/acl" && : > "$ACL_FILE" && chmod 666 "$ACL_FILE"
           docker run -d --name qdb-acl -p 127.0.0.1:19000:9000 -p 127.0.0.1:19010:9010 \
-            -v "${{ runner.temp }}/acl:/acl" -e QDB_ACL_JWT_HS256_SECRET="$ACL_SECRET" \
+            -p 127.0.0.1:19009:9009 -v "${{ runner.temp }}/acl:/acl" -e QDB_ACL_JWT_HS256_SECRET="$ACL_SECRET" \
             -e QDB_ACL_GRANTS_FILE=/acl/acl.conf -e QDB_HTTP_USER=admin -e QDB_HTTP_PASSWORD=quest \
             -e QDB_TELEMETRY_ENABLED=false "$QDB_IMAGE"
           for _ in $(seq 60); do curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:19000/ | grep -qE '^(200|401)$' && break; sleep 1; done
