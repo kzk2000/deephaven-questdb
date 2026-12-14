@@ -14,6 +14,7 @@ dropped exact re-sends; updates arrive as new rows (qdb_op = 1): use last_by(key
 """
 
 import json
+import os
 
 import jpy
 from deephaven.table import Table
@@ -64,7 +65,14 @@ def close_all():
 
 # Tables whose designated timestamp is stamped by one writer in commit order (server timestamps): settle 0.
 # Add trades / perps_liquidity here once ingest/trades-writer (one strictly increasing writer clock) is deployed.
-WRITER_STAMPED = {"orderbooks", "bbo"}
+# Override without editing: `qdb_java.WRITER_STAMPED |= {"trades"}` before create, or env QDB_WRITER_STAMPED
+# (comma separated, replaces the default set).
+# trades and perps_liquidity join once branch ingest/trades-writer is deployed (default unchanged until then).
+WRITER_STAMPED = set(
+    t.strip()
+    for t in os.environ.get("QDB_WRITER_STAMPED", "orderbooks,bbo").split(",")
+    if t.strip()
+)
 CLIENT_STAMPED_SETTLE_MS = (
     300  # >= the measured lateness of client-stamped tables (trades: ~0.1 s max)
 )

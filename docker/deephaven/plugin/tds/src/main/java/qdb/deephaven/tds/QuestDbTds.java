@@ -93,7 +93,7 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
     private int opCol = -1, seqCol = -1;
     private volatile boolean verifyShape = true;
     private LiveIndex index; // after install
-    private final List<Object[]> pre = new ArrayList<>(); // batches received before the index exists
+    private final PreBuffer pre; // batches received before the index exists (bounded)
     private boolean installed;
     private volatile long publishedSize;
     private TdsLocations.Provider provider;
@@ -128,6 +128,7 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         this.safetyNet = bool(o, "safety_net", true);
         this.settleCapNs = num(o, "settle_cap_ms", 2000) * 1_000_000L;
         this.safetyLateRows = num(o, "safety_late_rows", 100);
+        this.pre = new PreBuffer(num(o, "pre_max_rows", PreBuffer.DEFAULT_MAX_ROWS));
         this.updateGraph = ExecutionContext.getContext().getUpdateGraph();
         this.clients = new QdbClients(host, httpPort, pubsubPort, (int) num(o, "pool", 3));
         this.schema = TdsSchema.read(host, httpPort, table);
@@ -183,7 +184,8 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
     /** the running instance for (host, ports, table, symbol filter), started on first use (stats, hops) */
     public static QuestDbTds open(String host, int httpPort, int pubsubPort, String table, Map<String, Object> opts) {
         String key = host + ":" + httpPort + ":" + pubsubPort + "/" + table + "/"
-                + symbolFilter(str(opts, "symbol_column", "symbol"), opts == null ? null : opts.get("symbols"));
+                + symbolFilter(str(opts, "symbol_column", "symbol"), opts == null ? null : opts.get("symbols"))
+                + "/" + OptionsKey.of(opts);
         QuestDbTds t = REGISTRY.get(key);
         if (t != null && !t.closed) {
             return t;
@@ -195,7 +197,12 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
             }
             try {
                 t = new QuestDbTds(host, httpPort, pubsubPort, table, opts, key);
-                t.start();
+                try {
+                    t.start();
+                } catch (Throwable e) {
+                    t.close(); // the stream may be running already: stop its threads, release `pre` and the pool
+                    throw e;
+                }
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 throw new IllegalStateException(e);
@@ -266,6 +273,13 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
             }
 
             @Override
+            public void onFatal(String message) {
+                recreated = new LiveIndex.TableFailedException(message);
+                REGISTRY.remove(key, QuestDbTds.this);
+                QuestDbTds.this.close();
+            }
+
+            @Override
             public void onBatch(QwpColumnBatch b) {
                 QuestDbTds.this.onPush(b);
             }
@@ -316,6 +330,9 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
                 break;
             }
         }
+        if (closed) { // failed (pre cap, schema change) or closed while counting
+            throw recreated != null ? recreated : new IllegalStateException("live table " + tableName + " closed while starting");
+        }
         cfg.settleTicks = settleNs;
         cfg.hotBudgetRows = hotRows;
         cfg.alignTicks = 1000;
@@ -334,10 +351,12 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         long size;
         synchronized (lock) {
             index = new LiveIndex(cfg);
-            for (Object[] p : pre) {
+            for (Object[] p : pre.batches()) {
                 index.push((ChunkBatch) p[0], now(), (Long) p[1]);
             }
             pre.clear();
+            preSeqs.n = 0;
+            preSeqs.a = new long[8];
             if (preProgress >= 0) {
                 index.noteProgress(preProgress);
             }
@@ -476,6 +495,9 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         if (recreated != null) {
             throw recreated;
         }
+        if (closed) {
+            return; // a failed or closed start: nothing may be kept
+        }
         final long recv = now();
         if (layout == null) {
             define(b);
@@ -486,7 +508,8 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
             bc = QwpColumns.map(cols, theirs);
             if (bc == QwpColumns.INCOMPATIBLE) {
                 bc = null;
-                throw new IllegalStateException("schema of " + tableName + " changed (a column was dropped or retyped); recreate the table");
+                throw new qdb.deephaven.common.FatalStreamException("schema of " + tableName
+                        + " changed (a column was dropped or retyped): re-create the live table");
             }
             for (int i = 0; i < theirs.size(); i++) { // an added column moves the stream columns
                 String nm = theirs.get(i).name;
@@ -532,9 +555,16 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         boolean grew = false;
         long size, first;
         synchronized (lock) {
+            if (closed) {
+                return;
+            }
             if (!installed) {
                 if (cb != null) {
-                    pre.add(new Object[]{cb, recv});
+                    try {
+                        pre.add(cb, recv, cb.n);
+                    } catch (IllegalStateException e) { // cap exceeded: no retry helps
+                        throw new qdb.deephaven.common.FatalStreamException(e.getMessage());
+                    }
                     for (int r = 0; r < cb.n; r++) { // for an unpinned history count (acceptUnpinned)
                         if (cb.ts[r] >= countLo && cb.ts[r] < countHi) {
                             preSeqs.add(cb.seq[r]);
@@ -910,6 +940,12 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         if (timer != null) {
             timer.shutdownNow();
         }
+        synchronized (lock) { // a stream thread inside onPush holds it only briefly
+            pre.clear();
+            preSeqs.n = 0;
+            preSeqs.a = new long[8];
+        }
+        clients.close();
     }
 
     /** single-flight LRU of assembled pages that contain history rows (hot-only pages are not kept) */

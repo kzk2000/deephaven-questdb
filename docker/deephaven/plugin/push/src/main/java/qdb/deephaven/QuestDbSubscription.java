@@ -115,10 +115,19 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
                 synchronized (dedup) {
                     dedup.reset();
                 }
+                caughtUpTxn = -1; // a txn of the old table means nothing for the new one
                 log.warn().append("questdb table ").append(table).append(" was dropped or recreated: resubscribing with ")
                         .append(initialQuery).endl();
                 lastProblem = "table recreated: resubscribed with the original snapshot (ring / appendOnly tables"
                         + " still hold rows of the old table; close and recreate them)";
+            }
+
+            @Override
+            public void onFatal(String message) {
+                // a dropped / retyped column: the subscription is closed for good (the stream logged one ERROR);
+                // re-create the table (QuestDb.blink / ring / appendOnly again) after fixing the source
+                lastProblem = message;
+                closed = true;
             }
 
             @Override
@@ -324,7 +333,8 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
         colMap = QwpColumns.map(cols, QwpColumns.of(b));
         if (colMap == QwpColumns.INCOMPATIBLE) {
             colMap = null;
-            throw new IllegalStateException("schema of " + table + " changed (a column was dropped or retyped); recreate the table");
+            throw new qdb.deephaven.common.FatalStreamException("schema of " + table
+                    + " changed (a column was dropped or retyped): re-create the table");
         }
     }
 

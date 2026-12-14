@@ -44,7 +44,18 @@ public final class PushStream implements AutoCloseable {
         default void onTableRecreated() {
         }
 
-        /** one pushed batch, on the stream thread; an exception ends the stream (and is retried) */
+        /**
+         * The handler threw {@link FatalStreamException}: nothing a retry can fix (a column was dropped or
+         * retyped). Called once on the stream thread after the one ERROR log, before the stream closes;
+         * {@code lastProblem} is already set. The owner marks itself failed (re-create the table).
+         */
+        default void onFatal(String message) {
+        }
+
+        /**
+         * one pushed batch, on the stream thread; an exception ends the stream (and is retried, with
+         * backoff), a {@link FatalStreamException} ends it for good
+         */
         void onBatch(QwpColumnBatch b);
     }
 
@@ -63,7 +74,7 @@ public final class PushStream implements AutoCloseable {
     private volatile QwpQueryClient client;
     private volatile Throwable startFailure;
     private volatile boolean firstBatchDone;
-    private volatile int failures;
+    private final FailureTracker failures = new FailureTracker();
     private volatile long lastActivityNanos = System.nanoTime();
     private volatile long lastBatchNanos = System.nanoTime();
 
@@ -211,8 +222,6 @@ public final class PushStream implements AutoCloseable {
                     @Override
                     public void onBatch(QwpColumnBatch b) {
                         lastActivityNanos = lastBatchNanos = System.nanoTime();
-                        setProblem(null);
-                        failures = 0;
                         batches.incrementAndGet();
                         try {
                             handler.onBatch(b);
@@ -220,6 +229,10 @@ public final class PushStream implements AutoCloseable {
                             failure[0] = t;
                             throw t;
                         }
+                        // only a HANDLED batch counts as healthy: a handler that throws on every batch
+                        // must keep the backoff growing and the 2^n error firing
+                        setProblem(null);
+                        failures.batchHandled();
                         markReady();
                     }
 
@@ -238,6 +251,11 @@ public final class PushStream implements AutoCloseable {
                     ready.countDown();
                     return;
                 }
+                FatalStreamException fatal = failure[0] == null ? null : StreamErrors.fatalOf(failure[0]);
+                if (fatal != null && !closed) {
+                    fatal(fatal);
+                    return;
+                }
                 if (!closed) {
                     setProblem(failure[0] == null ? "stream closed" : String.valueOf(failure[0].getMessage()));
                     log.warn().append("questdb subscription ended for ").append(name).append(": ")
@@ -248,6 +266,16 @@ public final class PushStream implements AutoCloseable {
                 }
             } catch (Throwable t) {
                 if (closed) {
+                    return;
+                }
+                FatalStreamException fatal = StreamErrors.fatalOf(t);
+                if (fatal != null) {
+                    if (!firstBatchDone && ready.getCount() > 0) {
+                        startFailure = fatal;
+                        ready.countDown();
+                    } else {
+                        fatal(fatal);
+                    }
                     return;
                 }
                 boolean authFailed = String.valueOf(t.getMessage()).contains("401");
@@ -268,16 +296,28 @@ public final class PushStream implements AutoCloseable {
                 return;
             }
             resubscribes.incrementAndGet();
-            final int n = ++failures;
-            if (n >= 10 && (n & (n - 1)) == 0) { // 16, 32, ...: still failing, say so loudly
+            final int n = failures.failed();
+            if (FailureTracker.loud(n)) { // 16, 32, ...: still failing, say so loudly
                 log.error().append("questdb subscription to ").append(name).append(" cannot resume after ")
                         .append(n).append(" attempts (last: ").append(lastProblem).append("); still retrying").endl();
             }
-            sleepQuietly(Math.min(10_000L, 1000L << Math.min(3, n - 1))); // 1, 2, 4, 8, 8 ... s
+            sleepQuietly(FailureTracker.backoffMillis(n));
             lastActivityNanos = System.nanoTime();
             String r = resumeQuery.get();
             query = r == null ? initialQuery : r;
         }
+    }
+
+    /** a failure no retry fixes: one ERROR, the owner is told, the stream closes (runs on the stream thread) */
+    private void fatal(FatalStreamException f) {
+        setProblem(f.getMessage());
+        log.error().append("questdb subscription to ").append(name).append(" stopped for good: ")
+                .append(f.getMessage()).endl();
+        try {
+            handler.onFatal(f.getMessage());
+        } catch (Throwable ignored) {
+        }
+        close();
     }
 
     private static void sleepQuietly(long ms) {

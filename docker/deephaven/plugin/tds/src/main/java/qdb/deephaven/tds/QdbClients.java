@@ -84,6 +84,18 @@ final class QdbClients {
         }
     }
 
+    /** closes the pooled connections (those borrowed right now close when their query ends and fails or is dropped) */
+    void close() {
+        QwpQueryClient c;
+        while ((c = idle.poll()) != null) {
+            open.decrementAndGet();
+            try {
+                c.close();
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     /** a query on the pub/sub port (HISTOGRAM) on its own connection */
     void queryPubsub(String sql, Consumer<QwpColumnBatch> sink) throws IOException {
         try (QwpQueryClient c = connect(host, pubsubPort)) {

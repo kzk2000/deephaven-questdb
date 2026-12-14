@@ -927,6 +927,77 @@ public final class TdsCoreTests {
         check(idx.stats().progressTxn() == applied, "progress stat");
     }
 
+    // ---- review fixes: start failure, retry-forever loop ---------------------------------
+
+    static void prebuffer_cap_fails_and_releases() {
+        PreBuffer p = new PreBuffer(100);
+        p.add("a", 1L, 60);
+        eq(p.rows(), 60L);
+        boolean threw = false;
+        try {
+            p.add("b", 2L, 60);
+        } catch (IllegalStateException e) {
+            threw = e.getMessage().contains("pre_max_rows");
+        }
+        check(threw, "cap exceeded must fail with a message naming the option");
+        eq(p.batches().size(), 0);
+        eq(p.rows(), 0L);
+        p.add("c", 3L, 10); // usable again after release
+        eq(p.batches().size(), 1);
+    }
+
+    static void failure_tracker_resets_only_after_handled_batch() {
+        qdb.deephaven.common.FailureTracker f = new qdb.deephaven.common.FailureTracker();
+        // a handler that throws on every batch: batchHandled is never reached, failures keep growing
+        for (int i = 1; i <= 16; i++) eq(f.failed(), i);
+        check(qdb.deephaven.common.FailureTracker.loud(16), "ERROR at 16");
+        check(!qdb.deephaven.common.FailureTracker.loud(15) && !qdb.deephaven.common.FailureTracker.loud(8), "not before 16");
+        eq(qdb.deephaven.common.FailureTracker.backoffMillis(16), 8000L);
+        eq(qdb.deephaven.common.FailureTracker.backoffMillis(1), 1000L);
+        f.batchHandled();
+        eq(f.count(), 0);
+    }
+
+    static void fatal_classifier_and_one_error_loop() {
+        var fatal = new qdb.deephaven.common.FatalStreamException("schema changed");
+        check(qdb.deephaven.common.StreamErrors.fatalOf(fatal) == fatal, "direct");
+        check(qdb.deephaven.common.StreamErrors.fatalOf(new RuntimeException("wrapped", new RuntimeException(fatal))) == fatal, "in cause chain");
+        check(qdb.deephaven.common.StreamErrors.fatalOf(new IllegalStateException("plain")) == null, "plain is retried");
+        check(qdb.deephaven.common.StreamErrors.fatalOf(null) == null, "null");
+        // the run-loop contract with a fake handler: fatal -> exactly one error + onFatal, loop exits;
+        // anything else -> retried
+        int[] errors = {0}, fatals = {0}, attempts = {0};
+        java.util.function.Supplier<RuntimeException> handler = () -> {
+            attempts[0]++;
+            return attempts[0] < 3 ? new IllegalStateException("boom") : fatal;
+        };
+        qdb.deephaven.common.FailureTracker f = new qdb.deephaven.common.FailureTracker();
+        while (true) {
+            Throwable t = handler.get();
+            var ft = qdb.deephaven.common.StreamErrors.fatalOf(t);
+            if (ft != null) {
+                errors[0]++;
+                fatals[0]++;
+                break;
+            }
+            f.failed();
+        }
+        eq(errors[0], 1);
+        eq(fatals[0], 1);
+        eq(attempts[0], 3);
+        eq(f.count(), 2);
+    }
+
+    static void options_key_separates_tables() {
+        java.util.Map<String, Object> a = new java.util.HashMap<>(), b = new java.util.HashMap<>();
+        eq(OptionsKey.of(a), OptionsKey.of(null));
+        b.put("settle_ms", 300L);
+        check(!OptionsKey.of(a).equals(OptionsKey.of(b)), "settle_ms in key");
+        b.clear();
+        b.put("history_seconds", 5L);
+        check(!OptionsKey.of(a).equals(OptionsKey.of(b)), "history_seconds in key");
+    }
+
     public static void main(String[] args) throws Exception {
         int failed = 0, run = 0;
         String only = System.getenv("ONLY"); // name filter

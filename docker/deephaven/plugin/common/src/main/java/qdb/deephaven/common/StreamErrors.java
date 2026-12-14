@@ -12,4 +12,14 @@ public final class StreamErrors {
     public static boolean isTableRecreated(String serverMessage) {
         return serverMessage != null && serverMessage.contains(TABLE_RECREATED);
     }
+
+    /** the {@link FatalStreamException} in a throwable's cause chain, or null */
+    public static FatalStreamException fatalOf(Throwable t) {
+        for (int i = 0; t != null && i < 10; i++, t = t.getCause()) {
+            if (t instanceof FatalStreamException f) {
+                return f;
+            }
+        }
+        return null;
+    }
 }
