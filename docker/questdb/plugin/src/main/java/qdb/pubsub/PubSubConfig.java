@@ -14,6 +14,10 @@ public final class PubSubConfig {
     public final long maxPendingRows = num("pubsub.max.pending.rows", 2_000_000);
     /** cap on rows a single SNAPSHOT may return */
     public final long maxSnapshotRows = num("pubsub.max.snapshot.rows", 5_000_000);
+    /** worker threads for filtered HISTOGRAM scans (they run off the pub/sub thread) */
+    public final int histogramThreads = (int) Math.max(1, num("pubsub.histogram.threads", 1));
+    /** cap on rows one filtered HISTOGRAM may read; over it the query fails (0 = no cap) */
+    public final long histogramMaxRows = num("pubsub.histogram.max.rows", 50_000_000);
     /** per-connection send buffer; one RESULT_BATCH frame must fit */
     public final int sendBufferBytes = (int) num("pubsub.send.buffer.bytes", 4L << 20);
     /** max rows per RESULT_BATCH frame (client may ask for fewer) */
@@ -27,8 +31,19 @@ public final class PubSubConfig {
     /** drop a table hub this long after its last subscriber left */
     public final long hubIdleMillis = num("pubsub.hub.idle.millis", 60_000);
 
+    /** PROGRESS subscriptions: heartbeat interval when nothing happens (a {@code PROGRESS <ms>} option overrides it) */
+    public final long progressIdleMillis = num("pubsub.progress.idle.millis", 1_000);
+    /** PROGRESS subscriptions: minimum gap between progress rows caused by transactions that yielded no rows */
+    public final long progressMinMillis = num("pubsub.progress.min.millis", 100);
+
     /** with authentication on, how often live subscribers' credentials and grants are re-checked */
     public final long authRecheckMillis = num("pubsub.auth.recheck.millis", 5_000);
+
+    /** cap on accepted connections that have not completed the WebSocket upgrade and authentication yet */
+    public final int maxPendingHandshakes = (int) num("pubsub.max.pending.handshakes", 256);
+    public final int maxPendingHandshakesPerAddress = (int) num("pubsub.max.pending.handshakes.per.address", 16);
+    /** a connection that has not completed the upgrade this long after accept is closed */
+    public final long handshakeTimeoutMillis = num("pubsub.handshake.timeout.millis", 5_000);
 
     private static String raw(String key) {
         String v = System.getProperty(key);
@@ -54,9 +69,16 @@ public final class PubSubConfig {
                 + ", dedupWindowSeconds=" + dedupWindowSeconds
                 + ", maxPendingRows=" + maxPendingRows
                 + ", maxSnapshotRows=" + maxSnapshotRows
+                + ", histogramThreads=" + histogramThreads
+                + ", histogramMaxRows=" + histogramMaxRows
                 + ", sendBufferBytes=" + sendBufferBytes
                 + ", maxBatchRows=" + maxBatchRows
+                + ", progressIdleMillis=" + progressIdleMillis
+                + ", progressMinMillis=" + progressMinMillis
                 + ", spinMicros=" + spinMicros
-                + ", parkMillis=" + parkMillis;
+                + ", parkMillis=" + parkMillis
+                + ", maxPendingHandshakes=" + maxPendingHandshakes
+                + ", maxPendingHandshakesPerAddress=" + maxPendingHandshakesPerAddress
+                + ", handshakeTimeoutMillis=" + handshakeTimeoutMillis;
     }
 }
