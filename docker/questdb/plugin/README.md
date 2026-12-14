@@ -80,6 +80,7 @@ SUBSCRIBE <table> SNAPSHOT ALL       -- whole table, then live
 ```
 
 ```
+SUBSCRIBE <table> ... PROGRESS [<ms>] -- opt-in progress markers (qdb_op = 4), see below
 SUBSCRIBE <table> SINCE <ticks>      -- rows with ts >= ticks (table units, micro or nano), then live
 HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width>   -- finite: exact counts per bucket
 ```
@@ -97,6 +98,36 @@ case-insensitive and a trailing `;` is allowed.
 or `WHERE symbol = 'BTC-USDT'`. The column must be a SYMBOL column; values are single-quoted (`''`
 escapes a quote), up to 100,000. The snapshot query gets the same predicate; live rows are matched
 before encoding, so a client asking for a few symbols out of thousands receives only those.
+
+**PROGRESS marker** (opt-in): `SUBSCRIBE <table> [SNAPSHOT ...|SINCE ...] [WHERE ...] PROGRESS [<ms>]`.
+A stream normally says nothing when transactions produce no rows for the subscriber (filtered out by
+`WHERE`, a structural txn that left the schema unchanged, an idle table), so a client cannot tell "caught up" from
+"stalled". With `PROGRESS` the hub queues a *marker* in the same stream: an ordinary row of the
+published schema with `qdb_op = 4`, `qdb_seq_txn = T` and every table column NULL. Guarantee: once a
+marker with `T` is read, every row matching the subscription from transactions `<= T` has already been
+delivered (T = the hub's fully processed seqTxn, never below the snapshot's own txn); markers never
+overtake queued rows (they are appended to the subscriber's batch after them, so credit/flow control
+and ordering are the batch's own) and `T` never decreases. Markers are sent
+(a) after a poll that advanced past transactions that yielded nothing for this subscriber, at most
+one per `pubsub.progress.min.millis` (100), and (b) as a heartbeat every idle interval
+(`pubsub.progress.idle.millis`, default 1000, or the `<ms>` given, 10 to 3,600,000), even when the table is
+idle. A marker is not queued while the previous one is still unsent (a blocked client gets one, not a
+pile). Clients that do not say `PROGRESS` see no change at all.
+
+Why a row and not a new frame type: QWP clients (the Java client 1.3.x used by the Deephaven plugin,
+the Python SDK 6.1.0) reject message kinds they do not know, and a zero-row RESULT_BATCH cannot carry
+a txn. A row with `qdb_op = 4` is decoded by every client exactly like any other row; opted-in
+clients must skip `qdb_op = 4` rows as data (dedup, DataFrames, sinks) and use `qdb_seq_txn` as the
+watermark. The applied txn is not in the marker: a client gets it from QuestDB (a reader's seqTxn) and
+waits until a marker's `T >= A`.
+
+Client changes needed (none are made here): the Deephaven push client (`docker/deephaven/plugin`) appends
+` PROGRESS` to its `SUBSCRIBE`, drops `qdb_op = 4` rows before building the table and dedup, records `T` as
+the stream's caught-up txn and feeds the stall watchdog with every marker (so a quiet table is no longer
+"stalled", and the `SINCE` resume ignores markers). The Java TDS `PageReader` reads the applied txn `A` and
+waits for a marker with `T >= A` instead of timing out on a quiet or filtered table. Python
+`qdb_subscribe`-style clients add ` PROGRESS`, skip `qdb_op == 4` rows (check before the row hash/dedup)
+and expose `T` as a watermark.
 
 ## Build
 
@@ -224,6 +255,7 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
 | `pubsub.max.pending.handshakes.per.address` | 16 | the same cap per remote IP, so one host cannot fill the global one |
 | `pubsub.max.pending.handshakes` | 256 | connections still in the upgrade/auth phase for more than 250 ms (fresh bursts, e.g. every client reconnecting after a restart, do not count); more are closed at accept (they hold only ~18 KB until authenticated, the 1 MiB receive and 4 MiB send buffers come after) |
 | `pubsub.handshake.timeout.millis` | 5,000 | a connection that has not completed the upgrade by then is closed (0 = off; checked once a second) |
+| `pubsub.progress.idle.millis` / `pubsub.progress.min.millis` | 1,000 / 100 | PROGRESS subscriptions: heartbeat interval when idle / minimum gap between markers caused by row-less transactions |
 | `pubsub.hub.idle.millis` | 60,000 | a table hub is dropped this long after its last subscriber left |
 | `pubsub.auth.recheck.millis` | 5,000 | with authentication on, how often live subscribers are re-authorized |
 
@@ -274,12 +306,12 @@ All take `QDB_HTTP` / `QDB_PUBSUB` and create and drop throwaway tables; never p
 
 | Script | Covers |
 |---|---|
-| `test/pubsub_checks.py` | SUBSCRIBE (SNAPSHOT ALL / `<n>s` / `<n>m`, micro and TIMESTAMP_NS, SINCE), live rows, dedup, WHERE, HISTOGRAM vs SQL, stream-ending events |
+| `test/pubsub_checks.py` | SUBSCRIBE (SNAPSHOT ALL / `<n>s` / `<n>m`, micro and TIMESTAMP_NS, SINCE), live rows, dedup, WHERE, HISTOGRAM vs SQL, PROGRESS markers (idle heartbeat, filtered-out txns, never ahead of rows, rate limit, opt-in only), stream-ending events |
 | `test/snapshot_race.py` | a SNAPSHOT under ~30 commits/s is one pinned scan: every row exactly once (snapshot + live, count equal to QuestDB), a bystander's gap, no reader of the table left in use (`QDB_CONTAINER=<name>` also checks the hub log) |
 | `test/hub_multiwal.py` | many concurrent WALs: exactly-once, in order, latency; ALTER ends the stream and `SINCE` resumes |
 | `test/snapshot_limit.py` | a 3M-row `SNAPSHOT ALL` over `pubsub.max.pending.rows`: fails fast with the message, scan aborted, bystander gap, the ended subscriber not registered (hub closes idle with its client still connected) |
 | `test/acl_checks.py` | `qdb.acl`: REST, QWP, ILP/HTTP and pub/sub grants, column grants, revoke mid-stream, a stream ending at its token's `exp`, a removed group grant, expired and forged tokens, system-admin functions (`files()`, `glob()`, `reload_config()`) denied to non-admins |
-| `test/unit/run.sh <QuestDB runtime dir>` | pure logic (`Guards`: dropped-table decision, handshake cap/timeout, JWT `exp` from Bearer/Basic); compiles the plugin, no server, JDK 25 on PATH |
+| `test/unit/run.sh <QuestDB runtime dir>` | pure logic (`Guards`: dropped-table decision, handshake cap/timeout, JWT `exp` from Bearer/Basic, PROGRESS emit rules and syntax); compiles the plugin, no server, JDK 25 on PATH |
 | `test/e2e_live.py` | exactness of the hybrid table under live ingest |
 | `test/tier/` | cold storage (`tier/README.md`) |
 | `docker/cryptofeed/tests/unit/test_hybrid_core.py` | hybrid-table logic |

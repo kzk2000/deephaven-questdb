@@ -34,6 +34,31 @@ public final class GuardsCheck {
         eq("exp seconds", 1900000000_000L, Guards.expiryMillis(1900000000L));
         eq("no exp", Long.MAX_VALUE, Guards.expiryMillis(-1));
         eq("exp overflow", Long.MAX_VALUE, Guards.expiryMillis(Long.MAX_VALUE));
+        // PROGRESS: progressDue(covered, queuedTxn, progressUnsent, now, lastRowMs, lastProgressMs, minMs, idleMs)
+        eq("idle: nothing yet", false, Guards.progressDue(10, 10, false, 1500, 1000, 1000, 100, 1000));
+        eq("idle: heartbeat due", true, Guards.progressDue(10, 10, false, 2000, 1000, 1000, 100, 1000));
+        eq("idle: a row resets the heartbeat", false, Guards.progressDue(10, 10, false, 2500, 1900, 1000, 100, 1000));
+        eq("txns passed, rate limited", false, Guards.progressDue(12, 10, false, 1050, 1000, 1000, 100, 1000));
+        eq("txns passed, due", true, Guards.progressDue(12, 10, false, 1100, 1000, 1000, 100, 1000));
+        eq("never stack unsent markers", false, Guards.progressDue(12, 10, true, 9000, 1000, 1000, 100, 1000));
+        eq("rows queued through covered: no marker", false, Guards.progressDue(12, 12, false, 1200, 1190, 1000, 100, 1000));
+
+        // SUBSCRIBE ... PROGRESS parsing
+        eq("no progress", -1L, Subscribe.parse("SUBSCRIBE trades").progressMillis);
+        eq("progress default", 0L, Subscribe.parse("SUBSCRIBE trades PROGRESS").progressMillis);
+        eq("progress ms", 250L, Subscribe.parse("subscribe trades snapshot 15m progress 250;").progressMillis);
+        Subscribe w = Subscribe.parse("SUBSCRIBE trades SINCE 5 WHERE symbol IN ('a','b') PROGRESS 500");
+        eq("progress after where", 500L, w.progressMillis);
+        eq("where kept", 2, w.filterValues.size());
+        eq("since kept", 5L, w.sinceTicks);
+        eq("table named progress", "progress", Subscribe.parse("SUBSCRIBE progress").table);
+        eq("table named progress, option", 0L, Subscribe.parse("SUBSCRIBE progress PROGRESS").progressMillis);
+        eq("quoted value ending in progress", -1L, Subscribe.parse("SUBSCRIBE t WHERE s = 'x PROGRESS'").progressMillis);
+        try {
+            Subscribe.parse("SUBSCRIBE t PROGRESS 5");
+            eq("progress ms too small rejected", true, false);
+        } catch (IllegalArgumentException expected) {
+        }
         if (failures > 0) {
             System.out.println(failures + " failure(s)");
             System.exit(1);

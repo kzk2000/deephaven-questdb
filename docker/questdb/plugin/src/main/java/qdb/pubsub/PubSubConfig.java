@@ -27,6 +27,11 @@ public final class PubSubConfig {
     /** drop a table hub this long after its last subscriber left */
     public final long hubIdleMillis = num("pubsub.hub.idle.millis", 60_000);
 
+    /** PROGRESS subscriptions: heartbeat interval when nothing happens (a {@code PROGRESS <ms>} option overrides it) */
+    public final long progressIdleMillis = num("pubsub.progress.idle.millis", 1_000);
+    /** PROGRESS subscriptions: minimum gap between progress rows caused by transactions that yielded no rows */
+    public final long progressMinMillis = num("pubsub.progress.min.millis", 100);
+
     /** with authentication on, how often live subscribers' credentials and grants are re-checked */
     public final long authRecheckMillis = num("pubsub.auth.recheck.millis", 5_000);
 
@@ -62,6 +67,8 @@ public final class PubSubConfig {
                 + ", maxSnapshotRows=" + maxSnapshotRows
                 + ", sendBufferBytes=" + sendBufferBytes
                 + ", maxBatchRows=" + maxBatchRows
+                + ", progressIdleMillis=" + progressIdleMillis
+                + ", progressMinMillis=" + progressMinMillis
                 + ", spinMicros=" + spinMicros
                 + ", parkMillis=" + parkMillis
                 + ", maxPendingHandshakes=" + maxPendingHandshakes

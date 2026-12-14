@@ -14,7 +14,7 @@ import java.util.Locale;
  */
 final class Subscribe {
     static final String USAGE = "this endpoint only accepts: SUBSCRIBE <table> [SNAPSHOT <n>s|m|h|d | SNAPSHOT ALL | SINCE <ticks>]"
-            + " [WHERE <symbol column> IN ('a', 'b', ...)] or HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width>";
+            + " [WHERE <symbol column> IN ('a', 'b', ...)] [PROGRESS [<ms>]] or HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width>";
     final String table;
     /** -1 = no snapshot; Long.MAX_VALUE = all rows; else trailing seconds */
     final long snapshotSeconds;
@@ -23,6 +23,8 @@ final class Subscribe {
     /** optional row filter: only rows whose SYMBOL column {@code filterColumn} is one of {@code filterValues} */
     String filterColumn;
     java.util.List<String> filterValues;
+    /** PROGRESS option: -1 = off, 0 = on with the server's idle interval, else the idle interval in ms */
+    long progressMillis = -1;
 
     private Subscribe(String table, long snapshotSeconds) {
         this(table, snapshotSeconds, Long.MIN_VALUE);
@@ -39,6 +41,32 @@ final class Subscribe {
         if (sql.endsWith(";")) {
             sql = sql.substring(0, sql.length() - 1).trim();
         }
+        // trailing option: PROGRESS [<idle ms>] (a quoted WHERE value ends in a quote, so it cannot match)
+        java.util.regex.Matcher pm = PROGRESS.matcher(sql);
+        long progress = -1;
+        if (pm.find() && sql.substring(0, pm.start()).trim().split("\\s+").length >= 2) {
+            sql = sql.substring(0, pm.start()).trim();
+            progress = 0;
+            if (pm.group(1) != null) {
+                try {
+                    progress = Long.parseLong(pm.group(1));
+                } catch (NumberFormatException e) {
+                    throw new IllegalArgumentException(USAGE);
+                }
+                if (progress < 10 || progress > 3_600_000) {
+                    throw new IllegalArgumentException("PROGRESS <ms> must be 10 to 3600000");
+                }
+            }
+        }
+        Subscribe s = parseBody(sql);
+        s.progressMillis = progress;
+        return s;
+    }
+
+    private static final java.util.regex.Pattern PROGRESS =
+            java.util.regex.Pattern.compile("(?i)\\s+PROGRESS(?:\\s+(\\d+))?$");
+
+    private static Subscribe parseBody(String sql) {
         int where = findWhere(sql);
         if (where < 0) {
             return parseHead(sql);

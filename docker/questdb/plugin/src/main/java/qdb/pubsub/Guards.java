@@ -30,6 +30,29 @@ final class Guards {
     }
 
     /**
+     * Should a PROGRESS subscriber be sent a progress row now?
+     *
+     * @param covered        seqTxn the hub has fully processed (and this subscriber's snapshot covers): everything
+     *                       up to it that matches the subscriber is already queued behind it
+     * @param queuedTxn      seqTxn of the newest row or progress row queued for the subscriber
+     * @param progressUnsent the newest queued row is a progress row the socket has not taken yet (never stack them)
+     * @param lastRowMs      when the newest row (data or progress) was queued
+     * @param lastProgressMs when the newest progress row was queued
+     * @param minMs          minimum gap between two progress rows triggered by passing transactions
+     * @param idleMs         heartbeat: a progress row at least this often even when nothing happens
+     */
+    static boolean progressDue(long covered, long queuedTxn, boolean progressUnsent, long nowMs, long lastRowMs,
+                               long lastProgressMs, long minMs, long idleMs) {
+        if (progressUnsent) {
+            return false;
+        }
+        if (covered > queuedTxn) {
+            return nowMs - lastProgressMs >= minMs;   // transactions passed that produced nothing for this subscriber
+        }
+        return nowMs - Math.max(lastRowMs, lastProgressMs) >= idleMs;   // idle heartbeat
+    }
+
+    /**
      * The expiry in epoch milliseconds from the claims the authenticator already parsed and verified
      * ({@code Jwt.Claims.expSeconds}); Long.MAX_VALUE when there are none (a plain admin user/password, or
      * a value that would overflow).

@@ -45,6 +45,8 @@ final class TableHub {
     static final byte OP_UPDATE = 1;
     static final byte OP_UPSERT = 2;
     static final byte OP_SNAPSHOT = 3;
+    /** progress marker (PROGRESS subscriptions only): no data, {@code qdb_seq_txn} = "complete up to this txn" */
+    static final byte OP_PROGRESS = 4;
 
     private static final Log LOG = LogFactory.getLog(TableHub.class);
     final TableToken token;
@@ -278,6 +280,14 @@ final class TableHub {
     long appliedSeqTxn() {
         long w = engine.getTableSequencerAPI().getTxnTracker(token).getWriterTxn();
         return w < 0 ? published : w;
+    }
+
+    /** Lets PROGRESS subscribers queue their marker; call after {@link #poll()} (it never reads the WAL). */
+    void tickProgress(long nowMillis) {
+        final long p = published;
+        for (int i = 0, n = subs.size(); i < n; i++) {
+            subs.get(i).onProgress(p, nowMillis);
+        }
     }
 
     /** @return true when it did work */

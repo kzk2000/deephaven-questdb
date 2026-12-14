@@ -24,7 +24,7 @@ once they are merged and verified.
   bundles pub/sub (`qdb.pubsub`), access control (`qdb.acl`) and the cold tier (`qdb.tier`).
   It is started in place of QuestDB's `ServerMain` (`docker/questdb/Dockerfile` CMD), so the
   split must keep the startup class and the module layout working.
-- **Pub/sub `PROGRESS` marker**: an opt-in synthetic row per transaction that yields no rows,
+- **Pub/sub `PROGRESS` marker** (implemented on `questdb-plugin/progress`, see the plugin README; client changes outstanding): an opt-in synthetic row per transaction that yields no rows,
   and one per idle interval. It lets the Java TDS catch up without timeouts and keeps the stall
   watchdog safe on quiet tables. To be built on top of the QuestDB 10.3.0 branch.
 - **Deephaven 43.2** once `ghcr.io/deephaven/server-ui:43.2` is published (the 43.2 source

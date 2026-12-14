@@ -82,6 +82,13 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
     private String errMessage;
     private long errRequestId;
     boolean detachFromHub;
+    // PROGRESS option (see Guards.progressDue): markers are ordinary rows with qdb_op = OP_PROGRESS
+    private boolean progress;
+    private long progressIdleMs;
+    private long queuedTxn;           // seqTxn of the newest row or marker queued
+    private long lastRowMs, lastProgressMs;
+    private boolean lastQueuedProgress; // the newest queued row is a marker (cleared when a batch is sent)
+    private final MappedRecord progressRow = new MappedRecord();
     // per-subscriber row filter (SUBSCRIBE ... WHERE sym IN (...)): SYMBOL column index, values
     private int filterCol = -1;
     private final io.questdb.std.CharSequenceHashSet filterValues = new io.questdb.std.CharSequenceHashSet();
@@ -387,6 +394,38 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
 
     void setStartSeq(long seq) {
         this.startSeq = seq;
+        this.queuedTxn = seq; // the snapshot (or the start position) already covers everything up to it
+        this.lastRowMs = this.lastProgressMs = System.currentTimeMillis();
+    }
+
+    /** Enables progress markers; {@code idleMs} <= 0 = the server default. Call before the snapshot rows arrive. */
+    void enableProgress(long idleMs) {
+        progress = true;
+        progressIdleMs = idleMs > 0 ? idleMs : cfg.progressIdleMillis;
+        int n = defs.size() - 2; // table columns; the last two are qdb_op and qdb_seq_txn
+        int[] nulls = new int[n];
+        java.util.Arrays.fill(nulls, -1);
+        progressRow.of(io.questdb.cairo.sql.NullRecord.INSTANCE, nulls, n);
+    }
+
+    @Override
+    public void onProgress(long publishedSeqTxn, long nowMillis) {
+        if (!progress || !streaming || finite || startSeq == Long.MAX_VALUE) {
+            return;
+        }
+        final long covered = Math.max(publishedSeqTxn, startSeq);
+        if (!Guards.progressDue(covered, queuedTxn, lastQueuedProgress && batch.getRowCount() > 0, nowMillis,
+                lastRowMs, lastProgressMs, cfg.progressMinMillis, progressIdleMs)) {
+            return;
+        }
+        if (batch.getRowCount() == 0) {
+            batch.beginBatch(defs, null, dict);
+        }
+        progressRow.stream(TableHub.OP_PROGRESS, covered);
+        batch.appendRow(progressRow);
+        queuedTxn = covered;
+        lastRowMs = lastProgressMs = nowMillis;
+        lastQueuedProgress = true;
     }
 
     @Override
@@ -409,6 +448,12 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
             batch.beginBatch(defs, null, dict);
         }
         batch.appendRow(row);
+        if (progress) {
+            // rows of one transaction share its seqTxn; a snapshot row carries the snapshot's
+            queuedTxn = Math.max(queuedTxn, row.getLong(defs.size() - 1));
+            lastRowMs = System.currentTimeMillis();
+            lastQueuedProgress = false;
+        }
         if (batch.getRowCount() > cfg.maxPendingRows) {
             endWithError(QwpConstants.STATUS_LIMIT_EXCEEDED,
                     "subscriber too slow: more than " + cfg.maxPendingRows + " rows pending; resnapshot and resubscribe");

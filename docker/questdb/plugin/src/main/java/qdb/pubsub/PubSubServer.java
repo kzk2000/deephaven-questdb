@@ -101,6 +101,7 @@ public final class PubSubServer implements AutoCloseable {
                     if (!h.isEmpty()) {
                         try {
                             work |= h.poll();
+                            h.tickProgress(System.currentTimeMillis());
                         } catch (Throwable t) {
                             if (!tableChanged(h)) {
                                 throw t;
@@ -281,6 +282,9 @@ public final class PubSubServer implements AutoCloseable {
                 return null;
             }
             c.setStartSeq(start);
+            if (req.progressMillis >= 0) {
+                c.enableProgress(req.progressMillis);
+            }
             hub.add(c);
             c.detachFromHub = false;
             LOG.info().$("pubsub subscribed [remote=").$(c.remote()).$(", table=").$(req.table)

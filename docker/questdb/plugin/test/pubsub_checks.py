@@ -304,6 +304,75 @@ ok(
     f"ALTER ends the stream ({end})",
 )
 
+print("--- PROGRESS marker (qdb_op = 4)")
+PT = "ps_progress"
+sql(f"drop table if exists {PT}")
+sql(f"create table {PT} (ts timestamp, sym symbol, id long) timestamp(ts) partition by hour wal")
+ilp([f"{PT},sym=A id=1i {time.time_ns()}\n"])
+wait_applied(PT)
+OP, TX = "qdb_op", "qdb_seq_txn"
+# opt-in: a plain subscription never sees a marker, not even when idle
+plain = Stream(f"SUBSCRIBE {PT}")
+# idle heartbeat: a quiet table still yields markers (PROGRESS 200 = 200 ms idle interval)
+hb = Stream(f"SUBSCRIBE {PT} PROGRESS 200")
+rows = hb.read(n=3, timeout=5)
+ok(len(rows) >= 3 and all(r[OP] == 4 for r in rows), f"idle table: heartbeat markers ({len(rows)})")
+ok(
+    all(r["id"] is None and r["sym"] is None and r["ts"] is None for r in rows),
+    "marker rows carry NULL data columns",
+)
+applied = one(f"select writerTxn from wal_tables() where name = '{PT}'")
+ok(rows and rows[-1][TX] >= applied, f"marker txn {rows[-1][TX] if rows else None} >= applied {applied}")
+# filtered out: transactions for a symbol the subscriber does not follow move the marker, no data rows
+flt = Stream(f"SUBSCRIBE {PT} WHERE sym IN ('A') PROGRESS 5000")  # long idle: only txn movement can emit
+time.sleep(0.5)
+flt.read(quiet=0.3)
+before = max([r[TX] for r in flt.rows] or [0])
+ilp([f"{PT},sym=B id={100 + i}i {time.time_ns()}\n" for i in range(5)])
+wait_applied(PT)
+applied = one(f"select writerTxn from wal_tables() where name = '{PT}'")
+got = flt.read(quiet=1.0)
+ok(got and all(r[OP] == 4 for r in got), f"filtered-out txn: marker only, no data row ({len(got)})")
+ok(got and max(r[TX] for r in got) >= applied > before, f"marker reaches applied txn {applied}")
+# never ahead of rows: every data row of txn T arrives before a marker with txn >= T
+mixed = Stream(f"SUBSCRIBE {PT} PROGRESS 100")
+time.sleep(0.5)
+for i in range(20):
+    ilp([f"{PT},sym=A id={1000 + i}i {time.time_ns()}\n"])
+    time.sleep(0.02)
+wait_applied(PT)
+time.sleep(1.5)
+mixed.read(quiet=0.5)
+seen_max_marker, bad = 0, 0
+for r in mixed.rows:
+    if r[OP] == 4:
+        seen_max_marker = max(seen_max_marker, r[TX])
+    elif r[TX] <= seen_max_marker:
+        bad += 1  # a data row behind a marker that already claimed its txn
+ok(sum(1 for r in mixed.rows if r[OP] != 4 and r["id"] >= 1000) == 20, "all 20 rows delivered with markers on")
+ok(bad == 0, f"no data row arrives after a marker that covers it ({bad})")
+ok(not any(r[OP] == 4 for r in plain.rows + plain.read(quiet=0.5)), "plain subscription: no markers")
+# rate limit: a txn burst does not produce one marker per txn
+burst = Stream(f"SUBSCRIBE {PT} WHERE sym IN ('Z') PROGRESS 60000")
+time.sleep(0.5)
+burst.read(quiet=0.3)
+n0 = len(burst.rows)
+for i in range(60):
+    ilp([f"{PT},sym=B id={5000 + i}i {time.time_ns()}\n"])
+    time.sleep(0.01)
+wait_applied(PT)
+time.sleep(1.0)
+burst.read(quiet=0.5)
+nm = len(burst.rows) - n0
+ok(0 < nm <= 12, f"60 filtered txns -> a few markers, rate limited ({nm})")
+# SNAPSHOT + PROGRESS and SINCE + PROGRESS parse and start with the snapshot rows, then markers
+snap = Stream(f"SUBSCRIBE {PT} SNAPSHOT ALL PROGRESS 200")
+rows = snap.read(n=5, timeout=5)
+ok(any(r[OP] == 3 for r in rows) and any(r[OP] == 4 for r in snap.read(n=1, timeout=5) + rows), "SNAPSHOT + PROGRESS")
+bad_opt = Stream(f"SUBSCRIBE {PT} PROGRESS 5")
+ok(bad_opt.wait_end(5) is not None, "PROGRESS 5 (< 10 ms) is rejected")
+sql(f"drop table if exists {PT}")
+
 sql(f"drop materialized view if exists {MV}")
 sql(f"drop table if exists {T}")
 print(f"passed={PASS} failed={FAIL}")
