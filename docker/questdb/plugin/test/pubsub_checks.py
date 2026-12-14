@@ -535,18 +535,26 @@ burst = Stream(f"SUBSCRIBE {PT} WHERE sym IN ('Z') PROGRESS 60000")
 time.sleep(0.5)
 burst.read(quiet=0.3)
 n0 = len(burst.rows)
+t_burst = time.time()
 for i in range(60):
     ilp([f"{PT},sym=B id={5000 + i}i {time.time_ns()}\n"])
     time.sleep(0.01)
 wait_applied(PT)
+t_burst = time.time() - t_burst
 time.sleep(1.0)
 burst.read(quiet=0.5)
 nm = len(burst.rows) - n0
-ok(0 < nm <= 12, f"60 filtered txns -> a few markers, rate limited ({nm})")
+# at most one marker per pubsub.progress.min.millis (100) while the txns pass, whatever the burst took
+cap = int(t_burst / 0.1) + 3
+ok(0 < nm <= min(cap, 30), f"60 filtered txns in {t_burst:.2f} s -> {nm} markers, rate limited (<= {cap})")
 # SNAPSHOT + PROGRESS and SINCE + PROGRESS parse and start with the snapshot rows, then markers
 snap = Stream(f"SUBSCRIBE {PT} SNAPSHOT ALL PROGRESS 200")
-rows = snap.read(n=5, timeout=5)
-ok(any(r[OP] == 3 for r in rows) and any(r[OP] == 4 for r in snap.read(n=1, timeout=5) + rows), "SNAPSHOT + PROGRESS")
+rows = snap.read(quiet=1.0, timeout=3)  # every snapshot row, then heartbeat markers (200 ms idle)
+ops = [r[OP] for r in rows]
+ok(
+    3 in ops and 4 in ops and max(i for i, o in enumerate(ops) if o == 3) < ops.index(4),
+    f"SNAPSHOT + PROGRESS: snapshot rows ({ops.count(3)}) first, then markers ({ops.count(4)})",
+)
 bad_opt = Stream(f"SUBSCRIBE {PT} PROGRESS 5")
 ok(bad_opt.wait_end(5) is not None, "PROGRESS 5 (< 10 ms) is rejected")
 sql(f"drop table if exists {PT}")

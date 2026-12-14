@@ -285,8 +285,21 @@ final class TableHub {
     /** Lets PROGRESS subscribers queue their marker; call after {@link #poll()} (it never reads the WAL). */
     void tickProgress(long nowMillis) {
         final long p = published;
-        for (int i = 0, n = subs.size(); i < n; i++) {
-            subs.get(i).onProgress(p, nowMillis);
+        for (int i = 0; i < subs.size(); i++) {
+            Subscriber s = subs.get(i);
+            try {
+                s.onProgress(p, nowMillis);
+            } catch (Throwable t) {
+                // Never let one subscriber's marker fail the loop on every turn (it did, ~600 times a
+                // second): log once, end that subscriber, keep the others.
+                LOG.error().$("pubsub progress marker failed, ending the subscriber [table=")
+                        .$(token.getTableName()).$(", error=").$(t).I$();
+                subs.remove(i--);
+                if (subs.isEmpty()) {
+                    idleSince = nowMillis;
+                }
+                s.onFailure(QwpConstants.STATUS_INTERNAL_ERROR, "progress marker failed: " + t);
+            }
         }
     }
 

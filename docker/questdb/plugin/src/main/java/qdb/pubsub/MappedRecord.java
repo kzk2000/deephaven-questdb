@@ -1,12 +1,15 @@
 package qdb.pubsub;
 
+import io.questdb.cairo.GeoHashes;
 import io.questdb.cairo.arr.ArrayView;
-import io.questdb.cairo.sql.NullRecord;
 import io.questdb.cairo.sql.Record;
 import io.questdb.std.BinarySequence;
 import io.questdb.std.Decimal128;
 import io.questdb.std.Decimal256;
+import io.questdb.std.Decimals;
 import io.questdb.std.Long256;
+import io.questdb.std.Long256Impl;
+import io.questdb.std.Numbers;
 import io.questdb.std.str.Utf8Sequence;
 
 /**
@@ -16,7 +19,50 @@ import io.questdb.std.str.Utf8Sequence;
  * Zero-copy: every getter delegates.
  */
 final class MappedRecord implements Record {
-    private static final Record NULL = NullRecord.INSTANCE;
+    /**
+     * The value of an absent column (a column the source row does not have, every data column of a PROGRESS
+     * marker): QuestDB's SQL NULL of each type. Not {@code io.questdb.cairo.sql.NullRecord}: on 10.2.0 that
+     * class overrides nothing, so every getter throws UnsupportedOperationException (the PROGRESS marker's
+     * designated timestamp made the hub loop throw ~600 times a second and no marker was ever sent).
+     */
+    static final Record NULL = new Record() {
+        @Override public ArrayView getArray(int col, int columnType) { return null; }
+        @Override public BinarySequence getBin(int col) { return null; }
+        @Override public long getBinLen(int col) { return -1; }
+        @Override public boolean getBool(int col) { return false; }
+        @Override public byte getByte(int col) { return 0; }
+        @Override public char getChar(int col) { return 0; }
+        @Override public long getDate(int col) { return Numbers.LONG_NULL; }
+        @Override public byte getDecimal8(int col) { return Decimals.DECIMAL8_NULL; }
+        @Override public short getDecimal16(int col) { return Decimals.DECIMAL16_NULL; }
+        @Override public int getDecimal32(int col) { return Decimals.DECIMAL32_NULL; }
+        @Override public long getDecimal64(int col) { return Decimals.DECIMAL64_NULL; }
+        @Override public void getDecimal128(int col, Decimal128 sink) { sink.ofRawNull(); }
+        @Override public void getDecimal256(int col, Decimal256 sink) { sink.ofRawNull(); }
+        @Override public double getDouble(int col) { return Double.NaN; }
+        @Override public float getFloat(int col) { return Float.NaN; }
+        @Override public byte getGeoByte(int col) { return GeoHashes.BYTE_NULL; }
+        @Override public short getGeoShort(int col) { return GeoHashes.SHORT_NULL; }
+        @Override public int getGeoInt(int col) { return GeoHashes.INT_NULL; }
+        @Override public long getGeoLong(int col) { return GeoHashes.NULL; }
+        @Override public int getIPv4(int col) { return Numbers.IPv4_NULL; }
+        @Override public int getInt(int col) { return Numbers.INT_NULL; }
+        @Override public long getLong(int col) { return Numbers.LONG_NULL; }
+        @Override public long getLong128Hi(int col) { return Numbers.LONG_NULL; }
+        @Override public long getLong128Lo(int col) { return Numbers.LONG_NULL; }
+        @Override public Long256 getLong256A(int col) { return Long256Impl.NULL_LONG256; }
+        @Override public Long256 getLong256B(int col) { return Long256Impl.NULL_LONG256; }
+        @Override public short getShort(int col) { return 0; }
+        @Override public CharSequence getStrA(int col) { return null; }
+        @Override public CharSequence getStrB(int col) { return null; }
+        @Override public int getStrLen(int col) { return -1; }
+        @Override public CharSequence getSymA(int col) { return null; }
+        @Override public CharSequence getSymB(int col) { return null; }
+        @Override public long getTimestamp(int col) { return Numbers.LONG_NULL; }
+        @Override public Utf8Sequence getVarcharA(int col) { return null; }
+        @Override public Utf8Sequence getVarcharB(int col) { return null; }
+        @Override public int getVarcharSize(int col) { return -1; }
+    };
     private Record base;
     private int[] map;
     private int n;
@@ -103,6 +149,21 @@ final class MappedRecord implements Record {
     @Override
     public void getDecimal256(int col, Decimal256 sink) {
         src(col).getDecimal256(c(col), sink);
+    }
+
+    @Override
+    public byte getDecimal8(int col) {
+        return src(col).getDecimal8(c(col));
+    }
+
+    @Override
+    public short getDecimal16(int col) {
+        return src(col).getDecimal16(c(col));
+    }
+
+    @Override
+    public int getDecimal32(int col) {
+        return src(col).getDecimal32(c(col));
     }
 
     @Override

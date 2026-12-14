@@ -407,7 +407,7 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
         int n = defs.size() - 2; // table columns; the last two are qdb_op and qdb_seq_txn
         int[] nulls = new int[n];
         java.util.Arrays.fill(nulls, -1);
-        progressRow.of(io.questdb.cairo.sql.NullRecord.INSTANCE, nulls, n);
+        progressRow.of(MappedRecord.NULL, nulls, n); // every data column absent = NULL
     }
 
     @Override

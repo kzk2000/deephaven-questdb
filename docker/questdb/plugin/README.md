@@ -133,7 +133,11 @@ and ordering are the batch's own) and `T` never decreases. Markers are sent
 one per `pubsub.progress.min.millis` (100), and (b) as a heartbeat every idle interval
 (`pubsub.progress.idle.millis`, default 1000, or the `<ms>` given, 10 to 3,600,000), even when the table is
 idle. A marker is not queued while the previous one is still unsent (a blocked client gets one, not a
-pile). Clients that do not say `PROGRESS` see no change at all.
+pile). Clients that do not say `PROGRESS` see no change at all. The marker's NULL cells come from
+`MappedRecord.NULL` (QuestDB's NULL of every type): `io.questdb.cairo.sql.NullRecord` overrides no getter on
+10.2.0, so encoding the NULL designated timestamp threw `UnsupportedOperationException` in the hub loop ~600
+times a second and no marker was ever sent (fixed 2026-12-13; `test/unit/NullRecordCheck.java`). A marker that
+still fails to encode is logged once and ends only that subscriber (`progress marker failed`), never the loop.
 
 Why a row and not a new frame type: QWP clients (the Java client 1.3.x used by the Deephaven plugin,
 the Python SDK 6.1.0) reject message kinds they do not know, and a zero-row RESULT_BATCH cannot carry
@@ -350,7 +354,7 @@ All take `QDB_HTTP` / `QDB_PUBSUB` and create and drop throwaway tables; never p
 | `test/hub_multiwal.py` | many concurrent WALs: exactly-once, in order, latency; ALTER ends the stream and `SINCE` resumes |
 | `test/snapshot_limit.py` | a 3M-row `SNAPSHOT ALL` over `pubsub.max.pending.rows`: fails fast with the message, scan aborted, bystander gap, the ended subscriber not registered (hub closes idle with its client still connected) |
 | `test/acl_checks.py` | `qdb.acl`: REST, QWP, ILP/HTTP and pub/sub grants, column grants, revoke mid-stream, a stream ending at its token's `exp`, a removed group grant, expired and forged tokens, system-admin functions (`files()`, `glob()`, `reload_config()`) denied to non-admins |
-| `test/unit/run.sh <QuestDB runtime dir>` | pure logic (`Guards`: dropped-table decision, handshake cap/timeout, JWT `exp` from Bearer/Basic, PROGRESS emit rules and syntax); compiles the plugin, no server, JDK 25 on PATH |
+| `test/unit/run.sh <QuestDB runtime dir>` | pure logic (`Guards`: dropped-table decision, handshake cap/timeout, JWT `exp` from Bearer/Basic, PROGRESS emit rules and syntax) and `NullRecordCheck` (every getter of an absent column / PROGRESS marker cell returns NULL, run with the runtime's own java); compiles the plugin, no server, JDK 25 on PATH |
 | `test/tier/` | cold storage (`tier/README.md`) |
 | `test/_qdb.py` | shared REST helper of these scripts (`QDB_HTTP`, or `QDB_HOST` + `QDB_HTTP_PORT`; default localhost:9000) |
 
