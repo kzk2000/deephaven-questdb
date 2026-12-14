@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
 # A newer push to the same ref supersedes the run in progress.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}

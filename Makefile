@@ -3,6 +3,10 @@
 # bash is required for `read -n` and `[[ ]]` in the clean target
 SHELL := /bin/bash
 
+# No __pycache__ from host-side Python (tests, scripts): data/deephaven/notebooks is the
+# Deephaven IDE's file tree. The Deephaven image sets the same variable.
+export PYTHONDONTWRITEBYTECODE := 1
+
 .PHONY: help backup restore restore-drill build build_with_drop up down restart clean rebuild ps logs logs-dh logs-qdb logs-cf test pytest health urls format lock-cryptofeed lock-deephaven cold-up cold-down
 
 help:
