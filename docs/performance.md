@@ -1,0 +1,108 @@
+# Measured numbers
+
+Every number here was measured on this stack on the date given and is not a guarantee. "2026-12" means the
+December 2026 trades-writer / shared-writer work (the exact day was not recorded); "undated" means the old
+docs gave no date (all before 2026-12-13). Hardware: a 12-core host,
+QuestDB 10.2.0 and Deephaven 43.1 unless stated. The rules the numbers led to are in
+[CLAUDE.md](../CLAUDE.md) and the topic guides, which link here.
+
+## End-to-end latency
+
+| What | Result | Date, setup |
+|---|---|---|
+| Rows visible in QuestDB after the tick | ~20-150 ms (QWP); ILP/HTTP defaults ~560 ms median | undated |
+| Deephaven push table, receipt -> listener | ~3 ms p50 at a 2 ms producer flush | 2026-10, test QuestDB, 300 rows/s |
+| Push table seen in Deephaven p50 / p99 (flush 2 / 10 / 100 ms) | 3.2 / 50, 6.8 / 62, 59 / 133 ms | 2026-10: Deephaven 42.6, QuestDB 10.0.1, 2 vCPU, 300 rows/s, 1 % exact re-sends |
+| Same, cycle-paced instead of `requestRefresh` (250 ms / 100 ms cycle, 100 ms flush) | 182 / 335 and 111 / 190 ms | same |
+| Deephaven 43.1 vs 42.7 side by side (p50 / p99 seen in Deephaven) | 58 / 108 vs 59 / 109 ms at a 100 ms flush; 10.4 / 31 vs 10.7 / 32 ms at a 10 ms flush | 2026-12-05, test QuestDB 10.1.0 |
+| Shared writer, 10 min each, live stack | orderbooks commits/s 62.4 -> 18.4 (2.8 -> 9.3 rows/commit); QuestDB 4.64 -> 3.50 cores; receipt -> pushed p50/p90/p99 44/60/92 -> 34/55/80 ms; worker loop lag p99 unchanged (max 3-8 ms, writer 8 ms) | 2026-12 (173 orderbooks rows/s, 57 bbo rows/s, per-process senders vs one shared writer). A 5 min repeat of the old mode under host load 22: 4.22 cores, 47/67/106 ms |
+| Hard kill of the shared writer | restarted by the supervisor in ~1 s, no receipt gap above the usual 0.4 s on any exchange/symbol | 2026-12, before acks were added |
+| Live baseline `SUBSCRIBE trades` (client receipt stamps) | arrival - `timestamp` p50 47.7 / p90 62.5 / p99 83.0 / max 127.9 ms (3 min, 12,334 rows) | 2026-12, before the writer stamp |
+| Server-stamp change on `orderbooks` (history) | pub/sub latency 143 / 285 / 563 -> 44 / 58 / 87 ms (p50 / p90 / p99); host subscriber p50 43 ms | 2026-12-05 |
+| Client flush 25 ms vs 50 ms under host load | p50 to the host subscriber 112 -> 184 ms on trades at 25 ms, QuestDB +0.6 cores: 25 is worse, so 50 | 2026-12-05 |
+| Hold-back design (one sender holds rows X ms and commits them time-ordered) | write amp 1.0, ~0.4 cores and ~2.5x fewer bytes written on `trades`, but ~X + 40 ms latency (X = 50: receipt -> visible p50 44 -> 90 ms): not done | 2026-12-05, 8 min of live trades replayed on a throwaway QuestDB |
+
+## Shared writer A/B on a throwaway QuestDB (2026-12)
+
+Setup: QuestDB 10.2.0 `--cpus=2`, 4 synthetic producers on the real handlers (~130 trades/s bursty, ~100
+orderbooks rows/s, ~85 bbo rows/s), 120 s per run, `nice`, host load 7-10. The 2-core cap saturates at 20 ms and
+10 ms flush, so those latencies are CPU-bound and above the live stack's. OLD = per-process senders, 50 ms
+interval flush, trades client stamps, books server stamps. NEW = one stamping writer, adaptive flush.
+
+| Metric | OLD | NEW (50 ms) | NEW 20 ms | NEW 10 ms |
+|---|---|---|---|---|
+| Rows committed with `timestamp` below the max already seen (trades / orderbooks / bbo) | 43.3% / 5.6% / 4.6% (repeat 43.7 / 6.0 / 4.4) | 0 / 0 / 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| `table_write_amp` p50 / p90 / p99, trades | 36 / 3,248 / 12,160 (repeat 4.4 / 3,376 / 12,416) | 1.0 / 1.0 / 1.0 | 1.0 | 1.0 |
+| `table_write_amp`, orderbooks and bbo | 1.0 | 1.0 | 1.0 | 1.0 |
+| WAL commits/s trades / orderbooks / bbo | 55 / 71 / 62 | 19.9 each (the three commit together) | 44-45 / 48 / 45 | 68 / 82 / 66 |
+| QuestDB CPU (docker stats avg) | 2.11 cores (at the cap) | 1.32 | 2.14 | 2.08 (at the cap) |
+| receipt -> pushed p50 / p90 / p99, trades (ms) | 68.5 / 116 / 146 | 31 / 51 / 58 | 22-24 / 58-64 / 81-86 | 42 / 82 / 99 |
+| receipt -> pushed, orderbooks (ms) | 83 / 131 / 166 | 45 / 76 / 99 | 40 / 78 / 112 | 54 / 96 / 127 |
+
+A trailing interval shorter than 50 ms only adds commits and CPU on this host, so `flush_ms` stays 50.
+
+As-of join check (same setup, 40 s, 3 symbols per producer, bursty, conflation on): the receipt join
+(`aj(trades, books, on=["exchange", "symbol", "receipt_timestamp"])`) has 0 look-ahead rows and equals a Python
+reference for every one of 5,046 trades; the designated-timestamp `ASOF JOIN` returned an OLDER book than the
+receipt join for 20.2% of trades (book-receipt difference p50 0 / p90 34 / p99 75.5 / max 99 ms: conflation
+interval + socket hop + flush), with 0 look-ahead rows seen.
+
+## Write amplification history
+
+Source: the `tables()` columns `table_write_amp_*`, `wal_tx_size_*` and merge rate (they do not depend on telemetry).
+
+| Table | Setup | Write amp p50 / p90 / p99 | Date |
+|---|---|---|---|
+| `trades` | DAY partitions, client stamps, DEDUP | ~20,000x (the reason for HOUR partitions) | undated |
+| `trades` | HOUR, client stamps + DEDUP, several writers, live | ~1 / 9,000-14,000 / 65,000-225,000 | 2026-12-05 |
+| `trades` | replay of live trades on a throwaway QuestDB | DEDUP is not the cause (same without it); a 100 ms flush is worse; one shared sender alone lowers p90 ~3x (-0.2 cores) | 2026-12-05 |
+| `orderbooks` | four writers, client stamps | 3,184 / 24,320 / ~52,000 at 63 txn/s, 3 rows/txn; with client stamps again within minutes: p50 552 / p90 20,223 | 2026-12-05 |
+| `orderbooks` | server stamps (history; 16.5k commits after a QuestDB restart reset the histogram) | 1.0 / 1.0 / 1.0, `bbo` 1.0; QuestDB CPU only -10-12% (client 567-576% vs server 507-512% core-percent in an A/B), the rest is per-commit overhead of ~62 txn/s | 2026-12-05 |
+| `orderbooks_1s`, 10 s views | plain `REFRESH IMMEDIATE` (rewrote the open bucket on every base commit) | p50 1,200-2,600 on `orderbooks_1s`, ~300 on the 10 s views: fixed by period refresh | undated |
+| `perps_liquidity` | exchange stamps | p99 ~31,000 (31,488): fixed by the writer stamp | undated |
+
+Receipt -> as-of lookahead of the old `perps_liquidity` stamp (venue book time vs trades): 14 ms Coinbase to
+219 ms Deribit / 401 ms Hyperliquid p50 (2026-12).
+
+## QuestDB CPU and disk
+
+| What | Result | Date |
+|---|---|---|
+| Defaults (12-thread pools, 25 ms flush, ~140 tiny commits/s, ~900 INFO lines/s) | ~6.6 of 12 cores for ~300 rows/s, load average 24-28 | undated |
+| After pools 2/4/4, WAL apply 2, MV refresh 1, logging off, 250 ms flush | ~2.2 cores; all tables HOUR-partitioned ~1.8 cores | undated |
+| 10.2.0 under today's load (50 ms flush, orderbooks on) | 4.4-5.8 cores, mostly per-commit overhead (~62 WAL commits/s before the shared writer), not O3 merges; ~2.1 cores with `INGEST_ORDERBOOKS=0` | undated |
+| Local `sys.telemetry_wal` with `QDB_TELEMETRY_ENABLED=false` alone | ~1.2M rows / 70 MB per 30 min: `QDB_TELEMETRY_DISABLE_COMPLETELY=true` removes it | undated |
+| `QDB_CAIRO_WRITER_DATA_APPEND_PAGE_SIZE` 16M -> 1M | 3.3 GB -> 0.8 GB data dir, nothing else changed (the 16M default preallocated ~700 MB for a few thousand rows of a 42-column table) | undated |
+| Deephaven `UpdateGraph` logging | ~500 INFO lines/min until `-DUpdateGraph.minimumCycleDurationToLogMillis=1000` | undated |
+
+## Ingest, hard kills and replay
+
+- Throwaway QuestDB, shared writer: 0 duplicates and 0 lost acknowledged rows over 10 writer SIGKILLs (spool
+  and no spool), 3 QuestDB restarts, 3 QuestDB SIGKILLs (2026-12). Commit 7878a58 (before ack-after-durable
+  and the resend guards) stored 20 orderbooks and 10 bbo duplicates over 10 writer SIGKILLs.
+- 5 container SIGKILLs lost 6 trades, 23 book, 5 bbo and 1 liquidity rows, all unacknowledged (about one flush
+  window); the per-process design lost its unflushed buffer the same way (2026-12).
+- Spool replay after a writer restart repeats ~6 rows per SIGKILL (frames committed but not yet recorded as
+  acked); DEDUP collapses them (2026-12).
+- Writer start-up (`prepare`): ~0.25 s.
+- Send path: `send_book` p50 ~11 us; frame -> writer 1.1 ms.
+- One core, synthetic messages (our code only): trades ~175k msg/s, quotes ~250k msg/s, books ~70k updates/s
+  conflated to one row per symbol per 250 ms; trade path 2.2 us vs 3.8 us before (1.8x) (see INGEST.md "Sizing").
+- Synthetic feeds into a real QuestDB, 3 workers, 320 symbols, ~2.6k msg/s, 20 s: 32,320 trades sent = stored,
+  8,320 quote changes = 8,320, 618 books = 618 (2026-10-17).
+
+## Reads
+
+| What | Result | Date |
+|---|---|---|
+| 5,000 trade rows over QWP vs the Postgres wire (the wire is retired) | 34 ms vs 74 ms | undated |
+| `SNAPSHOT 15m` of ~280k trade rows: another subscriber's max gap | 1.0-1.4 s with the old multi-scan snapshot; 0.24-0.46 s (~235k rows) with one pinned scan | 2026-12-05 |
+| Deephaven plugin exactness (`verify.py`) | 100k rows at 5k rows/s exact; QuestDB restart mid-stream: 4 resubscribes, 1,501 re-sent rows dropped, 0 lost | 2026-10 |
+| Cold storage | `e2e.py` ALL PASSED 302 s; `stress.py` 2,284 inserts, 761 late into old partitions, 27,364 rows exact on both nodes | 2026-12-05 |
+| Storage-policy checks | 31/31 on the 10.2.0 test image | 2026-12-05 |
+| Backup / restore | `make backup` ~1 min for 2 GB, ~9 GB of partition versions added by live writes meanwhile; a ~10 min checkpoint hold grew the data dir 2 GB -> 42 GB; `make restore-drill` ~30 s for 2.2 GB | undated |
+| whole-orderbooks table lost to the hourly TTL | 385,052 published rows lost within the hour by an unbounded backend: why `orderbooks_live.py` bounds `history_seconds` | undated |
+| deephaven.ui coin switch + preset click | 4 `KeyError: 'Key 0 not initialized'` tracebacks (cosmetic, upstream), 0 per minute idle | undated |
+
+Java TDS exactness and latency on a live stack are not yet recorded (see [plans/java-tds.md](plans/java-tds.md)).
+The retired Python TableDataService measurements are in `git show fbe544c:CLAUDE.md` ([history](history/README.md)).

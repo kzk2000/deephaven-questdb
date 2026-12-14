@@ -230,6 +230,19 @@ A user (or Claude, `app_publish`) publishes a notebook as an always-on app; view
 - Without an IdP, `PORTAL_AUTH=local` runs the portal with its own users file (PBKDF2 passwords,
   `portal.py hash-password`), e.g. for a single-host trial; the compose setup uses SSO.
 
+## Gotchas
+
+- `PORTAL_AUTH=proxy` (the tenant setup): the portal trusts `X-Auth-Request-*` headers only when the request carries
+  Traefik's `X-Qdb-Proxy-Secret`. Traefik >= 3.6 routes `dh.<domain>` (portal), `<user>.<domain>` (user servers),
+  `auth.<domain>` (oauth2-proxy) and `keycloak.<domain>` (bundled IdP, profile `keycloak`, Postgres); every portal and
+  server request passes forward-auth (servers also `portal:/authz`: owner or admin only); the MCP endpoint is
+  `mcp.<domain>` (port 8081). The portal writes and refreshes each user's QuestDB token at `/run/qdb/token` in the
+  user container (`QDB_TOKEN_FILE`).
+- Keycloak's "external" SSL policy refuses this stack's 100.223.1.0/24 subnet: setup sets `none` for http and `all`
+  behind TLS. Keycloak 26 requires email, first and last name (`sso-user.sh` sets them). The realm is imported only
+  on the first start (update redirect URIs by hand afterwards).
+- Pinned versions: `PYDEEPHAVEN_VERSION` in `docker/portal/Dockerfile`, the IDE patch in `docker/portal/ide-patch/`.
+
 ## Environment variables of the portal (selection)
 
 | Variable | Default | Meaning |

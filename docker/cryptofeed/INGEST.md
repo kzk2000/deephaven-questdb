@@ -67,7 +67,7 @@ feeds.yaml ─▶ supervisor ─┬─ worker 0 (uvloop) ── connections: bin
       on disk: measured ~6 rows per SIGKILL on a test table): same bytes, same stamps, so DEDUP
       collapses them. `trades` keys `(timestamp, exchange, symbol, trade_id)`; `orderbooks`, `bbo`,
       `perps_liquidity` now `(timestamp, exchange, symbol, receipt_timestamp)` (receipt in the key
-      so rows sharing a stamp under opt-in server stamps are never merged). (2) A producer resend
+      so rows sharing a stamp are never merged). (2) A producer resend
       of a frame the writer, or its killed predecessor, already stored: it would get a new stamp,
       invisible to DEDUP. Trades: the trade-id guard. The other three: `ResendGuard` in
       `shared_writer.py`, `(kind, exchange, symbol, receipt ns)` of the last `QUESTDB_SEEN_BOOKS`

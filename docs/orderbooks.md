@@ -57,6 +57,15 @@ metrics (`perps_liquidity`) are computed at ingest from the full in-memory book,
 - QuestDB's smallest TTL unit is `HOURS`, and TTL must be a multiple of the partition size, so 1 hour
   is the minimum for `orderbooks`. Because whole partitions expire, expect roughly 1-2 hours of
   raw rows.
+- `orderbooks_1s` (and `perps_trades_10s`) are `REFRESH IMMEDIATE PERIOD (LENGTH 5s DELAY 1s)` / `(LENGTH 10s DELAY 2s)`
+  (`PERIOD_REFRESH`; `ensure_period_refresh` compares `materialized_views()` `period_length` / `period_delay` and
+  alters only when they differ). Plain `PERIOD (SAMPLE BY INTERVAL)` lost the last rows of ~1% of seconds (commits
+  land up to ~100 ms after their timestamp), hence the delay; plain `IMMEDIATE` rewrote the open bucket on every
+  base commit. Late rows are not lost: a row committed after the period + delay, even minutes old, is merged into the
+  closed bucket within seconds (checked on 10.2.0). Because `orderbooks` / `bbo` are stamped at append time, a replay
+  never reopens an `orderbooks_1s` bucket; a spool replay of `trades` after an outage still lands in
+  `perps_trades_10s`. Init drops the retired `spot_trades_10s` with `DROP ... IF EXISTS`, which does not end
+  subscriptions on `trades`.
 - `init_questdb_tables.py` creates the table with these settings. A table created earlier with a
   different partitioning must be dropped (together with `orderbooks_1s`) and recreated. Stop
   cryptofeed first, otherwise ingest auto-creates the table with default settings.

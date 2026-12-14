@@ -300,11 +300,27 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
   was subscribed; check with `SELECT * FROM reader_pool()`: no row of the table with an `owner_thread_id`
   while idle). Each subscriber gets QuestDB's own `QwpResultBatchBuffer` encoding: its
   connection-scoped symbol dictionary, Gorilla timestamps and credit flow control.
+- **Snapshots** are one scan stamped with the seqTxn of the `TableReader` its cursor is pinned to
+  (`PinningContext` records the readers `getCursor()` acquires); it used to rescan up to 5 times because the
+  applied txn always moved, blocking the single hub thread (another subscriber's max gap 1.0-1.4 s per
+  `SNAPSHOT 15m` of ~280k trade rows, 2026-12-05; 0.24-0.46 s now, see
+  [performance.md](../../../docs/performance.md)). A snapshot is buffered whole, so it is effectively capped by
+  `pubsub.max.pending.rows` (2,000,000): over it the subscriber gets "subscriber too slow ... resnapshot and
+  resubscribe" (`trades` already holds more, so `SNAPSHOT ALL` on it fails: use a window or `SINCE`). The scan stops
+  at the row that trips the limit and the ended connection is not registered with the hub (both used to run on).
+  Chunked snapshot streaming was evaluated and not done: one thread shares scan, live tail and sockets.
+  `SNAPSHOT <n>s|m|h|d` takes its bound from the engine clock (SQL `now()` is epoch 0 in the plugin's context and
+  streamed the whole table). Symbol keys are resolved per transaction (`SymbolMapDiff`), not with WalReader's
+  segment-cumulative map. Unauthenticated connections hold ~18 KB until the upgrade succeeds: they are capped
+  (`pubsub.max.pending.handshakes` 256, counting only handshakes older than 250 ms; `.per.address` 16) and closed
+  after `pubsub.handshake.timeout.millis` (5000). The "hub fell behind the WAL purge" error is the symptom of a hub
+  that fell behind (the per-WAL `WalReader` fixed the cause: an mremap per event under the FdCache lock).
 - **Wire compatibility.** Frames are written by QuestDB's `QwpEgressFrameWriter` and
   `QwpResultBatchBuffer`. The handshake uses `QwpIngressHttpProcessor.writeResponse`, followed
   by `SERVER_INFO`, the same sequence as the built-in `/read/v1` endpoint.
 - **Separate port.** QuestDB's HTTP dispatcher cannot park a query and wake it on an external
   event. A never-ending result would therefore pin a network worker on port 9000.
+- **Grants file** (`QDB_ACL_GRANTS_FILE`) is hot-reloaded on change; REST, QWP and the :9010 port share one `AclSecurityContext` through QuestDB's `FactoryProvider` hook, and `/settings` is read-only.
 - **Version lock.** The plugin uses internal, unstable APIs. Rebuild for every QuestDB upgrade,
   and compile it against each new tag (`docker compose build questdb`; there is no CI).
 

@@ -8,6 +8,10 @@ architecture, data model, operating modes, persistence and validation limits.
 |---|---|
 | Current services and local review deployment | [Architecture and operations](CURRENT_STATUS.md) |
 | Planned and in-flight work | [Roadmap](ROADMAP.md) |
+| Compose limits, Makefile, backup / restore, CI, health check, upgrade runbook | [Operations](operations.md) |
+| Every measured number, with its date | [Performance](performance.md) |
+| Notebooks, Python libraries, dashboards, Java TDS in notebooks | [Notebooks](notebooks.md) |
+| Perps, liquidity metrics, top of book, venue quirks | [Perps](perps.md) |
 | Venues, symbols, workers, conflation, synthetic feeds | [Ingestion](../docker/cryptofeed/INGEST.md) |
 | SSO, users, ACL configuration, apps, Claude/MCP | [Portal](../docker/portal/README.md) |
 | Applied-WAL push protocol and access control | [QuestDB plugin](../docker/questdb/plugin/README.md) |
