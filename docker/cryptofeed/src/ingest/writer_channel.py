@@ -36,16 +36,16 @@ of frames the writer has received on THIS connection and made durable against it
 in its QuestDB sender's store-and-forward spool after a flush (QUESTDB_SF_DIR set, the
 default), or confirmed by QuestDB (no spool). Sent at most once per flush, never per row.
 
-Producers (BooksClient) never block: a frame is appended to a bounded in-memory backlog and
+Producers (WriterClient) never block: a frame is appended to a bounded in-memory backlog and
 sent with a non-blocking socket from the caller's thread (the event loop). A frame leaves the
 backlog only when the writer acknowledged it, not when the kernel took it: after a lost
 connection (writer crash or restart) every unacknowledged frame is sent again, in order and
 flagged, on the next connection. Duplicates are prevented on the writer side (see
-books_writer.py: a restarted writer drains its spool to QuestDB and seeds its guards from the
+shared_writer.py: a restarted writer drains its spool to QuestDB and seeds its guards from the
 tables before it accepts a producer). If the writer is down or slow the backlog grows up to
 `max_bytes`, then the oldest frames are dropped and counted (`dropped`, logged; frames the
 writer may already have flushed count too, so it can over-count). A producer killed hard loses
-its unacknowledged frames (about one flush window), like a per-process sender loses its
+its unacknowledged frames (about one flush window), like a sender loses its
 unflushed buffer. Rows keep their own receipt time; the designated timestamp is the writer's.
 """
 
@@ -348,16 +348,16 @@ class FrameParser:
 _ACK = struct.Struct("<Q")
 
 
-class BooksClient:
+class WriterClient:
     """Producer side: non-blocking, bounded, reconnecting, acknowledged. Call from the thread
     that runs the event loop (all feed callbacks do)."""
 
-    def __init__(self, path=None, max_bytes=None, label="books-client", retry_s=0.05):
-        self.path = path or os.environ.get("BOOKS_SOCKET") or DEFAULT_SOCKET
+    def __init__(self, path=None, max_bytes=None, label="writer-client", retry_s=0.05):
+        self.path = path or os.environ.get("WRITER_SOCKET") or DEFAULT_SOCKET
         self.max_bytes = int(
             max_bytes
             if max_bytes is not None
-            else float(os.environ.get("BOOKS_BUFFER_MB", 64)) * 1e6
+            else float(os.environ.get("WRITER_BUFFER_MB", 64)) * 1e6
         )
         self.label = label
         self.retry_s = retry_s
@@ -452,7 +452,7 @@ class BooksClient:
         now = time.monotonic()
         if force or now - self._last_drop_log > 5:
             print(
-                f"[{self.label}] books channel dropped {self._drop_unlogged} rows "
+                f"[{self.label}] writer channel dropped {self._drop_unlogged} rows "
                 f"({self.dropped} in total; backlog bound {self.max_bytes / 1e6:.0f} MB, "
                 f"oversized frame or unacknowledged at close)",
                 flush=True,
@@ -568,7 +568,7 @@ class BooksClient:
                 return
             except OSError as e:  # EPIPE / ECONNRESET: the writer is gone; keep the backlog
                 if e.errno not in (errno.EPIPE, errno.ECONNRESET, errno.ENOTCONN):
-                    print(f"[{self.label}] books channel send failed: {e}", flush=True)
+                    print(f"[{self.label}] writer channel send failed: {e}", flush=True)
                 self._lost()
                 return
             self._off += n
@@ -595,14 +595,14 @@ class BooksClient:
 
 class RoutedWriter:
     """A QuestDBWriter whose trades, orderbooks, bbo and perps_liquidity rows go through the
-    books channel.
+    writer channel.
 
     Everything else (ingest_stats, SQL) is the wrapped writer's own.
     Drop-in for the handlers and the perps callbacks: same method names and arguments."""
 
     def __init__(self, writer, client):
         self._w = writer
-        self.books_client = client
+        self.channel = client
 
     def __getattr__(self, name):
         return getattr(self._w, name)
@@ -612,7 +612,7 @@ class RoutedWriter:
             exchange_ts = book.timestamp
             receipt = receipt_timestamp or exchange_ts or time.time()
             bids, asks = self._w.extract_book(book, depth=depth, size_fn=size_fn)
-            self.books_client.send_book(
+            self.channel.send_book(
                 book.exchange, symbol or book.symbol, bids, asks, receipt, exchange_ts
             )
             return True
@@ -632,7 +632,7 @@ class RoutedWriter:
         receipt_timestamp,
     ):
         receipt = receipt_timestamp or timestamp or time.time()
-        self.books_client.send_bbo(
+        self.channel.send_bbo(
             exchange, symbol, bid_price, bid_size, ask_price, ask_size, timestamp, receipt
         )
 
@@ -640,13 +640,13 @@ class RoutedWriter:
         self.write_bbo(*args)
 
     # Trades: no producer-side replay guard. The writer owns the only guard (seeded for every
-    # exchange, see books_writer): a second, partial one here would not catch what matters (a
+    # exchange, see shared_writer): a second, partial one here would not catch what matters (a
     # resend after a lost writer connection) and costs a dict lookup per trade. A replayed
     # frame is cheap and the writer counts it as `skipped`.
     def write_trade_fields(
         self, exchange, symbol, side, price, size, trade_id, timestamp, receipt_timestamp
     ):
-        self.books_client.send_trade(
+        self.channel.send_trade(
             exchange,
             symbol,
             side,
@@ -660,7 +660,7 @@ class RoutedWriter:
 
     def write_trade(self, data):
         try:
-            self.books_client.send_trade(
+            self.channel.send_trade(
                 data["exchange"],
                 data["symbol"],
                 data["side"],
@@ -688,7 +688,7 @@ class RoutedWriter:
                 table, symbols, columns, exchange_timestamp, receipt_timestamp
             )
         try:
-            self.books_client.send_liquidity(
+            self.channel.send_liquidity(
                 symbols["exchange"],
                 symbols["symbol"],
                 symbols.get("contract_type"),
@@ -701,19 +701,13 @@ class RoutedWriter:
             print(f"Error routing liquidity row: {e}")
             return False
 
-    def seed_seen_trades(self, *args, **kwargs):
-        """The writer seeds the guard; nothing to load here."""
-        return 0
-
     def close(self):
-        self.books_client.close()
+        self.channel.close()
         self._w.close()
 
 
-def route_books(writer, label="producer"):
-    """`writer` itself, or a RoutedWriter around it when the shared books writer is on
-    (BOOKS_SOCKET set by the supervisor for `books_writer: shared`)."""
-    if not os.environ.get("BOOKS_SOCKET"):
-        return writer
+def route_rows(writer, label="producer"):
+    """A RoutedWriter around `writer`: its trades, orderbooks, bbo and perps_liquidity rows go
+    to the shared writer process (socket WRITER_SOCKET, set by the supervisor)."""
     print(f"[{label}] trades, orderbooks and bbo rows go to the shared writer", flush=True)
-    return RoutedWriter(writer, BooksClient(label=label))
+    return RoutedWriter(writer, WriterClient(label=label))

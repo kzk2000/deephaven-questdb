@@ -85,7 +85,7 @@ services:
     <<: *service-defaults
     cpus: 3
     container_name: cryptofeed
-    # the supervisor stops the producers (up to 10 s), then the books writer (up to 10 s: it
+    # the supervisor stops the producers (up to 10 s), then the shared writer (up to 10 s: it
     # reads their last rows and flushes); the 10 s default would kill it mid-drain
     stop_grace_period: 30s
     build:
@@ -95,8 +95,6 @@ services:
       QUESTDB_AUTO_FLUSH_MS: 50
       # adaptive | interval (empty = feeds.yaml flush_mode, default adaptive)
       QUESTDB_FLUSH_MODE: ${QUESTDB_FLUSH_MODE:-}
-      # shared | per_worker: overrides books_writer of feeds.yaml (empty = use the file)
-      BOOKS_WRITER: ${BOOKS_WRITER:-}
       # 0 = no orderbooks rows (spot books channel off, perps books not written; liquidity stays)
       INGEST_ORDERBOOKS: ${INGEST_ORDERBOOKS:-1}
     volumes:

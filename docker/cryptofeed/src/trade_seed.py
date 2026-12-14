@@ -3,21 +3,14 @@ lines about where a bound truncated the window. Pure functions (QuestDBWriter.se
 runs them)."""
 
 
-def seed_query(hours, limit, exchanges, per_key):
-    """The newest ids (replays are of recent trades) of this process's venues, at most `per_key`
-    per (exchange, symbol) within `hours`, newest first, at most `limit` rows."""
-    only = ""
-    if exchanges:
-        only = (
-            " AND exchange IN ("
-            + ",".join("'" + e.replace("'", "''") + "'" for e in exchanges)
-            + ")"
-        )
+def seed_query(hours, limit, per_key):
+    """The newest ids (replays are of recent trades), at most `per_key` per (exchange, symbol)
+    within `hours`, newest first, at most `limit` rows."""
     return (
         "SELECT exchange, symbol, trade_id, cast(timestamp AS LONG) FROM ("
         "SELECT exchange, symbol, trade_id, timestamp, row_number() OVER "
         "(PARTITION BY exchange, symbol ORDER BY timestamp DESC) AS rn FROM trades "
-        f"WHERE timestamp > dateadd('h', -{int(hours)}, now()){only}) "
+        f"WHERE timestamp > dateadd('h', -{int(hours)}, now())) "
         f"WHERE rn <= {int(per_key)} ORDER BY timestamp DESC LIMIT {int(limit)}"
     )
 

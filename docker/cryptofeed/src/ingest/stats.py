@@ -92,7 +92,7 @@ class Stats:
         lag_max = None if not lags else lags[-1] * 1000
         rss = self.rss_mb()
         rejections = getattr(self.writer, "rejections", None)
-        books = getattr(self.writer, "books_client", None)  # set when books are routed
+        books = getattr(self.writer, "channel", None)  # set by RoutedWriter
         dropped = None if books is None else books.dropped
         resent = None if books is None else books.resent
         now = time.time()

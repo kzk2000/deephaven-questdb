@@ -14,16 +14,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
 
 
-from src.ingest.books_channel import (  # noqa: E402
-    BooksClient,
+from src.ingest.handlers import BookConflator, QuoteHandler  # noqa: E402
+from src.ingest.shared_writer import AckHub, Sink  # noqa: E402
+from src.ingest.stats import Stats  # noqa: E402
+from src.ingest.writer_channel import (  # noqa: E402
     RoutedWriter,
+    WriterClient,
     decode,
     encode_trade,
-    route_books,
 )
-from src.ingest.books_writer import AckHub, Sink  # noqa: E402
-from src.ingest.handlers import BookConflator, QuoteHandler  # noqa: E402
-from src.ingest.stats import Stats  # noqa: E402
 from src.questdb_writer import QuestDBWriter  # noqa: E402
 
 
@@ -168,27 +167,9 @@ class Producer(unittest.TestCase):
         )  # fmt: skip
         self.assertEqual(sent[2][0][7], 2.0)  # receipt
         self.assertEqual(sent[2][1]["size_unit"], "USD")
-        self.assertEqual(w.seed_seen_trades(exchanges=["K"]), 0)
-
-    def test_per_worker_fallback_writes_trades_itself(self):
-        with mock.patch.dict("os.environ", {}, clear=False):
-            import os
-
-            os.environ.pop("BOOKS_SOCKET", None)
-            w = NS()
-            self.assertIs(route_books(w), w)  # no socket: the process writes its own rows
-        pw, row, patch = _writer()
-        try:
-            self.assertTrue(pw.write_trade_fields("K", "S", "buy", 1.0, 1.0, "i", None, 5.0))
-            self.assertFalse(pw.write_trade_fields("K", "S", "buy", 1.0, 1.0, "i", None, 6.0))
-            self.assertEqual(row.call_count, 1)  # its own guard
-            cols = row.call_args.kwargs["columns"]
-            self.assertEqual(cols["receipt_timestamp"].value, 5_000_000_000)
-        finally:
-            patch.stop()
 
     def test_client_resend_after_lost_connection_keeps_trade_frames(self):
-        c = BooksClient(path="/nonexistent", label="t")
+        c = WriterClient(path="/nonexistent", label="t")
         c.send_trade("K", "S", "buy", 1.0, 1.0, "i", None, 5.0)
         self.assertEqual(c.backlog, 1)  # unacknowledged until the writer acks
         c.close(drain_s=0)

@@ -334,12 +334,11 @@ def test_seed_seen_trades_loads_recent_ids(mock_connect):
     writer.close()
 
 
-def test_seed_query_is_limited_to_the_given_exchanges_and_newest_ids_per_symbol(mock_connect):
+def test_seed_query_takes_the_newest_ids_per_symbol(mock_connect):
     writer = QuestDBWriter(host="questdb", verbose=False)
     sql = []
     writer.execute_sql = lambda q: sql.append(q) or {"dataset": []}
-    writer.seed_seen_trades(exchanges=["DERIBIT", "O'KX"], per_key=123)
-    assert "exchange IN ('DERIBIT','O''KX')" in sql[0]
+    writer.seed_seen_trades(per_key=123)
     assert "PARTITION BY exchange, symbol" in sql[0] and "rn <= 123" in sql[0]
     assert "-6, now()" in sql[0] and "LIMIT 500000" in sql[0]
     writer.close()
@@ -415,29 +414,17 @@ def test_orderbook_gets_a_writer_stamp_and_keeps_receipt_and_exchange_time(mock_
     writer = QuestDBWriter(host="questdb", verbose=False)
     assert writer.write_orderbook(_book(), 1_700_000_000.9, depth=5)
     row = _last_row(mock_connect)
-    assert row["at"] is not ServerTimestamp  # the writer stamps (QUESTDB_SERVER_TS=1 opts out)
+    assert row["at"] is not ServerTimestamp  # the writer stamps
     assert abs(row["at"].value - time.time_ns()) < 5_000_000_000
     assert row["columns"]["receipt_timestamp"].value // 1000 == 1_700_000_000_900_000
     assert row["columns"]["exchange_timestamp"].value // 1000 == 1_700_000_000_500_000
     writer.close()
 
 
-def test_orderbook_server_timestamp_is_an_explicit_opt_in(mock_connect, monkeypatch):
-    from questdb import ServerTimestamp
-
-    writer = QuestDBWriter(host="questdb", verbose=False, server_timestamps=True)
-    assert writer.write_orderbook(_book(), 1_700_000_000.9, depth=5)
-    assert _last_row(mock_connect)["at"] is ServerTimestamp
-    writer.close()
-    assert QuestDBWriter(host="questdb", verbose=False).server_timestamps is False
-    monkeypatch.setenv("QUESTDB_SERVER_TS", "1")
-    assert QuestDBWriter(host="questdb", verbose=False).server_timestamps is True
-
-
 def test_trades_never_use_the_server_timestamp(mock_connect):
     from questdb import ServerTimestamp
 
-    writer = QuestDBWriter(host="questdb", verbose=False, server_timestamps=True)
+    writer = QuestDBWriter(host="questdb", verbose=False)
     writer.write_trade(_trade(id="x1", receipt_timestamp=1_700_000_000.75))
     assert _last_row(mock_connect)["at"] is not ServerTimestamp  # DEDUP keys on timestamp
     writer.close()
@@ -555,15 +542,6 @@ def test_spot_quote_lands_in_bbo_with_writer_stamp_and_receipt_timestamp(mock_co
     writer.close()
 
 
-def test_spot_quote_with_server_timestamps_opt_in(mock_connect):
-    from questdb import ServerTimestamp
-
-    writer = QuestDBWriter(host="questdb", verbose=False, server_timestamps=True)
-    writer.write_quote("KRAKEN", "BTC-USD", 1.0, 1.0, 2.0, 1.0, None, 1_700_000_000.9)
-    assert _last_row(mock_connect)["at"] is ServerTimestamp
-    writer.close()
-
-
 # ---- golden rows: the dict path and the ingest fast path store the same trade ------------------
 
 
@@ -678,13 +656,12 @@ def test_default_host_follows_env(monkeypatch):
     assert default_host() == "qdb.example"
 
 
-def test_seed_query_filters_venues_and_quotes():
+def test_seed_query_covers_every_exchange():
     from trade_seed import seed_query
 
-    q = seed_query(6, 500, ["DERIBIT", "O'KX"], 20)
-    assert "exchange IN ('DERIBIT','O''KX')" in q
+    q = seed_query(6, 500, 20)
     assert "rn <= 20" in q and "LIMIT 500" in q and "dateadd('h', -6, now())" in q
-    assert "exchange IN" not in seed_query(6, 500, None, 20)
+    assert "exchange IN" not in q
 
 
 # ---------------------------------------------------------------------------

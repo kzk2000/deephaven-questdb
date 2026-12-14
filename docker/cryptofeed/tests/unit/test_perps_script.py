@@ -360,7 +360,7 @@ def test_hyperliquid_has_sol_and_bbo_stream():
 
 
 def test_reprobe_restart_stops_through_sigterm_not_os_exit(monkeypatch, script):
-    """os._exit discarded the books channel backlog and the QuestDB buffer; SIGTERM lets main's
+    """os._exit discarded the writer channel backlog and the QuestDB buffer; SIGTERM lets main's
     finally close the writer (which delivers both)."""
     import signal
 
