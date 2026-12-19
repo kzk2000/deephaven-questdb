@@ -6,7 +6,7 @@
 //! | OKX `books` | [`PrevEqualsLast`] on `prevSeqId` / `seqId` (the checksum field is deprecated, always 0) | <https://www.okx.com/docs-v5/en/#order-book-trading-market-data-ws-order-book-channel> |
 //! | Deribit `book.<instrument>.<interval>` | [`PrevEqualsLast`] on `prev_change_id` / `change_id` | <https://docs.deribit.com/subscriptions/orderbook/bookinstrument_nameinterval.md> |
 //! | Bybit `orderbook.<depth>.<symbol>` | [`IncreasingSeq`] on `u` (strictly increasing; no gap rule or checksum is documented, `u == 1` and every `snapshot` reset the book) | <https://bybit-exchange.github.io/docs/v5/websocket/public/orderbook> |
-//! | Kraken `book` | [`ChecksumRule`] with [`kraken_checksum`]: CRC32 of the top 10 asks then top 10 bids as digit strings | <https://docs.kraken.com/exchange/guides/websockets/book-checksum-v2.md> |
+//! | Kraken `book` | [`ChecksumRule`] with `venues::kraken::kraken_checksum`: CRC32 of the top 10 asks then top 10 bids as digit strings | <https://docs.kraken.com/exchange/guides/websockets/book-checksum-v2.md> |
 //!
 //! Binance diff streams (`U` / `u` / `pu`,
 //! <https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-market-streams/How-to-manage-a-local-order-book-correctly>)
@@ -169,22 +169,4 @@ impl<F: FnMut(&BookView<'_>, &mut Vec<u8>) -> u32> Integrity for ChecksumRule<F>
     }
 
     fn reset(&mut self) {}
-}
-
-/// Kraken v2: top 10 asks (low to high) then top 10 bids (high to low); each level contributes the
-/// price then the quantity as sent, with the point and leading zeros removed; CRC32 of that text.
-/// `scratch` is cleared first.
-pub fn kraken_checksum(view: &BookView<'_>, scratch: &mut Vec<u8>) -> u32 {
-    use crate::decimal::DIGITS_LEN;
-    scratch.clear();
-    let mut buf = [0u8; DIGITS_LEN];
-    for level in view
-        .asks_best_first()
-        .take(10)
-        .chain(view.bids_best_first().take(10))
-    {
-        scratch.extend_from_slice(level.price.digits(&mut buf));
-        scratch.extend_from_slice(level.size.digits(&mut buf));
-    }
-    crc32fast::hash(scratch)
 }
