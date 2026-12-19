@@ -9,6 +9,19 @@ description = "Crypto market data from exchange WebSockets into QuestDB over QWP
 
 [dependencies]
 compact_str = "0.9"
+crc32fast = "1"
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+
+[[bench]]
+name = "decimal"
+harness = false
+
+[[bench]]
+name = "book"
+harness = false
 
 [lints.rust]
 unsafe_code = "deny"
