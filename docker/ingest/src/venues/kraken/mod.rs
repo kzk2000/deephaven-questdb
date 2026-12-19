@@ -216,7 +216,7 @@ impl Venue for Session {
                     ));
                 }
             }
-            (None, Some("pong")) => ctx.alive(),
+            (None, Some("pong")) => {} // not data: must not feed the watchdog
             _ => ctx.malformed("kraken: frame without channel or method"),
         }
     }

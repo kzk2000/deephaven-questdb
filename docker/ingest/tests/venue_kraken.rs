@@ -478,10 +478,8 @@ fn answers_refusals_and_notices() {
         matches!(ev[2], Recorded::Refused(Some(id), why) if *id == eth && why.contains("not supported"))
     );
     assert!(matches!(ev[3], Recorded::Refused(None, why) if why.contains("depth")));
-    assert_eq!(
-        &ev[4..],
-        [&Recorded::Alive, &Recorded::Alive, &Recorded::Alive]
-    );
+    // the heartbeat and the status frame; a pong is not a sign of life
+    assert_eq!(&ev[4..], [&Recorded::Alive, &Recorded::Alive]);
 }
 
 #[test]
