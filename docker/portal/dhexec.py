@@ -179,7 +179,9 @@ class Executor:
 
     PENDING_TTL = 3600  # seconds a timed-out run's result stays fetchable
     PENDING_MAX = 256  # runs kept in all; the oldest go first
-    PER_USER = 2  # runs of one user in flight (running or queued); more would starve the shared pool
+    PER_USER = (
+        2  # runs of one user in flight (running or queued); more would starve the shared pool
+    )
     MAX_TIMEOUT = 600
 
     def __init__(self, timeout=120):

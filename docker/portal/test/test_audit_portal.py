@@ -40,8 +40,13 @@ class Headers(dict):
 class ProxyAppCase(unittest.TestCase):
     def setUp(self):
         cfg = SimpleNamespace(
-            auth="proxy", proxy_secret=SECRET, group_prefix="qdb-", mcp_stale_days=7,
-            default_mem="2g", default_cpus=1, group_limits={},
+            auth="proxy",
+            proxy_secret=SECRET,
+            group_prefix="qdb-",
+            mcp_stale_days=7,
+            default_mem="2g",
+            default_cpus=1,
+            group_limits={},
         )
         state = {}
         users = auth.ProxyUsers(cfg, state)
@@ -219,7 +224,9 @@ class DisableScriptTest(unittest.TestCase):
             return subprocess.run(
                 ["bash", str(script), "disable", "bob"],
                 env={**os.environ, "PATH": f"{bin_}:{os.environ['PATH']}"},
-                capture_output=True, text=True, timeout=30,
+                capture_output=True,
+                text=True,
+                timeout=30,
             )
 
     def test_failure_exits_nonzero_without_success_line(self):

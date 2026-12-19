@@ -138,7 +138,9 @@ class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
         return self.reply(403, b"not your server", "text/plain")
 
     def log_message(self, fmt, *args):
-        line = re.sub(r"psk=[^&\s\"]*", "psk=...", fmt % args)  # the server key never reaches the log
+        line = re.sub(
+            r"psk=[^&\s\"]*", "psk=...", fmt % args
+        )  # the server key never reaches the log
         sys.stdout.write("%s %s\n" % (self.address_string(), line))
 
     # -- routes
