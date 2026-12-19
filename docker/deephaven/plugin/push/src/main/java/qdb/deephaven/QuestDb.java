@@ -173,6 +173,22 @@ public final class QuestDb {
         return n;
     }
 
+    /**
+     * Closes the subscriptions of {@code table} that were started with this {@code where} filter (null = none):
+     * a notebook replacing its own filtered subscription leaves another notebook's alone.
+     */
+    public static int close(String table, String where) {
+        String w = where == null ? "" : where.trim();
+        int n = 0;
+        for (QuestDbSubscription s : REGISTRY.snapshot()) {
+            if (s.tableName().equals(table) && s.filter().equals(w)) {
+                s.close();
+                n++;
+            }
+        }
+        return n;
+    }
+
     public static void closeAll() {
         REGISTRY.snapshot().forEach(QuestDbSubscription::close); // each removes itself
         REGISTRY.clear();
