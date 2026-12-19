@@ -65,7 +65,9 @@ pd_scope = LivenessScope()
 
 PD_WINDOWS = {"1m": 1, "5m": 5, "15m": 15}  # rolling volume windows, minutes
 PD_SERIES_MINUTES = 15  # 10 s price / volume series kept for the charts
-PD_STALE_SECONDS = 15.0  # default; per-venue values come from perps_dash_lib.VENUES
+PD_STALE_SECONDS = (
+    15.0  # default; per-venue values come from the exchange files (perps_dash_lib.venues)
+)
 PD_LIQ_HISTORY_MIN = 60
 # Cadence of the snapshot-style plotly charts. Every plotly redraw rebuilds its SVG (hundreds
 # of DOM nodes, 50-150 ms of main thread), so these charts refresh slowly; the matrices above
