@@ -43,6 +43,41 @@ jobs:
       - run: pip install pytest==9.1.1 numpy==2.5.5 questdb==6.1.0 pyarrow==26.0.0 PyYAML==6.0.5
       - run: python -m pytest -q tests
 
+  ingest-rust:
+    # docker/ingest: format, clippy (warnings are errors) and the unit / replay tests. Same toolchain image as
+    # `make test-ingest` and docker/ingest/Dockerfile (bump all three together with rust-version in Cargo.toml).
+    # No QuestDB and no exchange connection needed.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1
+    defaults:
+      run:
+        working-directory: docker/ingest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup component add rustfmt clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  ingest-deny:
+    # Licences of the dependency tree (only permissive ones, docker/ingest/deny.toml) block the build; advisories only
+    # report, like pip-audit: a new advisory must not turn unrelated pull requests red (dependabot proposes the bumps).
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1
+    defaults:
+      run:
+        working-directory: docker/ingest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo install --locked cargo-deny@0.22.3
+      - name: licences, sources, banned crates
+        run: cargo deny --locked check licenses bans sources
+      - name: advisories (report only)
+        continue-on-error: true
+        run: cargo deny --locked check advisories
+
   tds:
     timeout-minutes: 15
     # The pure-Java TDS core (no Deephaven, no QuestDB): its tests incl. the thread tests.
@@ -148,6 +183,7 @@ jobs:
           - {image: questdb, context: docker/questdb}
           - {image: deephaven, context: docker/deephaven}
           - {image: portal, context: docker/portal}
+          - {image: ingest, context: docker/ingest}
     steps:
       - uses: actions/checkout@v7
       - name: Free disk space
@@ -203,6 +239,44 @@ jobs:
             -e QDB_TELEMETRY_ENABLED=false "$QDB_IMAGE"
           for _ in $(seq 60); do curl -sf "http://localhost:9000/exec?query=select%201" > /dev/null && break; sleep 1; done
           curl -sf "http://localhost:9000/exec?query=select%201"
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: docker/ingest
+          load: true
+          tags: ci/ingest:test
+          cache-from: type=gha,scope=ingest
+          cache-to: type=gha,scope=ingest,mode=max
+      - name: ingest creates the tables and views
+        # The service's start creates every table and view (the removed init_tables step did the same). It also
+        # tries the exchanges with the repo's config/; a refused feed must not stop it, and only the tables are
+        # checked here. Then the container is stopped (SIGTERM) and must exit 0.
+        run: |
+          docker run -d --name ingest-ci --network host -e QUESTDB_HOST=127.0.0.1 \
+            -v "$PWD/config:/config:ro" ci/ingest:test
+          python3 - <<'PY'
+          import json, time, urllib.parse, urllib.request
+          def rows(q):
+              url = "http://localhost:9000/exec?" + urllib.parse.urlencode({"query": q})
+              return json.load(urllib.request.urlopen(url, timeout=5))["dataset"]
+          tables = {"trades", "orderbooks", "bbo", "perps_liquidity", "ingest_stats"}
+          views = {"orderbooks_1s", "perps_trades_10s", "perps_liquidity_1m"}
+          for _ in range(90):
+              try:
+                  have_t = {r[0] for r in rows("select table_name from tables()")}
+                  have_v = {r[0] for r in rows("select view_name from materialized_views()")}
+                  if tables <= have_t and views <= have_v:
+                      break
+              except Exception:
+                  pass
+              time.sleep(2)
+          else:
+              raise SystemExit(f"missing: {sorted(tables - have_t)} {sorted(views - have_v)}")
+          for name, ts in rows("select table_name, designatedTimestamp from tables() order by 1"):
+              print(name, ts)
+          PY
+          docker stop -t 30 ingest-ci
+          [ "$(docker inspect -f '{{.State.ExitCode}}' ingest-ci)" = 0 ]
+        shell: bash
       - name: qdb.pubsub checks
         env:
           QDB_HTTP: http://127.0.0.1:9000
@@ -232,4 +306,5 @@ jobs:
         if: failure()
         run: |
           docker logs --tail 200 qdb || true
+          docker logs --tail 200 ingest-ci || true
           docker logs --tail 200 qdb-acl || true

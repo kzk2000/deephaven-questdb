@@ -22,7 +22,14 @@ def snap(**kw):
         "now": NOW,
         "latest": {"trades": {"COINBASE": NOW - 1}, "bbo": {"KRAKEN": NOW - 1}},
         "counters": [
-            {"worker": "w0", "rejections": 0, "discarded": 0, "lag_p99_ms": 3.0, "last": NOW - 5}
+            {
+                "worker": "coinbase",
+                "channel": "trades",
+                "rejections": 0,
+                "discarded": 0,
+                "lag_p99_ms": 3.0,
+                "last": NOW - 5,
+            }
         ],
         "wal": [{"name": "trades", "suspended": False, "lag": 2, "error": ""}],
         "views": [{"name": "orderbooks_1s", "status": "valid", "reason": None}],
@@ -52,7 +59,8 @@ def test_stale_and_missing_feed():
 
 def test_counters_and_lag():
     c = {
-        "worker": "w1",
+        "worker": "kraken",
+        "channel": "books",
         "rejections": 2,
         "discarded": 0,
         "resent": 5,
@@ -60,19 +68,26 @@ def test_counters_and_lag():
         "last": NOW,
     }
     p = hc.evaluate(snap(counters=[c]), cfg(), AGES)
-    assert any("rejections +2" in x for x in p)
+    assert any("kraken/books rejections +2" in x for x in p)
     assert any("resent +5" in x for x in p)
     assert any("loop lag" in x for x in p)
     assert not any("discarded" in x for x in p)
 
 
 def test_missing_resent_and_null_counters_tolerated():
-    c = {"worker": "writer", "rejections": None, "discarded": None, "lag_p99_ms": None, "last": NOW}
+    c = {
+        "worker": "ingest",
+        "channel": "writer",
+        "rejections": None,
+        "discarded": None,
+        "lag_p99_ms": None,
+        "last": NOW,
+    }
     assert hc.evaluate(snap(counters=[c]), cfg(), AGES) == []
 
 
 def test_ingest_stats_stale():
-    c = {"worker": "w0", "rejections": 0, "discarded": 0, "lag_p99_ms": 1.0, "last": NOW - 600}
+    c = {"worker": "ingest", "rejections": 0, "discarded": 0, "lag_p99_ms": 1.0, "last": NOW - 600}
     assert any("ingest_stats" in x for x in hc.evaluate(snap(counters=[c]), cfg(), AGES))
     assert any("no rows" in x for x in hc.evaluate(snap(counters=[]), cfg(), AGES))
 
@@ -218,19 +233,19 @@ def test_container_env_silent_without_docker(monkeypatch):
     assert hc.container_orderbooks_env() is None
 
 
-def test_cryptofeed_container_flag(monkeypatch):
+def test_ingest_container_flag(monkeypatch):
     seen = []
 
-    def fake_env(container="cryptofeed"):
+    def fake_env(container="ingest"):
         seen.append(container)
         return "0"
 
     monkeypatch.setattr(hc, "container_orderbooks_env", fake_env)
     monkeypatch.setattr(hc, "run_check", lambda *a, **k: ([], {}))
-    monkeypatch.delenv("CRYPTOFEED_CONTAINER", raising=False)
+    monkeypatch.delenv("INGEST_CONTAINER", raising=False)
     assert hc.main(["--url", "http://127.0.0.1:1"]) == 0
-    assert hc.main(["--url", "http://127.0.0.1:1", "--cryptofeed-container", "e2e-cryptofeed"]) == 0
-    monkeypatch.setenv("CRYPTOFEED_CONTAINER", "side-cryptofeed")
+    assert hc.main(["--url", "http://127.0.0.1:1", "--ingest-container", "e2e-ingest"]) == 0
+    monkeypatch.setenv("INGEST_CONTAINER", "side-ingest")
     assert hc.main(["--url", "http://127.0.0.1:1"]) == 0
     assert hc.main(["--url", "http://127.0.0.1:1", "--orderbooks", "on"]) == 0  # not inspected
-    assert seen == ["cryptofeed", "e2e-cryptofeed", "side-cryptofeed"]
+    assert seen == ["ingest", "e2e-ingest", "side-ingest"]

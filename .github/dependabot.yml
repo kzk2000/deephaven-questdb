@@ -1,7 +1,7 @@
 # Weekly update PRs, grouped per ecosystem to keep the noise down. Digest-pinned base images
 # (tag@sha256) are bumped together with their tag. Pins that must move together with code are
 # ignored here and bumped by hand (CLAUDE.md "Upgrading QuestDB or Deephaven"): pydeephaven
-# (equals the Deephaven server version).
+# (equals the Deephaven server version), questdb-rs (matches the QuestDB server), the Rust toolchain image.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -16,6 +16,17 @@ updates:
     groups:
       deephaven-python: {patterns: ["*"]}
 
+  - package-ecosystem: cargo
+    directory: /docker/ingest
+    schedule: {interval: weekly}
+    ignore:
+      # questdb-rs speaks the QWP wire protocol of the QuestDB server: a new minor goes with the server
+      # upgrade (docs/operations.md "Upgrading QuestDB or Deephaven")
+      - dependency-name: questdb-rs
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
+    groups:
+      ingest-crates: {patterns: ["*"]}
+
   - package-ecosystem: npm
     directory: /docker/portal/frontend
     schedule: {interval: weekly}
@@ -29,6 +40,7 @@ updates:
   - package-ecosystem: docker
     directories:
       - /docker/deephaven
+      - /docker/ingest
       - /docker/portal
       - /docker/questdb
     schedule: {interval: weekly}
@@ -36,6 +48,9 @@ updates:
       # the Java version follows the Deephaven / QuestDB images (runbook step 1)
       - dependency-name: eclipse-temurin
         update-types: ["version-update:semver-major"]
+      # the Rust toolchain image is named in docker/ingest/Dockerfile, the Makefile (RUST_IMAGE) and ci.yml
+      # (two jobs) and moves with rust-version in Cargo.toml: bump all by hand, together
+      - dependency-name: rust
       # Python (the portal image) moves to a new minor by hand, after checking that pydeephaven
       # installs on it: only patch releases here
       - dependency-name: python
