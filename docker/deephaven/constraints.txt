@@ -1,5 +1,5 @@
 # Exact versions of the packages added on top of ghcr.io/deephaven/server-ui (the base image
 # tag pins everything else). Applied with `pip install -c`.
 # Regenerate deliberately with `make lock-deephaven`, then rebuild and run the tests.
-deephaven-plugin-tradingview-lightweight==0.0.1
+deephaven-plugin-tradingview-lightweight==0.1.0
 questdb==6.1.0
