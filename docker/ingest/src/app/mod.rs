@@ -434,7 +434,7 @@ fn check_online(built: &Built) -> i32 {
     let clock = time::system();
     let (handles, stats) = spawn_tasks(&rt, built, &sink, &clock, &stop_rx);
     println!("\nlistening for 10 s ...");
-    rt.block_on(tokio::time::sleep(Duration::from_secs(10)));
+    rt.block_on(async { tokio::time::sleep(Duration::from_secs(10)).await });
     let _ = stop_tx.send(true);
     rt.block_on(async {
         for h in handles {

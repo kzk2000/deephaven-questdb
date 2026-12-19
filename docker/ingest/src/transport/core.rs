@@ -69,12 +69,11 @@ impl Core {
             let Some(instrument) = connection.instruments.get(m.id) else {
                 continue;
             };
-            let config = adapter.tune(m.pipeline.clone(), &connection.book_facts);
             let pipe = Pipeline::new(
                 m.id,
                 SizeSpec::of(instrument),
                 adapter.integrity(instrument),
-                &config,
+                &m.pipeline,
             );
             if slots.len() <= m.id.index() {
                 slots.resize_with(m.id.index() + 1, || None);

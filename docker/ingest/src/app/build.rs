@@ -144,7 +144,7 @@ pub fn build(
                 symbol: sym.symbol.clone(),
                 native: sym.native.clone(),
                 streams,
-                pipeline: pipeline(ex, sym, plan.orderbook_rows),
+                pipeline: adapter.tune(pipeline(ex, sym, plan.orderbook_rows), &ex.book_facts),
             });
         }
         staged.push((adapter, ex, members));
@@ -190,24 +190,29 @@ pub fn build(
                 continue;
             };
             for chunk in split_symbols(&group, max) {
-                connections.push(Planned {
-                    adapter,
-                    connection: Connection {
-                        exchange: ex.name.clone(),
-                        endpoint: key.to_owned(),
-                        url: url.to_owned(),
-                        members: chunk.to_vec(),
-                        limits: Limits {
-                            max_symbols_per_connection: max.get(),
-                            messages_per_second: facts.messages_per_second,
-                            ping_interval: facts.ping_interval_s.map(Duration::from_secs_f64),
-                            silence_timeout: Duration::from_secs_f64(facts.silence_timeout_s),
-                        },
-                        book_facts: ex.book_facts.clone(),
-                        options: Default::default(),
-                        instruments: Arc::clone(&instruments),
+                let connection = Connection {
+                    exchange: ex.name.clone(),
+                    endpoint: key.to_owned(),
+                    url: url.to_owned(),
+                    members: chunk.to_vec(),
+                    limits: Limits {
+                        max_symbols_per_connection: max.get(),
+                        messages_per_second: facts.messages_per_second,
+                        ping_interval: facts.ping_interval_s.map(Duration::from_secs_f64),
+                        silence_timeout: Duration::from_secs_f64(facts.silence_timeout_s),
                     },
-                });
+                    book_facts: ex.book_facts.clone(),
+                    options: Default::default(),
+                    instruments: Arc::clone(&instruments),
+                };
+                // the adapter checks its settings here, so a wrong one stops the start instead of one exchange
+                match adapter.connect(&connection) {
+                    Ok(_) => connections.push(Planned {
+                        adapter,
+                        connection,
+                    }),
+                    Err(e) => errors.push(format!("exchange {}: {e}", ex.name)),
+                }
             }
         }
     }

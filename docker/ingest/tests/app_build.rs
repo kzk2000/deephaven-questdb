@@ -3,7 +3,7 @@
 #![allow(clippy::expect_used)]
 
 use ingest::app::build;
-use ingest::config::{LoadOptions, Source, load_sources};
+use ingest::config::{LoadOptions, Source, load, load_sources};
 use ingest::venues::{Registry, Stream};
 
 const DEFAULTS: &str = "
@@ -94,4 +94,33 @@ venues:
         .collect();
     assert_eq!(sizes.iter().sum::<usize>(), 5);
     assert!(sizes.iter().all(|n| *n <= 2));
+}
+
+/// The files as shipped: every adapter accepts the connections planned for it (a replay test builds its own).
+#[test]
+fn the_shipped_configuration_is_accepted_by_every_adapter() {
+    let root = std::env::var("INGEST_REPO_ROOT")
+        .unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../..").into());
+    let registry = Registry::builtin();
+    let mut plan = load(
+        &std::path::Path::new(&root).join("config"),
+        None,
+        &LoadOptions::default(),
+    )
+    .expect("shipped config");
+    plan.exchanges.retain(|e| registry.get(&e.name).is_some());
+    let built = build(&plan, &registry, &mut |_, _| Err("offline".into())).expect("build");
+    assert!(built.connections.len() >= registry.exchanges().count());
+    let kraken = built
+        .connections
+        .iter()
+        .find(|c| c.connection.exchange == "KRAKEN")
+        .expect("KRAKEN");
+    let btc = &kraken.connection.members[0].pipeline;
+    assert_eq!(btc.orderbook.map(|o| o.0), Some(20), "stored levels");
+    assert_eq!(
+        btc.book.max_depth,
+        Some(25),
+        "subscribed and truncated depth"
+    );
 }
