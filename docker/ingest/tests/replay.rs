@@ -5,12 +5,11 @@
 mod common;
 
 use common::*;
-use ingest::book::rules::{
-    ChecksumRule, IncreasingSeq, Integrity, NoCheck, PrevEqualsLast, kraken_checksum,
-};
+use ingest::book::rules::{ChecksumRule, IncreasingSeq, Integrity, NoCheck, PrevEqualsLast};
 use ingest::book::{Book, BookView, Config, Outcome, State};
 use ingest::decimal::Decimal;
 use ingest::events::{Level, Marks};
+use ingest::venues::kraken::kraken_checksum;
 use serde_json::Value;
 use std::collections::HashMap;
 

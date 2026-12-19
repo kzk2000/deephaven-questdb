@@ -612,6 +612,7 @@ dependencies = [
  "criterion",
  "log",
  "questdb-rs",
+ "serde",
  "serde_json",
  "ureq",
 ]

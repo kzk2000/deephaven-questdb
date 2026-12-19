@@ -29,6 +29,7 @@
 //! 8. Test: feed the recorded frames with [`testkit::Replay`], assert counts, sequence continuity and a few literal
 //!    events (see `tests/venue_contract.rs` for a complete dummy venue).
 
+pub mod kraken;
 pub mod testkit;
 
 use crate::book::BookView;
@@ -299,7 +300,7 @@ impl Registry {
 
     /// Every adapter of the service: one line per exchange.
     pub fn builtin() -> Self {
-        Self::new()
+        Self::new().with(&kraken::KRAKEN)
     }
 
     pub fn get(&self, exchange: &str) -> Option<&'static dyn Adapter> {

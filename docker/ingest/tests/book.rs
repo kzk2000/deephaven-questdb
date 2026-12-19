@@ -3,9 +3,10 @@
 mod common;
 
 use common::*;
-use ingest::book::rules::{ChecksumRule, IncreasingSeq, NoCheck, PrevEqualsLast, kraken_checksum};
+use ingest::book::rules::{ChecksumRule, IncreasingSeq, NoCheck, PrevEqualsLast};
 use ingest::book::{Book, Config, Outcome, Reason, State};
 use ingest::events::Marks;
+use ingest::venues::kraken::kraken_checksum;
 
 fn plain() -> Book<NoCheck> {
     Book::new(NoCheck, Config::default())
