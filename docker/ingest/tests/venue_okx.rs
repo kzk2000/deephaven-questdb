@@ -362,6 +362,33 @@ fn first_trade_snapshot_and_update_are_as_recorded() {
     );
 }
 
+/// "buy" is always the taker's side. OKX `trades.side` is the taker's: the recorded buy 3323475881 printed at the
+/// best ask (47049.6, `asks[0]` of the first snapshot) and the sell 3323475882 at the best bid (47049.5,
+/// `bids[0]`); the stored rows of the same ids say `buy` and `sell`. Over the whole recording (bbo-tbt as the
+/// reference) 1,722 of 1,732 buys print at or above the ask and 1,791 of 1,796 sells at or below the bid.
+#[test]
+fn side_is_the_takers_literal_buy_and_sell() {
+    let c = connection();
+    let mut replay = Replay::open(&OKX, &c).unwrap();
+    let (_, frames) = recordings().remove(0);
+    for (recv, text) in &frames {
+        replay.text(text, *recv);
+    }
+    let side_of = |wanted: &str| {
+        replay.rec.events.iter().find_map(|e| match e {
+            Recorded::Trade {
+                trade_id: Some(id),
+                side,
+                price,
+                ..
+            } if id == wanted => Some((*side, *price)),
+            _ => None,
+        })
+    };
+    assert_eq!(side_of("3323475881"), Some((Side::Buy, 47049.6)));
+    assert_eq!(side_of("3323475882"), Some((Side::Sell, 47049.5)));
+}
+
 #[test]
 fn subscribe_resubscribe_ping_and_options() {
     let mut c = connection();
@@ -384,11 +411,17 @@ fn subscribe_resubscribe_ping_and_options() {
             serde_json::json!({"op": "subscribe", "args": [arg("books", "BTC-USD-SWAP")]}),
         ]
     );
-    // the application ping is the text `ping`, the answer `pong` counts as alive
+    // the application ping is the text `ping`, the answer `pong` is ignored
     replay.venue.ping(&mut replay.rec);
     assert_eq!(replay.rec.sent().last(), Some(&"ping"));
+    // a pong answers our own request: it is neither alive nor malformed
+    let before = replay.rec.events.len();
     replay.text("pong", 1);
-    assert_eq!(replay.rec.events.last(), Some(&Recorded::Alive));
+    assert_eq!(
+        replay.rec.events.len(),
+        before,
+        "a pong must not call the context"
+    );
     // only the streams of a member
     c.members[1].streams = Streams::of(&[Stream::Trades]);
     let sent = Replay::open(&OKX, &c).unwrap().rec.sent().len();

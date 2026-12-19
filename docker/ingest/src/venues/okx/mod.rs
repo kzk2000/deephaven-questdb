@@ -10,7 +10,8 @@
 //!
 //! * Keepalive (official page, "Connect"): send the text `ping` when nothing arrived for N < 30 s, the answer is
 //!   the text `pong`; the server drops a connection that got no subscription or no data for 30 s. `ping_interval`
-//!   comes from the exchange file; `pong` counts as alive.
+//!   comes from the exchange file. A `pong` is the answer to our own request and proves nothing about the feed:
+//!   it is ignored (neither alive nor malformed), so the silence watchdog can still fire.
 //! * Subscribe: `{"op":"subscribe","args":[{"channel":"trades","instId":"BTC-USDT-SWAP"},...]}` in one message
 //!   for the whole connection; one acknowledgment per argument `{"event":"subscribe","arg":{..},"connId":..}`.
 //!   A refusal is per argument and arrives as `{"event":"error","msg":"Subscribe failed, wrong URL or
@@ -60,15 +61,10 @@
 //! the book while it waits for the snapshot.
 //!
 //! **Request budget.** OKX allows 480 subscribe / unsubscribe / login requests per connection per hour (exchange
-//! file, `subscribes_per_hour`; nothing enforces it yet). One connection sends 1 request at the start (all
-//! arguments of all symbols in one message; a reconnect is a new connection with a fresh budget) and 2 for
-//! each resubscribe of a book. The transport waits 1, 2, 4, ... up to 60 s before the n-th resubscribe of a
-//! book and forgets the count only after 30 s of live data, so one book that keeps failing costs at most
-//! 2 requests per 60 s once the cap is reached: about 130 requests an hour (the 6 waits up to the cap take 63 s,
-//! then 59 more resubscribes) and with a failure every 32 s (30 s live, 1 s wait) up to 225. The shipped
-//! `feeds.yaml` has 5 OKX symbols on one connection: **about 650 to 1,100 requests an hour if all books fail
-//! continuously, so the limit can be exceeded** (a gap in the sequence of every book at once, e.g. a venue
-//! fault). One failing book alone (130 to 225) stays below. See the report for the proposed fix.
+//! file, `subscribes_per_hour`). It is not enforced: one connection sends 1 request at the start (a reconnect is a
+//! new connection with a fresh budget) and 2 per resubscribe of a book, and exceeding the budget needs every one of
+//! the 5 shipped symbols to fail continuously (the transport backs off 1 to 60 s per book: about 130 requests an
+//! hour per failing book, 225 if it is live 30 s between failures).
 
 mod wire;
 
@@ -192,7 +188,7 @@ impl Venue for Session {
 
     fn text(&mut self, text: &str, receipt: Nanos, ctx: &mut dyn Ctx) {
         if text == "pong" {
-            return ctx.alive();
+            return; // the answer to our `ping`: not data, not a sign of life (see the module docs)
         }
         let env: Envelope<'_> = match serde_json::from_str(text) {
             Ok(env) => env,
