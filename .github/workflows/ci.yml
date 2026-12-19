@@ -73,7 +73,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "25"
@@ -223,7 +223,7 @@ jobs:
       - run: |
           pip install -r docker/cryptofeed/requirements.txt -c docker/cryptofeed/constraints.txt
           pip install pytest==9.1.1 pyarrow==26.0.0
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "25"
