@@ -15,7 +15,8 @@ symbols:
   # channels are live_trades_btcusd, order_book_btcusd: lower case
   - {match: "{base}-{quote}", native: "{base}{quote}", native_case: lower, quote: USD, contract: spot, unit: BASE}
 books:
-  whole_book: false               # UNCONFIRMED: order_book is a top-of-book snapshot (100 levels per side, not verified)
-  note: "Bitstamp's order_book channel publishes the top levels only (not verified in the docs)."
+  levels: 100                     # order_book: 100 per side in the snapshots recorded 2026-12-19
+  whole_book: false
+  note: "Bitstamp's order_book channel publishes the top 100 levels per side."
 health: {}
 fees_bps: {retail: 4.0, pro: 2.0}

@@ -19,7 +19,7 @@ connection:
 symbols:
   # inverse: amounts are USD notional (1 USD contracts); USDC perpetuals are quoted in base coin
   - {match: "{base}-{quote}-PERP", native: "{base}-PERPETUAL", quote: USD, contract: inverse, unit: USD}
-  # UNCONFIRMED: the BTC_USDC-PERPETUAL naming is not in the pages we could fetch
+  # names checked 2026-12-19 in public/get_instruments (BTC_USDC-PERPETUAL)
   - {match: "{base}-{quote}-PERP", native: "{base}_{quote}-PERPETUAL", quote: USDC, contract: linear, unit: BASE}
 books:
   whole_book: true                # book.<instrument>.100ms: full snapshot, then changes (prev_change_id)

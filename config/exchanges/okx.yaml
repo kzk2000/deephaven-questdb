@@ -17,13 +17,13 @@ connection:
   silence_timeout_s: 30           # docs: the server drops a connection with no data for 30 s
 instruments:
   # contract sizes (ctVal, ctType) are read from here at start; the size of a rule below is
-  # `from_instruments`. UNCONFIRMED here: URL from the REST docs, not in the fetched text.
+  # `from_instruments` (URL checked 2026-12-19).
   url: https://www.okx.com/api/v5/public/instruments?instType=SWAP
 symbols:
   - {match: "{base}-{quote}-PERP", native: "{base}-{quote}-SWAP", quote: USD, contract: inverse, unit: CONTRACTS, contract_size: from_instruments}
   - {match: "{base}-{quote}-PERP", native: "{base}-{quote}-SWAP", quote: USDT, contract: linear, unit: CONTRACTS, contract_size: from_instruments}
 books:
-  levels: 400                     # UNCONFIRMED in the docs text we could read (books channel = 400 levels per side)
+  levels: 400                     # books channel: 400 per side in the snapshots recorded 2026-12-19
   whole_book: false
   note: "OKX's public feed is capped at 400 levels per side."
 health:

@@ -16,7 +16,7 @@ connection:
   silence_timeout_s: 30           # our choice (the docs allow 10 minutes without ping or data)
 symbols:                          # the first linear rule is the quote the cross-exchange board uses
   - {match: "{base}-{quote}-PERP", native: "{base}{quote}", quote: USDT, contract: linear, unit: BASE}
-  # UNCONFIRMED: the BTCPERP naming of the USDC perpetuals is not in the pages we could fetch
+  # USDC perpetuals are named BTCPERP, ETHPERP (checked on the live feed 2026-12-19)
   - {match: "{base}-{quote}-PERP", native: "{base}PERP", quote: USDC, contract: linear, unit: BASE}
   - {match: "{base}-{quote}-PERP", native: "{base}{quote}", quote: USD, contract: inverse, unit: USD}
 books:
