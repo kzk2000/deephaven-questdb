@@ -7,8 +7,9 @@ kill and start, and it must not hold data you need: the tests TRUNCATE trades.
 
   cargo build --release --examples          (the probe binary: target/release/examples/probe)
   docker/ingest/tests/integration.py --questdb 127.0.0.1:39400 --container rust-writer-q1 --probe <path to probe>
-  optional: --fresh-questdb A --python-questdb B: two EMPTY disposable QuestDBs; the Rust init runs on A, the Python
-  init (in --python-image, default the cryptofeed image) on B, and tables(), table_columns(), materialized_views() are compared
+  optional: --fresh-questdb A --python-questdb B: two EMPTY disposable QuestDBs; the Rust init runs on A, the reference
+  init (tests/reference/init_questdb_tables.py, host Python with numpy: run this script with
+  `uv run --no-project --with numpy==2.5.5 python`) on B, and tables(), table_columns(), materialized_views() are compared
 
 Guarantees checked (each is one scenario below): init idempotent; kill -9 of the writer; QuestDB stopped and started;
 QuestDB killed; terminal rejection and recovery. In each: no accepted row lost, no duplicate, stamps strictly rising.
@@ -300,14 +301,12 @@ def scenario_python_parity(a):
     """A fresh Rust init and a fresh Python init give the same tables(), table_columns(), materialized_views()."""
     rust, py = a.fresh_questdb, a.python_questdb
     host, port = py.split(":")
+    ref = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "tests", "reference")
     code = (
-        "import sys; sys.path.insert(0, '/cryptofeed/src'); import init_questdb_tables as i; "
+        f"import sys; sys.path.insert(0, {ref!r}); import init_questdb_tables as i; "
         f"i.init_tables(host={host!r}, http_port={int(port)}, wait_for_db=True)"
     )
-    subprocess.run(
-        ["docker", "run", "--rm", "--network", "host", "-w", "/cryptofeed", a.python_image, "python", "-c", code],
-        check=True, capture_output=True,
-    )
+    subprocess.run([sys.executable, "-I", "-c", code], check=True, capture_output=True)
     probe = subprocess.run([a.probe, "init", f"addr={rust}"], capture_output=True, text=True)
     if probe.returncode:
         return report("schema parity with the Python init", [probe.stderr[-300:]])
@@ -343,7 +342,6 @@ def main():
     ap.add_argument("--probe", default=os.environ.get("INGEST_TEST_PROBE", "target/release/examples/probe"))
     ap.add_argument("--python-questdb", default=os.environ.get("INGEST_TEST_PYTHON_QUESTDB"))
     ap.add_argument("--fresh-questdb", default=os.environ.get("INGEST_TEST_FRESH_QUESTDB"))
-    ap.add_argument("--python-image", default="deephaven-questdb-cryptofeed:latest")
     a = ap.parse_args()
     if not a.questdb:
         print("SKIPPED: no QuestDB given (--questdb host:port or INGEST_TEST_QUESTDB)")

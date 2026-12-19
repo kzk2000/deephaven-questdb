@@ -6,11 +6,11 @@ maintains the tables and views, stamps every row, and keeps rows that QuestDB ha
 disk. What is ingested is `config/feeds.yaml`; how each exchange works is `config/exchanges/<name>.yaml` (see
 [README "Configuration"](../../README.md#configuration-tickers-and-exchanges)).
 
-Venue adapters built so far: Coinbase, Kraken, Bitstamp (`src/venues/`). Deribit, OKX, Hyperliquid, Binance and Bybit
-are in `config/` but have no adapter yet: `TODO(verify)` what `ingest run` does with a configured exchange that has no
-adapter (it must refuse to start and name it; `make check-config` shows it). The live stack needs all eight before the
-switch ([operations.md](../../docs/operations.md#switching-from-the-python-ingest-to-the-rust-ingest)).
-`TODO(verify)` marks the remaining statements not confirmed against the code.
+Each configured exchange needs an adapter in `src/venues/`. A configured exchange without one makes `ingest run` log
+`exchange X: no adapter in this build (known: ...)` and exit with code 2 before any connection; a wrong adapter
+setting in the exchange file is a start error too. The live stack needs all eight adapters before the switch
+([operations.md](../../docs/operations.md#switching-from-the-python-ingest-to-the-rust-ingest)).
+`TODO(verify)` marks the statements not yet confirmed against the code.
 
 ## Data flow
 
@@ -52,7 +52,8 @@ Nothing outside `venues/` and the exchange files names an exchange (a test check
 | `ingest check-config [dir]` | offline validation of the config folder and the resulting plan (connections, channels, symbols, venue names). `--online` also subscribes briefly and says per channel and symbol whether data or a refusal came back; a subscription that is accepted but delivers nothing shows as "subscribed, no data yet". Exit code 1 on any error. `make check-config [ARGS=--online]` runs it in the built image |
 | `ingest healthcheck` | the image's Docker healthcheck (every 30 s, 120 s start period): reads `INGEST_HEALTH_FILE`, which a health thread rewrites every 5 s, and exits 0 when it is fresh (30 s) and says `ok`: the service loop is alive and the writer is not stuck. A QuestDB outage alone does not make the container unhealthy for good |
 
-`TODO(verify)`: exact output and exit codes of `check-config` and `healthcheck`.
+`check-config` prints, per exchange, its endpoints, silence time and symbols with their venue names and channels; the
+source is `src/config/report.rs`.
 
 ## Start and stop
 
@@ -71,7 +72,8 @@ Each wait is bounded (60 s); past the bound the service starts with a warning, a
 twice (a double fault: QuestDB down while the service restarts).
 
 Stop: SIGTERM; the feeds stop, the writer publishes what is queued and waits for QuestDB's last acknowledgements
-(5 s); the whole stop is bounded at 20 s (a stop while QuestDB is down measured 20.4 s), inside the container's `stop_grace_period: 30s`.
+(5 s); the whole stop is bounded at 20 s (measured: 1.6 s with QuestDB up, 20.4 s with QuestDB down, exit code 0 in both;
+rows already published stay in the spool), inside the container's `stop_grace_period: 30s`.
 
 ## Timestamps
 
@@ -112,11 +114,10 @@ Rows reach QuestDB exactly once for every row that reached the spool or QuestDB.
   instrument, seeded at start). Trades without a venue id get a unique `rx-...` id when received, so they are never
   NULL and never guarded.
 - **A hard kill loses** the rows that had not yet been published to the spool: the batch being built and the queue,
-  in the order of one flush interval (`INGEST_FLUSH`, 10 ms) of rows plus what was queued behind it. It loses nothing
-  that was published. `TODO(verify)`: measure the rows lost per `kill -9` under the production load and put the number
-  here. The spool's durability is `sf_durability=memory`: frames survive the death of the process (the operating
-  system holds them) but a crash of the host can lose the frames not yet written out. `TODO(verify)` against the
-  client library's definition.
+  about one flush window (`INGEST_FLUSH`, 10 ms) normally, up to about 200 rows at 400 rows/s during a QuestDB outage
+  ([WRITER.md](WRITER.md)). It loses nothing that was published. The spool's durability is `sf_durability=memory`:
+  frames survive the death of the process (the operating system holds them), but a crash of the host can lose the
+  frames not yet written out. `TODO(verify)` against the client library's definition.
 - **Rejections.** A terminal rejection by QuestDB (schema mismatch, permission) replaces only the sender, with backoff
   1 s to 60 s; the spool keeps the rejected frames and replays them once the cause is fixed. Meanwhile the feeds keep
   running and rows wait in memory (100,000 rows), then in the queue (65,536 rows); beyond that new rows are dropped
@@ -157,7 +158,8 @@ interval; `state` (`live`, `reconnecting`, `rejected`, ...), `last_live_age_s`, 
 newest row per worker and channel; `notebooks/ingest_dashboard.py` shows it, `scripts/health_check.py` evaluates it.
 The rows are written over HTTP, so they are lost while QuestDB is down.
 
-`TODO(verify)`: which columns each channel fills (`loop_lag_*` for a tokio task, `delay_*` receipt delay).
+Feed rows fill `delay_p50_ms` / `delay_p99_ms` (receipt delay) and `loop_lag_*` from their connection tasks (percentiles
+of the interval's samples, see `src/app/report.rs`); the writer row fills `rejections`, `discarded`, `resent` and `state`.
 
 ## Environment variables
 

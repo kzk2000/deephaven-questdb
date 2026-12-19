@@ -188,8 +188,8 @@ The one-time change from the `cryptofeed` container to the `ingest` service. The
 steps by hand, in order, on the live host. Container names are literal because the merged `docker-compose.yml` no
 longer knows the old service.
 
-**Precondition**: every exchange in `config/feeds.yaml` has an adapter in `docker/ingest/src/venues/` (today:
-Coinbase, Kraken, Bitstamp only), `make test-ingest` passes, and the Rust service has run beside the live stack
+**Precondition**: every exchange in `config/feeds.yaml` has an adapter in `docker/ingest/src/venues/` (`ingest run`
+exits with code 2 and names the exchange otherwise), `make test-ingest` passes, and the Rust service has run beside the live stack
 against a disposable QuestDB long enough to compare (`docker/ingest/tests/compare_live.py`, `docker/e2e`).
 
 **Before** (any time before the stop):

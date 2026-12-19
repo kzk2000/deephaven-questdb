@@ -1,11 +1,10 @@
-"""Writes liquidity.json: books and the perps_liquidity metrics the Python code
-(docker/cryptofeed/src/liquidity.py + liquidity_callback in perps_feeds.py) computes for them.
+"""Writes liquidity.json: books and the perps_liquidity metrics the reference code (tests/reference/liquidity.py
+and the size conversion in tests/reference/perps.py) computes for them.
 The Rust port in src/derive/liquidity.rs must reproduce them (tests/liquidity_golden.rs).
 
-Run from the repo root, numpy needed (the cryptofeed image has it):
-  docker run --rm --network none -u $(id -u):$(id -g) \
-    -v "$PWD/docker/cryptofeed/src:/src:ro" -v "$PWD/docker/ingest/tests/golden:/golden" \
-    deephaven-questdb-cryptofeed:latest python -I /golden/make_liquidity_golden.py /src /golden/liquidity.json
+Run from the repo root, Python >= 3.12 with numpy (no container):
+  uv run --no-project --with numpy==2.5.5 python -I docker/ingest/tests/golden/make_liquidity_golden.py \
+      tests/reference docker/ingest/tests/golden/liquidity.json
 """
 
 import json

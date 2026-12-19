@@ -422,3 +422,53 @@ fn pipeline_publishes_nothing_while_crossed_and_the_first_uncrossed_state_at_onc
     assert_eq!(pipe.poll(210 * sec, &mut out), Some(Reason::Crossed));
     assert!(out.is_empty());
 }
+
+// The size-conversion cases of the former Python test_perps (kept in tests/reference/test_perps.py).
+fn near(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * b.abs().max(1.0)
+}
+
+#[test]
+fn size_conversion_matches_the_reference_cases() {
+    // base coin passes through
+    assert_eq!(SizeSpec::BASE.to_base(83_000.0, 0.25), 0.25);
+    // Deribit inverse: amount is USD notional, 10,000 USD at 83,095.5
+    let inverse_usd = SizeSpec::new(true, 1.0);
+    assert!(near(
+        inverse_usd.to_base(83_095.5, 10_000.0),
+        10_000.0 / 83_095.5
+    ));
+    // OKX linear: ctVal 0.01 BTC, 120 contracts -> 1.2 BTC
+    let okx_linear = SizeSpec::new(false, 0.01);
+    assert!(near(okx_linear.to_base(83_107.6, 120.0), 1.2));
+    // OKX inverse: 100 USD per contract
+    let okx_inverse = SizeSpec::new(true, 100.0);
+    assert!(near(
+        okx_inverse.to_base(83_037.6, 108.4),
+        108.4 * 100.0 / 83_037.6
+    ));
+    assert!(!okx_linear.is_inverse() && okx_inverse.is_inverse());
+}
+
+#[test]
+fn notional_is_usd_for_inverse_and_base_times_price_for_linear() {
+    let inverse_usd = SizeSpec::new(true, 1.0);
+    assert_eq!(inverse_usd.notional_usd(83_000.0, 10_000.0), 10_000.0);
+    assert!(near(
+        SizeSpec::new(true, 100.0).notional_usd(83_037.6, 108.4),
+        10_840.0
+    ));
+    assert!(near(
+        SizeSpec::new(false, 0.01).notional_usd(83_107.6, 120.0),
+        1.2 * 83_107.6
+    ));
+    // the two views of an inverse trade agree: notional == base * price
+    let spec = SizeSpec::new(true, 100.0);
+    let (price, contracts) = (82_917.3, 37.0);
+    assert!(near(
+        spec.to_base(price, contracts) * price,
+        spec.notional_usd(price, contracts)
+    ));
+    // a zero price does not divide by zero
+    assert_eq!(inverse_usd.to_base(0.0, 100.0), 0.0);
+}
