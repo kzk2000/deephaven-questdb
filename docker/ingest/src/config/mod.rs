@@ -3,6 +3,15 @@
 //! The loader (`load`) turns both files into a [`Plan`] or reports every problem at once; the
 //! rest of the program only sees these types. Nothing here knows an exchange by name.
 
+mod load;
+mod report;
+mod split;
+mod yaml;
+
+pub use load::{LoadOptions, Source, load, load_sources};
+pub use report::check_config;
+pub use split::split_symbols;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
