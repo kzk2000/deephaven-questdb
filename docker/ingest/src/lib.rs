@@ -5,3 +5,8 @@
 
 pub mod instrument;
 pub mod rows;
+pub mod schema;
+pub mod sql;
+pub mod stats;
+pub mod time;
+pub mod writer;
