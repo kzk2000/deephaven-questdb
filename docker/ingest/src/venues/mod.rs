@@ -118,6 +118,8 @@ pub struct Limits {
     pub messages_per_second: Option<f64>,
     /// Application ping, if the venue wants one: `Venue::ping` is called this often.
     pub ping_interval: Option<Duration>,
+    /// Heartbeats the adapter asks the venue for (Deribit `public/set_heartbeat`).
+    pub heartbeat_interval: Option<Duration>,
     /// No data for this long: reconnect. Pongs and acks are not data.
     pub silence_timeout: Duration,
 }
@@ -128,6 +130,7 @@ impl Default for Limits {
             max_symbols_per_connection: 100,
             messages_per_second: None,
             ping_interval: None,
+            heartbeat_interval: None,
             silence_timeout: Duration::from_secs(30),
         }
     }

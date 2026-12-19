@@ -199,6 +199,7 @@ pub fn build(
                         max_symbols_per_connection: max.get(),
                         messages_per_second: facts.messages_per_second,
                         ping_interval: facts.ping_interval_s.map(Duration::from_secs_f64),
+                        heartbeat_interval: facts.heartbeat_interval_s.map(Duration::from_secs_f64),
                         silence_timeout: Duration::from_secs_f64(facts.silence_timeout_s),
                     },
                     book_facts: ex.book_facts.clone(),
