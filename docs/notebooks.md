@@ -46,6 +46,15 @@ cannot read materialized views (views rewrite buckets).
 - `qdb_auth.py`: `conf(...)` (adds the bearer token when `QDB_TOKEN_FILE` / `QDB_TOKEN` is set) and `host()`
   (`QDB_HOST`, default `questdb`; the portal sets it in user and app containers).
 - `qdb_apps.py`: `published(app, table)` consumes a published app's table after portal authorization.
+- `feeds_config.py`: the one reader of `config/feeds.yaml` and `config/exchanges/*.yaml` (folder: env
+  `FEEDS_CONFIG_DIR`, default `/config`; typed, cached per file mtime, errors name file and key; needs PyYAML only,
+  Python >= 3.12). Selection rules: `spot_symbols()` / `spot_exchanges()` (spot chart), `perp_assets(dashboard,
+  min_venues)`, `linear_perp_per_exchange(dashboard)` (arbitrage board: one linear contract per exchange and base
+  coin, the quote of the exchange's first linear symbol rule). A symbol's `dashboards: [...]` tag limits it.
+  Display names, colours, fees, coverage notes and freshness limits live in the exchange files. A notebook started
+  without a configured ticker shows an empty table; preferences (`PD_REF_DEFAULT`, `PREFERRED_SYMBOL`) fall back to
+  the first configured one. `tests/unit/test_no_hardcoded_venues.py` fails when an exchange name or ticker literal
+  comes back into the notebooks, libs or `scripts/health_check.py`.
 - `crossarb_lib.py`, `perps_dash_lib.py`: dashboard logic (unit tested in `docker/cryptofeed/tests/unit/`).
 
 ## Notebooks
@@ -58,6 +67,9 @@ plugin's `auto_bin` produced a 0-based price axis), `perps_dashboard.py`, `cross
 `examples/`: `trades_static.py` binds `trades_static`, `orderbooks_static.py` binds `orderbooks_static`,
 `trades_chart_simple.py`, `trades_live_paged_history.py` (Java TDS), `portal_publish_demo.py`. Live notebooks bind
 `trades` / `orderbooks`.
+
+Notebooks that need the config run with `/config` mounted (base compose, tenants, portal servers and published
+apps: `PORTAL_CONFIG_DIR`); outside a container set `FEEDS_CONFIG_DIR=<repo>/config`.
 
 ### Perps dashboard
 

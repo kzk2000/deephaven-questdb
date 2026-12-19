@@ -231,7 +231,7 @@ pytest-integration:
 # Health check of the running stack (exit 1 + one line per problem). Includes the :9010 push probe.
 # Thresholds: scripts/health_check.py --help; `make health ARGS="--json --set lag_p99_ms=80"`.
 health:
-	uv run --no-project --with questdb==6.1.0 --with pyarrow==26.0.0 scripts/health_check.py --pubsub $(ARGS)
+	uv run --no-project --with questdb==6.1.0 --with pyarrow==26.0.0 --with PyYAML==6.0.5 scripts/health_check.py --pubsub $(ARGS)
 
 # Regenerate the pinned dependency sets. Deliberate upgrades only: review the diff, rebuild, run tests.
 lock-cryptofeed:
@@ -242,7 +242,7 @@ lock-cryptofeed:
 
 lock-deephaven:
 	docker run --rm --entrypoint sh ghcr.io/deephaven/server-ui:43.1 -c \
-		"V=/opt/deephaven/venv/bin; \$$V/pip freeze | sort > /tmp/base && \$$V/pip install -q questdb deephaven-plugin-tradingview-lightweight && \$$V/pip freeze | sort | comm -13 /tmp/base -" \
+		"V=/opt/deephaven/venv/bin; \$$V/pip freeze | sort > /tmp/base && \$$V/pip install -q questdb PyYAML deephaven-plugin-tradingview-lightweight && \$$V/pip freeze | sort | comm -13 /tmp/base -" \
 		> docker/deephaven/constraints.txt.new && mv docker/deephaven/constraints.txt.new docker/deephaven/constraints.txt
 	@echo "Updated docker/deephaven/constraints.txt (re-add the header comment if you want it back)"
 

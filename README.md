@@ -32,7 +32,7 @@ flowchart LR
 
 - **Ingestion:** cryptofeed 3.0.1, sharded workers, trade deduplication, top-of-book
   rows (`bbo`), conflated order books, and perps depth/slippage metrics. Configure venues,
-  symbols and channels in [feeds.yaml](docker/cryptofeed/feeds.yaml). One shared writer sends
+  symbols and channels in [feeds.yaml](config/feeds.yaml) (see Configuration below). One shared writer sends
   `trades`, `orderbooks`, `bbo` and `perps_liquidity` and stamps every row `timestamp =
   max(now, previous + 1)` (commit order); `receipt_timestamp` is cryptofeed's receipt time and
   `exchange_timestamp` the venue's (see [orderbooks](docs/orderbooks.md)). The checked-in
@@ -85,6 +85,26 @@ exec(open('/data/storage/notebooks/perps_dashboard.py').read())
 The resulting widget is named `perps_dashboard`. Startup includes database and
 Java/Python initialization; use service logs and health status rather than a fixed
 30-second wait.
+
+## Configuration: tickers and exchanges
+
+`config/feeds.yaml` says what is ingested (exchanges, tickers, tables, depths, intervals);
+`config/exchanges/<name>.yaml` says how each exchange works (endpoints and limits with the docs
+link, symbol rules, display name, colour, fees). Both are mounted read-only at `/config` in
+Deephaven, the portal's servers and apps. The notebooks, dashboards and `make health` read them
+through `data/deephaven/notebooks/lib/feeds_config.py`; the ingest reads the same files. Applying a
+change: restart the ingest, re-run the notebook.
+
+**Add a ticker**: one line under the exchange in `config/feeds.yaml`, e.g. `symbols: [BTC-USD,
+DOGE-USD]` (stored names; the exchange file's symbol rule gives the venue's name). It appears in
+the spot chart, and a perp appears in the perps and arbitrage dashboards when two exchanges list
+its base coin. `{symbol: SOL-USDT-PERP, dashboards: [crossarb]}` limits a symbol to some dashboards.
+
+**Add an exchange**: write `config/exchanges/<name>.yaml` (copy the closest one: `exchange`,
+`display_name`, `color`, `docs`, `channels`, `connection`, `symbols` rules, `fees_bps`), add the
+adapter to the ingest, then a block under `venues:` in `feeds.yaml`. Dashboards, health check and
+freshness limits pick it up; nothing else changes. Check with `config/testdata/` style cases
+(`docker/cryptofeed/tests/unit/test_feeds_config.py`).
 
 ## Start the portal / personal servers
 

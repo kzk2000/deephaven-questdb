@@ -1,0 +1,1 @@
+exchanges/coinbase.yaml: exchange: 'COINBASEX' does not match the file name coinbase.yaml
