@@ -98,7 +98,7 @@ no health-check list. A symbol the venue refuses disables only itself (`ingest_h
 2. The adapter: a folder `docker/ingest/src/venues/<name>/` that turns the venue's frames into events (parsing and
    protocol only: endpoints, limits, ping and silence times come from the exchange file), its recorded frames in
    `docker/ingest/tests/fixtures/<name>/` with a test that replays them, and one line in the venue registry.
-   `TODO(verify)`: the adapter contract is defined with `transport`, [docker/ingest/README.md](docker/ingest/README.md).
+   The contract (traits `Adapter`, `Venue`, `Ctx`) is described in `docker/ingest/src/venues/mod.rs`.
 3. A block under `venues:` in `config/feeds.yaml` (exchange name, symbols, channels).
 
 Then `make check-config ARGS=--online` (does the venue deliver?) and `docker compose restart ingest`. Dashboards, health

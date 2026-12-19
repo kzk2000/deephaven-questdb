@@ -10,7 +10,6 @@ Each configured exchange needs an adapter in `src/venues/`. A configured exchang
 `exchange X: no adapter in this build (known: ...)` and exit with code 2 before any connection; a wrong adapter
 setting in the exchange file is a start error too. The live stack needs all eight adapters before the switch
 ([operations.md](../../docs/operations.md#switching-from-the-python-ingest-to-the-rust-ingest)).
-`TODO(verify)` marks the statements not yet confirmed against the code.
 
 ## Data flow
 
@@ -116,8 +115,8 @@ Rows reach QuestDB exactly once for every row that reached the spool or QuestDB.
 - **A hard kill loses** the rows that had not yet been published to the spool: the batch being built and the queue,
   about one flush window (`INGEST_FLUSH`, 10 ms) normally, up to about 200 rows at 400 rows/s during a QuestDB outage
   ([WRITER.md](WRITER.md)). It loses nothing that was published. The spool's durability is `sf_durability=memory`:
-  frames survive the death of the process (the operating system holds them), but a crash of the host can lose the
-  frames not yet written out. `TODO(verify)` against the client library's definition.
+  frames survive the death of the process (the operating system holds them), but a power loss or a
+  crash of the host can lose the frames not yet written out (the client library documents it so).
 - **Rejections.** A terminal rejection by QuestDB (schema mismatch, permission) replaces only the sender, with backoff
   1 s to 60 s; the spool keeps the rejected frames and replays them once the cause is fixed. Meanwhile the feeds keep
   running and rows wait in memory (100,000 rows), then in the queue (65,536 rows); beyond that new rows are dropped
@@ -133,7 +132,8 @@ Rows reach QuestDB exactly once for every row that reached the spool or QuestDB.
 `QUESTDB_SF_DIR` (default `/var/spool/qdb`, volume `ingest-spool`) holds `sf-*` files for frames QuestDB has not
 acknowledged, plus lock files that always stay. An empty spool (no `sf-*` file) means everything published has been
 confirmed; `docs/operations.md` uses this to decide when it is safe to switch ingest builds or to delete the volume.
-`make rebuild` and `make clean` delete the volume. `TODO(verify)`: the directory name below `QUESTDB_SF_DIR`.
+The files are in the subdirectory `ingest` (the sender id); a clean stop with QuestDB up leaves only `.lock` files.
+`make rebuild` and `make clean` delete the volume.
 
 ## Data rules that must hold
 
