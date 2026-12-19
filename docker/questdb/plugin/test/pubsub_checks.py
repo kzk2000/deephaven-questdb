@@ -616,5 +616,6 @@ sql(f"drop table if exists {PT}")
 
 sql(f"drop materialized view if exists {MV}")
 sql(f"drop table if exists {T}")
-print(f"passed={PASS} failed={FAIL}")
-sys.exit(1 if FAIL else 0)
+print(f"passed={PASS} failed={FAIL}", flush=True)
+# not sys.exit: the SDK threads of open streams can abort the interpreter while it shuts down (exit 134)
+os._exit(1 if FAIL else 0)
