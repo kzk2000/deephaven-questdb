@@ -4,7 +4,7 @@
 //! * `matches` -> trades. `side` of a match is the MAKER's side (docs: "the `side` field indicates the maker order
 //!   side"; checked on the recording: every `ticker.side`, which is the taker's, is the opposite), the table stores
 //!   the taker's. `last_match` (sent on every subscribe) is a trade too; the writer's replay guard drops it a second time.
-//! * `ticker` -> bbo. It is sent on every match only, so the quote follows trades, as in the Python ingest.
+//! * `ticker` -> bbo. It is sent on every match only, so the quote follows trades.
 //! * `level2_batch` -> books: one `snapshot` of the WHOLE book (tens of thousands of levels, the subscription ack
 //!   calls the channel `level2_50` but 48 % of the recorded changes lie beyond the 50th level), then `l2update`
 //!   changes with the new absolute size (0 deletes). No sequence or checksum is documented: [`NoCheck`].

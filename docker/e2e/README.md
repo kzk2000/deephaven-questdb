@@ -47,9 +47,7 @@ Run by hand, not part of `all`:
 
 - `latency_stack.sh` + `latency_run.sh <label>` + `latency_report.py`: end-to-end latency and CPU of one ingest
   build from a fresh stack (receipt → readable in QuestDB with `latency_visible.py`, receipt → Deephaven listener
-  with `smooth_probe.py`), so that builds can be compared. The service is always `ingest` / `e2e-ingest`: the Rust
-  image is the default, the previous Python image runs with `E2E_COMPOSE_EXTRA=docker/e2e/baseline-cryptofeed.yml`
-  (its header says which image and feeds file to name), and both are measured by the same scripts.
+  with `smooth_probe.py`), so that builds can be compared. Another image is named with `E2E_INGEST_IMAGE`.
 - `hardening_checks.py` (pub/sub: dropped table, handshake caps, token expiry), `retype_check.py` (a push table
   whose QuestDB table is recreated with a retyped column stops with one error), `snapshot_race.py`.
 - `crossarb_tile_latency.py`: quote receipt → KPI tile in a browser; read-only, so it may also point at a

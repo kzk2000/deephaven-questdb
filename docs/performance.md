@@ -3,9 +3,24 @@
 Every number was measured on this stack on the date given (12-core host) and is not a guarantee. "2026-12" means
 the December 2026 shared-writer work (day not recorded); "undated" means before 2026-12-13 with no date kept. Only
 measurements that explain a current setting or design are kept here; the settings themselves are described in the
-guides, which link to this page. Rows that mention cryptofeed, workers or the shared writer (and the 50 ms flush) were
-measured with the previous Python ingest; the Rust ingest (`INGEST_FLUSH` 10 ms) has no end-to-end numbers here yet:
-run `docker/e2e/latency_run.sh` for both images (`docker/e2e/README.md`).
+guides, which link to this page. Rows that mention workers or the shared writer (and the 50 ms flush) were
+measured with the previous Python ingest; the next table compares it with the Rust ingest (`INGEST_FLUSH` 10 ms).
+
+## Rust ingest vs the previous Python ingest (2026-12-19)
+
+Disposable e2e stack, live feeds of all eight exchanges, QuestDB 10.3.0, `docker/e2e/latency_run.sh`. Receipt ->
+Deephaven TDS listener, p50 / p99 in ms. The Rust window is 3 minutes after 30 s of warm-up.
+
+| Table | Python | Rust |
+|---|---|---|
+| `trades` | 61 / 127 | 54 / 122 |
+| `bbo` | 55 / 131 | 48 / 127 |
+| `orderbooks` | 62 / 131 | 38 / 121 |
+| `perps_liquidity` | 67 / 137 | 54 / 128 |
+
+The Rust service used 0.03 cores (30 s right after the window). Almost all of the remaining time is QuestDB's commit
+and the push: receipt -> writer stamp is below 1 ms at p50. A row became readable by a SQL query at p50 35-52 ms, with
+single outliers of 1.7-2.0 s (p99.9) that the push and TDS listeners did not see; their cause was not examined.
 
 ## End-to-end latency
 
@@ -47,7 +62,7 @@ interval + socket hop + flush), with 0 look-ahead rows seen.
 
 ## QuestDB 10.3.0: merge-append and partition size (2026-12-14)
 
-Disposable e2e stack (`docker/e2e`, ports 39xxx), QuestDB 10.3.0 `--cpus=2` / 4 GB, cryptofeed 1.5 cpus with live feeds
+Disposable e2e stack (`docker/e2e`, ports 39xxx), QuestDB 10.3.0 `--cpus=2` / 4 GB, the Python ingest at 1.5 cpus with live feeds
 (all 8 venues, orderbooks on, shared writer, 50 ms flush), fresh data directory per run, 3 min warm-up then a 10 min
 window (cgroup `cpu.stat` / `io.stat` deltas, `wal_tables()` writer txns, three `SUBSCRIBE` clients for 120 s:
 receipt -> pushed). Then `strace -f -c` on the QuestDB JVM for 60 s (per WAL commit of all tables and views) and
@@ -137,7 +152,7 @@ Source: the `tables()` columns `table_write_amp_*` (they do not depend on teleme
 ## Java TDS (`qdb_live.tds_table`)
 
 2026-12-13, disposable e2e stack (branch `java-tds/smooth`; QuestDB 2 cpus / 4 GB, Deephaven 2 cpus / -Xmx4g,
-cryptofeed 1.5 cpus, all 8 venues, orderbooks on, shared writer, 50 ms flush), harness `docker/e2e/smooth_probe.py`
+the Python ingest at 1.5 cpus, all 8 venues, orderbooks on, shared writer, 50 ms flush), harness `docker/e2e/smooth_probe.py`
 (Python listeners on `receipt_timestamp`, `TdsHops`, push ring tables of the same tables side by side).
 Host load 9-16 during the runs.
 

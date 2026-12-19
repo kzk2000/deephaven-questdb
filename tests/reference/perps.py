@@ -127,7 +127,7 @@ def okx_specs(symbols: Iterable[str], fetch: Callable = _get_json) -> Dict[str, 
 
 
 def hyperliquid_specs(symbols: Iterable[str], fetch: Callable = _get_json) -> Dict[str, SizeSpec]:
-    # Hyperliquid perps are USDC-margined and quoted in base coin, even though cryptofeed names
+    # Hyperliquid perps are USDC-margined and quoted in base coin, even though the venue names
     # them BTC-USD-PERP (which elsewhere means coin-margined); do not infer from the suffix.
     return {s: BASE for s in symbols}
 
@@ -135,16 +135,13 @@ def hyperliquid_specs(symbols: Iterable[str], fetch: Callable = _get_json) -> Di
 @dataclass(frozen=True)
 class Venue:
     key: str  # name used in PERP_VENUES
-    feed_class: str  # attribute of cryptofeed.exchanges
     symbols: tuple  # normalized symbols we want, filtered by what the venue lists
     specs: Callable  # (symbols, fetch) -> {symbol: SizeSpec}
-    # cryptofeed symbol -> symbol stored in QuestDB, where cryptofeed's name would mislead
+    # venue symbol -> symbol stored in QuestDB, where the venue's name would mislead
     aliases: Dict[str, str] = field(default_factory=dict)
     # extra aggregated L2 subscriptions (venue "nSigFigs" values, finest first) that reach far
     # beyond the raw book; see DeepBooks
     deep_sig_figs: tuple = ()
-    # "module:function" returning a feed class to use instead of cryptofeed.exchanges.<feed_class>
-    feed_factory: str = ""
     # > 0: also stream the venue's L1_BOOK (best bid/ask) and write a row of the bbo table at
     # most this often per symbol, for venues whose full-book channel is slow
     bbo_interval: float = 0.0
@@ -156,7 +153,6 @@ class Venue:
 VENUES: Dict[str, Venue] = {
     "deribit": Venue(
         "deribit",
-        "Deribit",
         (
             "BTC-USD-PERP",
             "BTC-USDC-PERP",
@@ -168,7 +164,6 @@ VENUES: Dict[str, Venue] = {
     ),
     "okx": Venue(
         "okx",
-        "OKX",
         (
             "BTC-USD-PERP",
             "BTC-USDT-PERP",
@@ -177,20 +172,16 @@ VENUES: Dict[str, Venue] = {
             "SOL-USDT-PERP",  # linear only; ctVal from the instrument list
         ),
         okx_specs,
-        feed_factory="okx_ws:okx_feed_class",  # port 443: cryptofeed's 8443 is being retired
     ),
     "binance_futures": Venue(
         "binance_futures",
-        "BinanceFutures",
         ("BTC-USDT-PERP", "ETH-USDT-PERP", "SOL-USDT-PERP"),  # USDT-M only
         binance_futures_specs,
-        # WebSocket only (REST answers HTTP 451): 20-level partial books, see binance_ws.py
-        feed_factory="binance_ws:binance_feed_class",
+        # WebSocket only (REST answers HTTP 451): 20-level partial books
     ),
     "hyperliquid": Venue(
         "hyperliquid",
-        "Hyperliquid",
-        ("BTC-USD-PERP", "ETH-USD-PERP", "SOL-USD-PERP"),  # cryptofeed's names, USDC-margined
+        ("BTC-USD-PERP", "ETH-USD-PERP", "SOL-USD-PERP"),  # the venue's names, USDC-margined
         hyperliquid_specs,
         aliases={
             "BTC-USD-PERP": "BTC-USDC-PERP",
@@ -205,7 +196,6 @@ VENUES: Dict[str, Venue] = {
     ),
     "bybit": Venue(
         "bybit",
-        "Bybit",
         (
             "BTC-USDT-PERP",
             "BTC-USDC-PERP",
@@ -216,7 +206,6 @@ VENUES: Dict[str, Venue] = {
             "SOL-USDT-PERP",
         ),
         bybit_specs,
-        feed_factory="bybit_ws:bybit_feed_class",  # WebSocket only: REST is blocked (HTTP 403)
     ),
 }
 

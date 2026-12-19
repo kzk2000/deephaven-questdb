@@ -65,7 +65,7 @@ warns on a mismatch) and a TTL must be a whole number of partitions. The referen
 ## How to run
 
 - First run: `make rebuild`, wait ~30 s, `make test`. Deephaven http://localhost:10000, QuestDB http://localhost:9000.
-- Routine update: `make build && make up` (`make rebuild` and `make clean` delete the ingest spool volume; switching ingest builds: operations.md).
+- Routine update: `make build && make up` (`make rebuild` and `make clean` delete the ingest spool volume).
 - Wrong timestamp type on tables: `make build_with_drop`. Format: `make format`. Tests: `make pytest` (unit), `make test-ingest` (Rust);
   `docker/ingest/tests/integration.py` and `docker/e2e/` need a disposable QuestDB and refuse the live ports.
   `make check-config` validates `config/` before an ingest restart.
