@@ -1,6 +1,7 @@
 //! Bring QuestDB to the schema: create what is missing, alter only what differs.
 
 use super::ddl::{self, BOOKS_DEDUP_KEYS, TIMES_COLUMNS, TRADES_DEDUP_KEYS, TRADES_EXTRA_COLUMNS};
+use super::refresh::{VIEW_REFRESHES, ViewRefresh};
 use super::settings::{Settings, Table, parse_ttl};
 use crate::sql::{Sql, SqlError};
 use serde_json::Value;
@@ -180,25 +181,23 @@ impl Ctx<'_> {
         ))
     }
 
-    /// `REFRESH IMMEDIATE PERIOD`: the view is written once per closed period instead of on every base commit.
-    fn ensure_period_refresh(&mut self, table: Table) -> Result<(), SchemaError> {
-        let Some((length, delay)) = ddl::period_refresh(table) else {
-            return Ok(());
-        };
-        let name = table.name();
+    /// The views are refreshed by the ingest ([`super::refresh`]), not by QuestDB on every base commit.
+    fn ensure_refresh(&mut self, refresh: &ViewRefresh) -> Result<(), SchemaError> {
         let rows = self.query(&format!(
-            "SELECT refresh_type, period_length, period_delay FROM materialized_views() WHERE view_name = '{name}'"
+            "SELECT refresh_type, period_length, period_delay FROM materialized_views() WHERE view_name = '{}'",
+            refresh.view.name()
         ))?;
         let Some(r) = rows.iter().next() else {
             return Ok(());
         };
-        let same = text(&r[0]).eq_ignore_ascii_case("immediate")
+        let (length, delay) = refresh.period();
+        let same = text(&r[0]).eq_ignore_ascii_case("manual")
             && r[1].as_u64().unwrap_or(0) == u64::from(length)
             && r[2].as_u64().unwrap_or(0) == u64::from(delay);
         if same {
             return Ok(());
         }
-        self.alter(format!("ALTER MATERIALIZED VIEW {name} SET REFRESH IMMEDIATE PERIOD (LENGTH {length}s DELAY {delay}s)"))
+        self.alter(refresh.alter_sql())
     }
 
     /// The table exists and its designated `timestamp` has the type the writer sends.
@@ -288,7 +287,6 @@ impl Ctx<'_> {
         // orderbooks_1s
         self.run(&ddl::orderbooks_1s(s))?;
         self.ensure_ttl("orderbooks_1s", true, &s.retention)?;
-        self.ensure_period_refresh(Table::Orderbooks1s)?;
         for view in ddl::RETIRED_VIEWS {
             self.run(&format!("DROP MATERIALIZED VIEW IF EXISTS {view}"))?;
         }
@@ -298,11 +296,13 @@ impl Ctx<'_> {
         self.run(&ddl::perps_liquidity_1m(s))?;
         self.ensure_ttl("perps_liquidity_1m", true, &s.retention)?;
         self.run(&ddl::perps_trades_10s(s))?;
-        self.ensure_period_refresh(Table::PerpsTrades10s)?;
         self.ensure_ttl("perps_trades_10s", true, s.ttl(Table::PerpsTrades10s))?;
         self.ensure_columns("perps_liquidity", &TIMES_COLUMNS)?;
         self.ensure_dedup("perps_liquidity", &BOOKS_DEDUP_KEYS)?;
         self.check_timestamp("perps_liquidity", "TIMESTAMP_NS")?;
+        for refresh in &VIEW_REFRESHES {
+            self.ensure_refresh(refresh)?;
+        }
         // ingest health
         self.run(&ddl::ingest_stats(s))?;
         self.run(ddl::INGEST_HEALTH_VIEW)?;
@@ -485,26 +485,29 @@ mod tests {
     }
 
     #[test]
-    fn period_refresh_is_checked_against_the_view() {
+    fn the_refresh_mode_is_altered_only_when_it_differs() {
         let settings = Settings::default();
-        let right = Fake::new(vec![(
-            "materialized_views",
-            rows(serde_json::json!([["immediate", 5, 1]])),
-        )]);
+        let view = |state: Value| Fake::new(vec![("materialized_views", rows(state))]);
+        let [books, _, liquidity] = &VIEW_REFRESHES;
+        let right = view(serde_json::json!([["manual", 5, 1]]));
         let mut c = ctx(&right, &settings);
-        c.ensure_period_refresh(Table::Orderbooks1s).unwrap();
+        c.ensure_refresh(books).unwrap();
         assert!(c.report.altered.is_empty());
-        let wrong = Fake::new(vec![(
-            "materialized_views",
-            rows(serde_json::json!([["immediate", 0, 0]])),
-        )]);
-        let mut c = ctx(&wrong, &settings);
-        c.ensure_period_refresh(Table::Orderbooks1s).unwrap();
+        let old = view(serde_json::json!([["immediate", 5, 1]]));
+        let mut c = ctx(&old, &settings);
+        c.ensure_refresh(books).unwrap();
         assert_eq!(
             c.report.altered,
             [
-                "ALTER MATERIALIZED VIEW orderbooks_1s SET REFRESH IMMEDIATE PERIOD (LENGTH 5s DELAY 1s)"
+                "ALTER MATERIALIZED VIEW orderbooks_1s SET REFRESH MANUAL PERIOD (LENGTH 5s DELAY 1s)"
             ]
+        );
+        let plain = view(serde_json::json!([["immediate", 0, 0]]));
+        let mut c = ctx(&plain, &settings);
+        c.ensure_refresh(liquidity).unwrap();
+        assert_eq!(
+            c.report.altered,
+            ["ALTER MATERIALIZED VIEW perps_liquidity_1m SET REFRESH MANUAL"]
         );
     }
 

@@ -19,8 +19,7 @@ Deephaven TDS listener, p50 / p99 in ms. The Rust window is 3 minutes after 30 s
 | `perps_liquidity` | 67 / 137 | 54 / 128 |
 
 The Rust service used 0.03 cores (30 s right after the window). Almost all of the remaining time is QuestDB's commit
-and the push: receipt -> writer stamp is below 1 ms at p50. A row became readable by a SQL query at p50 35-52 ms, with
-single outliers of 1.7-2.0 s (p99.9) that the push and TDS listeners did not see; their cause was not examined.
+and the push: receipt -> writer stamp is below 1 ms at p50. A row became readable by a SQL query at p50 35-52 ms.
 
 ## End-to-end latency
 
@@ -108,6 +107,7 @@ Source: the `tables()` columns `table_write_amp_*` (they do not depend on teleme
 | `orderbooks` | four writers, client stamps | 3,184 / 24,320 / ~52,000 at 63 txn/s | the same | 2026-12-05 |
 | `perps_liquidity` | venue time as designated timestamp | p99 ~31,000; as-of joins looked ahead by the exchange -> receipt delay (14 ms Coinbase to 219 ms Deribit / 401 ms Hyperliquid p50) | writer stamp, venue time in `exchange_timestamp` | 2026-12 |
 | `orderbooks_1s`, 10 s views | plain `REFRESH IMMEDIATE` (rewrote the open bucket on every base commit) | p50 1,200-2,600 / ~300 | `REFRESH IMMEDIATE PERIOD` (closed buckets only) | undated |
+| All three views refreshed by the ingest | `REFRESH IMMEDIATE` (period views: two empty commits per base commit) | 227 WAL commits/s in total | `REFRESH MANUAL`, triggered per interval: 93/s, same contents, same age | 2026-12-19, e2e, 8 exchanges |
 
 ## QuestDB CPU and disk
 

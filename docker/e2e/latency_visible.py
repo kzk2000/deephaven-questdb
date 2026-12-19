@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Receipt -> row readable in QuestDB, per table, on the host clock (the ingest container, QuestDB and Deephaven
 share it). One thread per table polls `select receipt_timestamp, timestamp from <t> where timestamp > <last>` over REST
-and stamps every new row with the time the response arrived. `timestamp` is the ingest writer's commit-order stamp, so
+and stamps every new row with the time the response arrived. The rows of a thread's first answer are left out: they were
+committed up to 2 s before it asked. `timestamp` is the ingest writer's commit-order stamp, so
 `> last` loses no row. The first-seen time is late by the query time plus a uniform 0..interval wait: the report states
 the poll interval and the median query time so the bias (~interval/2 + query/2) can be subtracted by the reader.
 
@@ -55,7 +56,7 @@ def poll(host, port, table, stop, interval, out):
         now = time.time_ns()
         qt.append((time.time() - t0) * 1000)
         data = json.loads(body).get("dataset", [])
-        for r, s in data:
+        for r, s in data if last else []:
             rx, st = ns(r), ns(s)
             if rx > 0:
                 rv.append((now - rx) / 1e6)

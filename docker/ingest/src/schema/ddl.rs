@@ -246,15 +246,6 @@ pub const INGEST_HEALTH_VIEW: &str = "CREATE VIEW IF NOT EXISTS ingest_health AS
 /// Views that are no longer created; dropped when a database still has them.
 pub const RETIRED_VIEWS: [&str; 1] = ["spot_trades_10s"];
 
-/// View -> (period, delay) in seconds of `REFRESH IMMEDIATE PERIOD`.
-pub fn period_refresh(table: Table) -> Option<(u32, u32)> {
-    match table {
-        Table::Orderbooks1s => Some((5, 1)),
-        Table::PerpsTrades10s => Some((10, 2)),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

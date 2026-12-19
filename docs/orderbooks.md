@@ -31,13 +31,14 @@ setting (`--orderbooks on|off|auto`). Recreate the container after changing it (
 | Object | Partitioning | Retention |
 |---|---|---|
 | `orderbooks` | `PARTITION BY 5 MINUTES`, WAL | `TTL 1 HOUR`: whole partitions expire, so about 1 h 05 of raw rows |
-| `orderbooks_1s` | materialized view, `SAMPLE BY 1s`, `REFRESH IMMEDIATE PERIOD (LENGTH 5s DELAY 1s)` | `TTL 3 DAYS` (downsampled history) |
+| `orderbooks_1s` | materialized view, `SAMPLE BY 1s`, `REFRESH MANUAL PERIOD (LENGTH 5s DELAY 1s)`, triggered by the ingest | `TTL 3 DAYS` (downsampled history) |
 
 - QuestDB's smallest TTL unit is an hour and a TTL must be a whole number of partitions.
 - Period refresh: `orderbooks_1s` (and `perps_trades_10s`, `LENGTH 10s DELAY 2s`) is written once per closed period,
   so it runs about 6 s behind; read the open bucket from the base table. The delay exists because commits land up
-  to ~100 ms after their timestamp; plain `REFRESH IMMEDIATE` rewrote the open bucket on every base commit. A late
-  row is still merged into its closed bucket within seconds.
+  to ~100 ms after their timestamp. The ingest triggers the refresh after each period
+  (`docker/ingest/src/schema/refresh.rs`): with `REFRESH IMMEDIATE`, QuestDB makes two empty commits on the view for
+  every base commit. A late row is still merged into its closed bucket at the next refresh.
 - The partition size is fixed when the table is created. To change it, stop the ingest (otherwise QuestDB
   auto-creates the table with default settings), drop `orderbooks` together with `orderbooks_1s`, set
   `QUESTDB_PARTITIONS` and start the ingest: it recreates both.

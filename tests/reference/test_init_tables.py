@@ -287,11 +287,12 @@ def test_scale_tables_no_longer_create_quotes_and_never_drop(monkeypatch):
 
 
 def test_period_refresh_only_alters_when_it_differs(monkeypatch):
-    assert init.period_differs([["immediate", 0, 0]], 5, 1)
-    assert init.period_differs([["immediate", None, None]], 5, 1)
+    assert init.period_differs([["manual", 0, 0]], 5, 1)
+    assert init.period_differs([["manual", None, None]], 5, 1)
     assert init.period_differs([["timer", 5, 1]], 5, 1)
-    assert init.period_differs([["immediate", 1, 0]], 5, 1)  # plain SAMPLE BY INTERVAL: no delay
-    assert not init.period_differs([["immediate", 5, 1]], 5, 1)
+    assert init.period_differs([["immediate", 5, 1]], 5, 1)  # refreshed on every base commit
+    assert not init.period_differs([["manual", 5, 1]], 5, 1)
+    assert not init.period_differs([["manual", 0, 0]], 0, 0)
     assert not init.period_differs([], 5, 1)  # unknown view: nothing to alter
 
     sent = []
@@ -306,10 +307,12 @@ def test_period_refresh_only_alters_when_it_differs(monkeypatch):
     state = ["immediate", 0, 0]
     init.ensure_period_refresh("h", 1, "orderbooks_1s")
     assert sent[-1] == (
-        "ALTER MATERIALIZED VIEW orderbooks_1s SET REFRESH IMMEDIATE PERIOD (LENGTH 5s DELAY 1s)"
+        "ALTER MATERIALIZED VIEW orderbooks_1s SET REFRESH MANUAL PERIOD (LENGTH 5s DELAY 1s)"
     )
+    init.ensure_period_refresh("h", 1, "perps_liquidity_1m")
+    assert sent[-1] == "ALTER MATERIALIZED VIEW perps_liquidity_1m SET REFRESH MANUAL"
     sent.clear()
-    state = ["immediate", 10, 2]
+    state = ["manual", 10, 2]
     assert init.ensure_period_refresh("h", 1, "perps_trades_10s").get("unchanged")
     assert not any(q.startswith("ALTER") for q in sent)
 

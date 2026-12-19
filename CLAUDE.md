@@ -32,7 +32,7 @@ warns on a mismatch) and a TTL must be a whole number of partitions. The referen
 | `bbo` (top of book: Coinbase, Kraken, Hyperliquid) | writer stamp | 1 DAY | same as orderbooks |
 | `perps_liquidity` | writer stamp | 3 DAYS | same as orderbooks |
 | `ingest_stats` | the ingest (time written) | 30 DAYS | none |
-| views `orderbooks_1s` (5 s period), `perps_trades_10s` (10 s period + 2 s delay), `perps_liquidity_1m`; SQL view `ingest_health` | sampled | 3 / 2 / 3 DAYS | none |
+| views `orderbooks_1s` (5 s period), `perps_trades_10s` (10 s period + 2 s delay), `perps_liquidity_1m` (every 5 s); SQL view `ingest_health` | sampled | 3 / 2 / 3 DAYS | none |
 
 `QUESTDB_RETENTION` defaults to 3 DAYS. The ingest ALTERs a live table only when its state differs. QuestDB 10.3.0:
 `REFRESH EVERY` minimum is 1m; views cannot contain LIMIT or nested window functions.
@@ -98,7 +98,8 @@ warns on a mismatch) and a TTL must be a whole number of partitions. The referen
 - **Binance and Bybit are WebSocket only** (REST is blocked from this host: HTTP 451 / 403): their
   symbol lists are static in `config/feeds.yaml`; Binance has only 20 levels, so deeper depth
   buckets are lower bounds.
-- **Period views write closed buckets only** (`REFRESH IMMEDIATE PERIOD`): a reader needing the open bucket takes it
+- **Views are `REFRESH MANUAL`; the ingest triggers them** (`schema/refresh.rs`; no ingest = no refresh). The two
+  period views write closed buckets only: a reader needing the open bucket takes it
   from the base table; late rows are still merged into closed buckets. Poll views with `qdb_feed.feed_query` (never
   push or TDS them).
 - **Live tables**: `qdb_live.tds_table` (whole table, Java TDS), `push_table` (recent rows), `qdb_feed` (views);

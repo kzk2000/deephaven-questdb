@@ -19,7 +19,7 @@ materialized view or a LATEST ON query) every poll and publishes only the rows w
 changed. The result is a small state table, one row per key, that Deephaven updates in place.
 That is how the dashboard reads QuestDB materialized views: a view can rewrite a bucket after
 it was published, which an append-only, position-addressed table cannot represent. The 10 s and
-1 s views here refresh per CLOSED period (REFRESH IMMEDIATE PERIOD ... DELAY), so a query that needs the
+1 s views here refresh per CLOSED period, so a query that needs the
 open bucket UNIONs it from the base table (see perps_dashboard.py `_pd_windows_sql`).
 
     window = feed_query(

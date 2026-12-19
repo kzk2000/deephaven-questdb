@@ -9,8 +9,10 @@
 
 mod ddl;
 mod ensure;
+mod refresh;
 mod settings;
 
 pub use ddl::{LIQUIDITY_LONG_COLUMNS, STATS_EXTRA_COLUMNS, liquidity_double_columns};
 pub use ensure::{InitReport, SchemaError, init, init_retrying};
+pub use refresh::Schedule;
 pub use settings::{Settings, Table};
