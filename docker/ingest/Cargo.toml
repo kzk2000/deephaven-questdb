@@ -16,7 +16,7 @@ questdb-rs = { version = "7.3.0", default-features = false, features = ["sync-se
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
 saphyr-parser = "0.0"
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
@@ -50,3 +50,7 @@ panic = "deny"
 [profile.release]
 lto = "fat"
 codegen-units = 1
+
+[[bench]]
+name = "venue_bitstamp"
+harness = false

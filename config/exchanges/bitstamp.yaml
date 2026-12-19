@@ -9,13 +9,16 @@ connection:
     public: wss://ws.bitstamp.net               # from the docs link above as recorded in fixtures/bitstamp
   # UNCONFIRMED: subscription limits are not in the text we could read; 100 is our choice.
   max_symbols_per_connection: 100
-  # UNCONFIRMED: no ping rule found. The server may send bts:request_reconnect; handle it.
+  # UNCONFIRMED: no ping rule found (the official page is behind a bot wall, see the adapter docs). The server may
+  # send bts:request_reconnect; the adapter reconnects on it. A subscription to a pair that does not exist is
+  # acknowledged and then silent (probe 2026-12-19, live_trades_nopeusd): health shows "subscribed, no data yet".
   silence_timeout_s: 60           # our choice
 symbols:
   # channels are live_trades_btcusd, order_book_btcusd: lower case
   - {match: "{base}-{quote}", native: "{base}{quote}", native_case: lower, quote: USD, contract: spot, unit: BASE}
 books:
-  levels: 100                     # order_book: 100 per side in the snapshots recorded 2026-12-19
+  levels: 100                     # order_book: 100 per side in the snapshots recorded 2026-12-19 (full snapshot every update)
+  # trade `type`: 0 = buy, 1 = sell, the taker's side (checked on 25 trades against order ids and stored rows)
   whole_book: false
   note: "Bitstamp's order_book channel publishes the top 100 levels per side."
 health: {}
