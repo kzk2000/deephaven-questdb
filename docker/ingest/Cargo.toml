@@ -9,6 +9,14 @@ description = "Crypto market data from exchange WebSockets into QuestDB over QWP
 
 [dependencies]
 compact_str = "0.9"
+log = "0.4"
+questdb-rs = { version = "7.3.0", default-features = false, features = ["sync-sender-qwp-ws", "tls-webpki-certs", "ring-crypto"] }
+serde_json = "1"
+ureq = { version = "3", default-features = false }
+
+[[bench]]
+name = "hot_path"
+harness = false
 
 [lints.rust]
 unsafe_code = "deny"
