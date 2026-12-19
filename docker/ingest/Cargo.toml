@@ -22,6 +22,7 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 ureq = { version = "3", default-features = false }
 webpki-roots = "1.0.12"
+env_logger = { version = "0.11.13", default-features = false, features = ["humantime"] }
 
 [dev-dependencies]
 serde_json = { version = "1", features = ["arbitrary_precision"] }

@@ -201,7 +201,8 @@ impl Core {
         );
     }
 
-    fn touch(&mut self, id: InstrumentId, stamp: Stamp, live: bool) {
+    fn touch(&mut self, id: InstrumentId, stamp: Stamp, live: bool, stream: usize) {
+        self.stats.events[stream].fetch_add(1, Relaxed);
         if let Some(slot) = self.slots.get(id.index()).and_then(Option::as_ref) {
             let s = &self.stats.symbols[slot.local].1;
             s.events.fetch_add(1, Relaxed);
@@ -254,7 +255,7 @@ impl Ctx for Core {
     }
 
     fn trade(&mut self, event: &TradeEvent<'_>) {
-        self.touch(event.instrument, event.stamp, true);
+        self.touch(event.instrument, event.stamp, true, 0);
         let Self { slots, rows, .. } = self;
         if let Some(Some(slot)) = slots.get_mut(event.instrument.index()) {
             slot.pipe.trade(event, rows);
@@ -263,7 +264,7 @@ impl Ctx for Core {
     }
 
     fn quote(&mut self, event: &QuoteEvent) {
-        self.touch(event.instrument, event.stamp, true);
+        self.touch(event.instrument, event.stamp, true, 1);
         let Self { slots, rows, .. } = self;
         if let Some(Some(slot)) = slots.get_mut(event.instrument.index()) {
             slot.pipe.quote(event, rows);
@@ -273,7 +274,7 @@ impl Ctx for Core {
 
     fn snapshot(&mut self, event: &BookSnapshot<'_>) {
         // a snapshot is not live data: a feed that only repeats snapshots is frozen
-        self.touch(event.instrument, event.stamp, false);
+        self.touch(event.instrument, event.stamp, false, 2);
         let Self { slots, rows, .. } = self;
         let invalid = match slots.get_mut(event.instrument.index()) {
             Some(Some(slot)) => slot.pipe.snapshot(event, rows).is_some(),
@@ -283,7 +284,7 @@ impl Ctx for Core {
     }
 
     fn delta(&mut self, event: &BookDelta<'_>) {
-        self.touch(event.instrument, event.stamp, true);
+        self.touch(event.instrument, event.stamp, true, 2);
         let Self { slots, rows, .. } = self;
         let invalid = match slots.get_mut(event.instrument.index()) {
             Some(Some(slot)) => slot.pipe.delta(event, rows).is_some(),

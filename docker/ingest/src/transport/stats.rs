@@ -73,6 +73,12 @@ impl Reservoir {
         }
     }
 
+    /// The sample, emptied: for merging the samples of several connections.
+    pub fn take_values(&mut self) -> Vec<f64> {
+        self.seen = 0;
+        std::mem::take(&mut self.values)
+    }
+
     /// Percentiles `qs` (each in `[0, 1]`) of the sample; empties it, so each report covers its own interval.
     pub fn take_percentiles(&mut self, qs: &[f64]) -> Vec<Option<f64>> {
         let mut v = std::mem::take(&mut self.values);
@@ -114,6 +120,8 @@ pub struct ConnStats {
     pub refused: AtomicU64,
     /// Rows handed to the writer per table: trades, orderbooks, bbo, perps_liquidity.
     pub rows: [AtomicU64; 4],
+    /// Events handed to the pipelines: trades, quotes, book snapshots and deltas.
+    pub events: [AtomicU64; 3],
     /// Receipt time of the last live event (trade, quote, delta, heartbeat); 0 = none yet.
     pub last_live_ns: AtomicI64,
     /// Receipt - exchange time in ms, trades and book messages.
@@ -137,6 +145,7 @@ impl ConnStats {
             book_errors: 0.into(),
             refused: 0.into(),
             rows: Default::default(),
+            events: Default::default(),
             last_live_ns: 0.into(),
             delay_ms: Mutex::new(Reservoir::new(1)),
             lag_ms: Mutex::new(Reservoir::new(2)),

@@ -1,0 +1,473 @@
+//! The program: load the plan, create the schema, start the writer, start the connections, report, stop.
+//!
+//! Order of a start (nothing is skipped, nothing starts before its predecessor succeeded): environment and plan ->
+//! schema (retried until QuestDB answers) -> instruments and contract sizes -> writer (retried) -> connections ->
+//! reporter and health threads. SIGTERM stops the connections first, then the writer (bounded 20 s by itself).
+
+mod build;
+mod env;
+mod report;
+
+pub use build::{Built, Disabled, Planned, Sizes, build};
+pub use env::Env;
+pub use report::{Feed, Reporter, check_health_file};
+
+use crate::config::{self, ExchangePlan, Plan};
+use crate::schema;
+use crate::sql::{SqlClient, SqlConfig};
+use crate::time::{self, SharedClock};
+use crate::transport::{ConnStats, Sink, Task, Timing, run as run_connection, stop_channel};
+use crate::venues::{Adapter, Member, Registry, Stream};
+use crate::writer::{self, Writer};
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+/// Exit codes of `run`: 0 clean stop, 2 configuration, 3 schema, 4 writer could not start.
+pub const EXIT_CONFIG: i32 = 2;
+pub const EXIT_SCHEMA: i32 = 3;
+
+fn sql_client(env: &Env) -> SqlClient {
+    let mut cfg = SqlConfig::new(env.addr());
+    cfg.token.clone_from(&env.token);
+    SqlClient::new(&cfg)
+}
+
+pub fn load_plan(dir: &Path, env: &Env) -> Result<Plan, String> {
+    config::load(dir, None, &env.load).map_err(|e| e.to_string())
+}
+
+/// The venue's instrument list over HTTP, parsed by its adapter; a few tries.
+fn fetch_sizes(ex: &ExchangePlan, adapter: &'static dyn Adapter) -> Result<Sizes, String> {
+    let url = ex.connection.instruments_url.as_deref().ok_or_else(|| {
+        format!(
+            "{}: a symbol says from_instruments but the exchange file has no instruments.url",
+            ex.name
+        )
+    })?;
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .into();
+    let mut last = String::new();
+    for attempt in 1..=5u64 {
+        let got = agent
+            .get(url)
+            .call()
+            .map_err(|e| e.to_string())
+            .and_then(|mut r| r.body_mut().read_to_string().map_err(|e| e.to_string()))
+            .and_then(|body| adapter.contract_sizes(&body));
+        match got {
+            Ok(list) => return Ok(list.into_iter().collect()),
+            Err(e) => {
+                log::warn!(
+                    "{}: instrument list from {url} failed (try {attempt}): {e}",
+                    ex.name
+                );
+                last = e;
+                std::thread::sleep(Duration::from_secs(attempt));
+            }
+        }
+    }
+    Err(last)
+}
+
+fn feeds_of(built: &Built, stats: &[Started], plan: &Plan) -> Vec<Feed> {
+    let mut feeds = Vec::new();
+    for ex in &plan.exchanges {
+        let mine = || {
+            stats
+                .iter()
+                .filter(|(i, _)| built.connections[*i].connection.exchange == ex.name)
+        };
+        for channel in ["trades", "bbo", "books", "liquidity"] {
+            let carries = |m: &Member| match channel {
+                "trades" => m.streams.has(Stream::Trades),
+                "bbo" => m.streams.has(Stream::Bbo),
+                "books" => m.pipeline.orderbook.is_some() && m.streams.has(Stream::Books),
+                _ => m.pipeline.liquidity.is_some(),
+            };
+            let connections: Vec<Arc<ConnStats>> = mine()
+                .filter(|(i, _)| built.connections[*i].connection.members.iter().any(carries))
+                .map(|(_, s)| Arc::clone(s))
+                .collect();
+            if connections.is_empty() {
+                continue;
+            }
+            let symbols = ex
+                .symbols
+                .iter()
+                .filter(|s| match channel {
+                    "trades" => ex.channels.trades,
+                    "bbo" => ex.channels.bbo.is_some(),
+                    "books" => {
+                        plan.orderbook_rows
+                            && ex
+                                .channels
+                                .books
+                                .as_ref()
+                                .is_some_and(|b| b.symbols.contains(&s.symbol))
+                    }
+                    _ => ex.channels.liquidity && s.is_perp(),
+                })
+                .count();
+            feeds.push(Feed {
+                exchange: ex.name.clone(),
+                channel,
+                symbols: i32::try_from(symbols).unwrap_or(i32::MAX),
+                connections,
+            });
+        }
+    }
+    feeds
+}
+
+/// Index into `Built::connections` and the counters of the task started for it.
+type Started = (usize, Arc<ConnStats>);
+
+fn spawn_tasks(
+    rt: &tokio::runtime::Runtime,
+    built: &Built,
+    sink: &Arc<dyn Sink>,
+    clock: &SharedClock,
+    stop: &tokio::sync::watch::Receiver<bool>,
+) -> (Vec<tokio::task::JoinHandle<()>>, Vec<Started>) {
+    let mut handles = Vec::new();
+    let mut all = Vec::new();
+    for (i, planned) in built.connections.iter().enumerate() {
+        let c = &planned.connection;
+        let streams = c.members.iter().fold(crate::venues::Streams::NONE, |s, m| {
+            m.streams.iter().fold(s, |s, x| s.with(x))
+        });
+        let stats = Arc::new(ConnStats::new(
+            &c.exchange,
+            &c.endpoint,
+            streams,
+            &build::ids_of(c),
+        ));
+        all.push((i, Arc::clone(&stats)));
+        let task = Task {
+            adapter: planned.adapter,
+            connection: c.clone(),
+            sink: Arc::clone(sink),
+            clock: Arc::clone(clock),
+            stats,
+            timing: Timing::default(),
+        };
+        handles.push(rt.spawn(run_connection(task, stop.clone())));
+    }
+    (handles, all)
+}
+
+fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("feeds")
+        .enable_all()
+        .build()
+}
+
+/// `ingest run`. Returns the exit code.
+pub fn run(env: &Env, registry: &Registry) -> i32 {
+    let plan = match load_plan(&env.config_dir, env) {
+        Ok(p) => p,
+        Err(e) => {
+            log::error!("configuration:\n{e}");
+            return EXIT_CONFIG;
+        }
+    };
+    let sql = sql_client(env);
+    log::info!(
+        "waiting for QuestDB at {} and creating the schema",
+        env.addr()
+    );
+    if let Err(e) = schema::init_retrying(&sql, &env.settings, None, |e, next| {
+        log::warn!("schema: {e}; next try in {next:?}");
+    }) {
+        log::error!("schema: {e}");
+        return EXIT_SCHEMA;
+    }
+    let built = match build(&plan, registry, &mut |ex, adapter| fetch_sizes(ex, adapter)) {
+        Ok(b) => b,
+        Err(errors) => {
+            log::error!("plan:\n{}", errors.join("\n"));
+            return EXIT_CONFIG;
+        }
+    };
+    for d in &built.disabled {
+        log::warn!("{} {} disabled: {}", d.exchange, d.symbol, d.reason);
+    }
+    log::info!(
+        "{} instruments on {} connections",
+        built.instruments.len(),
+        built.connections.len()
+    );
+    let clock = time::system();
+    let mut cfg = writer::Config::new(env.addr(), env.sf_dir.clone(), "ingest");
+    cfg.token.clone_from(&env.token);
+    cfg.flush = env.flush;
+    let writer = {
+        let mut delay = Duration::from_secs(1);
+        loop {
+            match Writer::start_qwp(
+                cfg.clone(),
+                Arc::clone(&built.instruments),
+                &sql,
+                Arc::clone(&clock),
+            ) {
+                Ok(w) => break w,
+                Err(e) => {
+                    log::warn!("writer: {e}; next try in {delay:?}");
+                    std::thread::sleep(delay);
+                    delay = (delay * 2).min(Duration::from_secs(15));
+                }
+            }
+        }
+    };
+    let Ok(rt) = runtime() else {
+        log::error!("cannot start the async runtime");
+        return 1;
+    };
+    let (stop_tx, stop_rx) = stop_channel();
+    let sink: Arc<dyn Sink> = Arc::new(writer.feed());
+    let (handles, stats) = spawn_tasks(&rt, &built, &sink, &clock, &stop_rx);
+    drop(sink);
+
+    let halt = Arc::new(AtomicBool::new(false));
+    let disabled: Vec<_> = built
+        .disabled
+        .iter()
+        .map(|d| (d.exchange.clone(), d.symbol.clone(), d.reason.clone()))
+        .collect();
+    let feeds = feeds_of(&built, &stats, &plan);
+    let reporter = Reporter::new(
+        feeds,
+        disabled,
+        writer.metrics(),
+        i32::try_from(built.instruments.len()).unwrap_or(0),
+    );
+    let reporter = Arc::new(std::sync::Mutex::new(reporter));
+    let threads = [
+        spawn_stats(
+            env,
+            &plan,
+            Arc::clone(&reporter),
+            Arc::clone(&clock),
+            Arc::clone(&halt),
+        ),
+        spawn_health(
+            env,
+            Arc::clone(&reporter),
+            Arc::clone(&clock),
+            Arc::clone(&halt),
+        ),
+    ];
+    log::info!("running");
+    rt.block_on(wait_for_signal());
+    log::info!("stopping");
+    let began = Instant::now();
+    let _ = stop_tx.send(true);
+    rt.block_on(async {
+        let end = tokio::time::Instant::now() + Duration::from_secs(8);
+        for h in handles {
+            let _ = tokio::time::timeout_at(end, h).await;
+        }
+    });
+    rt.shutdown_timeout(Duration::from_secs(1));
+    halt.store(true, Ordering::SeqCst);
+    let snapshot = writer.stop();
+    for t in threads.into_iter().flatten() {
+        let _ = t.join();
+    }
+    log::info!(
+        "stopped after {:.1} s: {} rows published, {} discarded, writer {}",
+        began.elapsed().as_secs_f64(),
+        snapshot.published,
+        snapshot.discarded(),
+        snapshot.state.name()
+    );
+    0
+}
+
+async fn wait_for_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) {
+        (Ok(mut term), Ok(mut int)) => {
+            tokio::select! { _ = term.recv() => {}, _ = int.recv() => {} }
+        }
+        _ => std::future::pending::<()>().await,
+    }
+}
+
+fn spawn_stats(
+    env: &Env,
+    plan: &Plan,
+    reporter: Arc<std::sync::Mutex<Reporter>>,
+    clock: SharedClock,
+    halt: Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let every = Duration::from_secs_f64(plan.stats_seconds.max(1.0));
+    let sql = sql_client(env);
+    std::thread::Builder::new()
+        .name("stats".into())
+        .spawn(move || {
+            let mut next = Instant::now() + every;
+            while !halt.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(200));
+                if Instant::now() < next {
+                    continue;
+                }
+                next += every;
+                let now = clock.now_ns();
+                let result = reporter.lock().map(|mut r| r.write(&sql, now));
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => log::warn!("ingest_stats not written: {e}"),
+                    Err(_) => log::error!("stats reporter lock poisoned"),
+                }
+            }
+        })
+        .map_err(|e| log::error!("cannot start the stats thread: {e}"))
+        .ok()
+}
+
+fn spawn_health(
+    env: &Env,
+    reporter: Arc<std::sync::Mutex<Reporter>>,
+    clock: SharedClock,
+    halt: Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let path = env.health_file.clone();
+    std::thread::Builder::new()
+        .name("health".into())
+        .spawn(move || {
+            let mut rejected = None;
+            while !halt.load(Ordering::SeqCst) {
+                let now = clock.now_ns();
+                // not the stats lock: a slow SQL write there must not make the service look dead
+                let text = reporter
+                    .try_lock()
+                    .map_or_else(|_| format!("ok {now}"), |r| r.health(&mut rejected, now));
+                let tmp = path.with_extension("tmp");
+                if std::fs::write(&tmp, &text)
+                    .and_then(|()| std::fs::rename(&tmp, &path))
+                    .is_err()
+                {
+                    log::warn!("cannot write {}", path.display());
+                }
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        })
+        .map_err(|e| log::error!("cannot start the health thread: {e}"))
+        .ok()
+}
+
+/// `ingest healthcheck`: 0 when the service loop is alive and the writer is not stuck.
+pub fn healthcheck(env: &Env) -> i32 {
+    match check_health_file(&env.health_file, time::system().now_ns(), 30) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("unhealthy: {e}");
+            1
+        }
+    }
+}
+
+/// `ingest check-config [dir] [--online]`.
+pub fn check_config(env: &Env, dir: &Path, online: bool, registry: &Registry) -> i32 {
+    let plan = match load_plan(dir, env) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return EXIT_CONFIG;
+        }
+    };
+    print!("{}", config::check_config(&plan));
+    let mut sizes = |ex: &ExchangePlan, adapter: &'static dyn Adapter| {
+        if online {
+            fetch_sizes(ex, adapter)
+        } else {
+            Err("not fetched offline".to_owned())
+        }
+    };
+    let built = match build(&plan, registry, &mut sizes) {
+        Ok(b) => b,
+        Err(errors) => {
+            eprintln!("{}", errors.join("\n"));
+            return EXIT_CONFIG;
+        }
+    };
+    println!("\nconnections ({}):", built.connections.len());
+    for p in &built.connections {
+        let c = &p.connection;
+        println!(
+            "  {} {} {} symbols {}",
+            c.exchange,
+            c.endpoint,
+            c.url,
+            c.members.len()
+        );
+    }
+    for d in &built.disabled {
+        println!("  disabled {} {}: {}", d.exchange, d.symbol, d.reason);
+    }
+    if online { check_online(&built) } else { 0 }
+}
+
+/// Subscribe briefly and say per symbol whether data or a refusal came back.
+fn check_online(built: &Built) -> i32 {
+    struct Count(std::sync::atomic::AtomicU64);
+    impl Sink for Count {
+        fn send(&self, _: crate::rows::Row) -> bool {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+    }
+    let Ok(rt) = runtime() else { return 1 };
+    let sink: Arc<dyn Sink> = Arc::new(Count(0.into()));
+    let (stop_tx, stop_rx) = stop_channel();
+    let clock = time::system();
+    let (handles, stats) = spawn_tasks(&rt, built, &sink, &clock, &stop_rx);
+    println!("\nlistening for 10 s ...");
+    rt.block_on(tokio::time::sleep(Duration::from_secs(10)));
+    let _ = stop_tx.send(true);
+    rt.block_on(async {
+        for h in handles {
+            let _ = tokio::time::timeout(Duration::from_secs(3), h).await;
+        }
+    });
+    let mut bad = 0;
+    let names: HashMap<_, _> = built
+        .instruments
+        .iter()
+        .map(|(id, i)| (id, format!("{} {}", i.exchange, i.symbol)))
+        .collect();
+    for (_, s) in &stats {
+        for (id, sym) in &s.symbols {
+            let events = sym.events.load(Ordering::Relaxed);
+            let verdict = if sym.refused.load(Ordering::Relaxed) {
+                "REFUSED"
+            } else if events > 0 {
+                "data"
+            } else if sym.subscribed.load(Ordering::Relaxed) != 0 {
+                "subscribed, NO DATA"
+            } else {
+                "NO ANSWER"
+            };
+            if verdict != "data" {
+                bad += 1;
+            }
+            println!(
+                "  {:<32} {} ({events} events)",
+                names.get(id).map_or("?", String::as_str),
+                verdict
+            );
+        }
+    }
+    i32::from(bad > 0)
+}
