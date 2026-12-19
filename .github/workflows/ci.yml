@@ -26,33 +26,14 @@ jobs:
       # Paths that are clean today. Not covered: docker/questdb/plugin/test/tier/* (pre-existing
       # ruff errors) and the plugin test scripts under docker/{questdb,deephaven}/plugin/test.
       - run: |
-          paths=(docker/cryptofeed docker/portal data/deephaven/notebooks docker/deephaven/app.d scripts)
+          paths=(docker/portal data/deephaven/notebooks docker/deephaven/app.d scripts tests docker/ingest/tests)
           uvx ruff@0.17.0 format --check "${paths[@]}"
           uvx ruff@0.17.0 check "${paths[@]}"
 
-  cryptofeed-py313:
-    timeout-minutes: 15
-    # cryptofeed 3.x needs Python 3.13. No QuestDB: tests/unit mocks the SDK (the integration
-    # and simulation suites run in the questdb-integration job). With cryptofeed
-    # installed the Binance/Bybit/Coinbase subclass tests run instead of skipping.
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.13"
-          cache: pip
-          cache-dependency-path: docker/cryptofeed/constraints.txt
-      - run: |
-          pip install -r docker/cryptofeed/requirements.txt -c docker/cryptofeed/constraints.txt
-          pip install pytest==9.1.1 pyarrow==26.0.0
-      - run: python -m pytest docker/cryptofeed/tests/unit -q -rs
-      - run: python -m unittest discover -s tests/ops -v
-
   notebook-lib-py312:
     timeout-minutes: 15
-    # Deephaven's notebook libraries run on its Python (3.12 floor; 43.1 ships 3.14). These
-    # unit tests need no cryptofeed.
+    # tests/: the notebook libraries (they run on Deephaven's Python: 3.12 floor, 43.1 ships 3.14)
+    # and the scripts (health check, stack_down). No server needed.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -60,14 +41,40 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pytest==9.1.1 numpy==2.5.5 questdb==6.1.0 pyarrow==26.0.0 PyYAML==6.0.5
-      - run: >
-          python -m pytest -q
-          docker/cryptofeed/tests/unit/test_feeds_config.py
-          docker/cryptofeed/tests/unit/test_no_hardcoded_venues.py
-          docker/cryptofeed/tests/unit/test_crossarb_lib.py
-          docker/cryptofeed/tests/unit/test_perps_dash_lib.py
-          docker/cryptofeed/tests/unit/test_qdb_feed.py
-          docker/cryptofeed/tests/unit/test_qwp_normalize.py
+      - run: python -m pytest -q tests
+
+  ingest-rust:
+    # docker/ingest: format, clippy (warnings are errors) and the unit / replay tests. Same toolchain image as
+    # `make test-ingest` and docker/ingest/Dockerfile (bump all three together with rust-version in Cargo.toml).
+    # No QuestDB and no exchange connection needed.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1
+    defaults:
+      run:
+        working-directory: docker/ingest
+    steps:
+      - uses: actions/checkout@v7
+      # tests/config.rs needs the full checkout (config/) and python3 + PyYAML; a SKIPPED test fails the job
+      - run: bash ../../scripts/ingest_checks.sh "$GITHUB_WORKSPACE"
+
+  ingest-deny:
+    # Licences of the dependency tree (only permissive ones, docker/ingest/deny.toml) block the build; advisories only
+    # report, like pip-audit: a new advisory must not turn unrelated pull requests red (dependabot proposes the bumps).
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1
+    defaults:
+      run:
+        working-directory: docker/ingest
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo install --locked cargo-deny@0.22.3
+      - name: licences, sources, banned crates
+        run: cargo deny --locked check licenses bans sources
+      - name: advisories (report only)
+        continue-on-error: true
+        run: cargo deny --locked check advisories
 
   tds:
     timeout-minutes: 15
@@ -111,7 +118,7 @@ jobs:
       PORTAL_SECRET: ci
       QDB_JWT_SECRET: ci
       QDB_ADMIN_PASSWORD: ci
-      CRYPTOFEED_TOKEN: ci
+      INGEST_TOKEN: ci
       QDB_OIDC_CLIENT_SECRET: ci
       OAUTH2_PROXY_COOKIE_SECRET: ci
       KEYCLOAK_ADMIN_PASSWORD: ci
@@ -152,7 +159,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - run: |
           status=0
-          for f in docker/cryptofeed/constraints.txt docker/deephaven/constraints.txt; do
+          for f in docker/deephaven/constraints.txt; do
             echo "== $f"
             uvx pip-audit==2.10.1 -r "$f" --no-deps --disable-pip || status=1
           done
@@ -161,7 +168,7 @@ jobs:
   docker-build:
     # Builds every image from its Dockerfile, as docker-compose does, without running it. Catches
     # a Java plugin compile error (both plugins compile inside the builds), a QuestDB patch that no
-    # longer applies, the cryptofeed version guard of src/coinbase.py, a changed jar / base image
+    # longer applies, a changed jar / base image
     # digest and a failing portal npm build. Heavy (the QuestDB image builds QuestDB from source),
     # so only for pull requests, master and manual runs.
     if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/master'
@@ -173,8 +180,8 @@ jobs:
         include:
           - {image: questdb, context: docker/questdb}
           - {image: deephaven, context: docker/deephaven}
-          - {image: cryptofeed, context: docker/cryptofeed}
           - {image: portal, context: docker/portal}
+          - {image: ingest, context: docker/ingest}
     steps:
       - uses: actions/checkout@v7
       - name: Free disk space
@@ -195,8 +202,7 @@ jobs:
           cache-to: type=gha,scope=${{ matrix.image }},mode=max
 
   questdb-integration:
-    # The cryptofeed integration and simulation suites and the QuestDB plugin's own checks against
-    # a real QuestDB: the plugin image with QUESTDB_FLAVOR=stock (released QuestDB + the qdb.pubsub /
+    # The QuestDB plugin's own checks against a real QuestDB: the plugin image with QUESTDB_FLAVOR=stock (released QuestDB + the qdb.pubsub /
     # qdb.acl plugin compiled against it; the patched source build is covered by docker-build).
     # No exchange connection is needed: the tests write to throwaway test_* tables.
     # Not run here: hub_multiwal.py (asserts push latency, timing sensitive on shared runners) and
@@ -220,27 +226,55 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-          cache: pip
-          cache-dependency-path: docker/cryptofeed/constraints.txt
-      - run: |
-          pip install -r docker/cryptofeed/requirements.txt -c docker/cryptofeed/constraints.txt
-          pip install pytest==9.1.1 pyarrow==26.0.0
+      - run: pip install questdb==6.1.0 pyarrow==26.0.0
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "25"
-      - name: Start QuestDB (plugin image) and create the tables
+      - name: Start QuestDB (plugin image)
         run: |
           docker run -d --name qdb -p 9000:9000 -p 9009:9009 -p 9010:9010 \
             -e QDB_TELEMETRY_ENABLED=false "$QDB_IMAGE"
           for _ in $(seq 60); do curl -sf "http://localhost:9000/exec?query=select%201" > /dev/null && break; sleep 1; done
           curl -sf "http://localhost:9000/exec?query=select%201"
-          cd docker/cryptofeed/src
-          python -c "import init_questdb_tables as i; i.init_tables('localhost')"
-      - name: cryptofeed integration and simulation tests
-        env:
-          QDB_TEST_ALLOW_DEFAULT_PORTS: "1"  # CI's throwaway QuestDB on the default ports
-        run: python -m pytest docker/cryptofeed/tests/integration docker/cryptofeed/tests/simulation -q -rs
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: docker/ingest
+          load: true
+          tags: ci/ingest:test
+          cache-from: type=gha,scope=ingest
+          cache-to: type=gha,scope=ingest,mode=max
+      - name: ingest creates the tables and views
+        # The service's start creates every table and view (the removed init_tables step did the same). It also
+        # tries the exchanges with the repo's config/; a refused feed must not stop it, and only the tables are
+        # checked here. Then the container is stopped (SIGTERM) and must exit 0.
+        run: |
+          docker run -d --name ingest-ci --network host -e QUESTDB_HOST=127.0.0.1 \
+            -v "$PWD/config:/config:ro" ci/ingest:test
+          python3 - <<'PY'
+          import json, time, urllib.parse, urllib.request
+          def rows(q):
+              url = "http://localhost:9000/exec?" + urllib.parse.urlencode({"query": q})
+              return json.load(urllib.request.urlopen(url, timeout=5))["dataset"]
+          tables = {"trades", "orderbooks", "bbo", "perps_liquidity", "ingest_stats"}
+          views = {"orderbooks_1s", "perps_trades_10s", "perps_liquidity_1m"}
+          for _ in range(90):
+              try:
+                  have_t = {r[0] for r in rows("select table_name from tables()")}
+                  have_v = {r[0] for r in rows("select view_name from materialized_views()")}
+                  if tables <= have_t and views <= have_v:
+                      break
+              except Exception:
+                  pass
+              time.sleep(2)
+          else:
+              raise SystemExit(f"missing: {sorted(tables - have_t)} {sorted(views - have_v)}")
+          for name, ts in rows("select table_name, designatedTimestamp from tables() order by 1"):
+              print(name, ts)
+          PY
+          docker stop -t 30 ingest-ci
+          [ "$(docker inspect -f '{{.State.ExitCode}}' ingest-ci)" = 0 ]
+        shell: bash
       - name: qdb.pubsub checks
         env:
           QDB_HTTP: http://127.0.0.1:9000
@@ -270,4 +304,5 @@ jobs:
         if: failure()
         run: |
           docker logs --tail 200 qdb || true
+          docker logs --tail 200 ingest-ci || true
           docker logs --tail 200 qdb-acl || true

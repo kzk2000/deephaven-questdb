@@ -324,8 +324,8 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
 - Resume is by timestamp, not by transaction offset: `SINCE <ticks>` re-sends every row with
   `ts >= ticks`, so a client needs its own dedup (the Deephaven client keeps row hashes). Rows
   arriving later than the overlap behind the newest timestamp are not recovered.
-- A stream ends on `ALTER` / `UPDATE` / `TRUNCATE` / `REPLACE_RANGE` (see Semantics); the repository's
-  `init_questdb_tables.py` therefore only ALTERs when the state differs.
+- A stream ends on `ALTER` / `UPDATE` / `TRUNCATE` / `REPLACE_RANGE` (see Semantics); the ingest
+  service's schema init (`docker/ingest`, at every start) therefore only ALTERs when the state differs.
 - `SNAPSHOT` runs on the pub/sub thread, so a very large snapshot delays other subscribers for the length of
   its one scan (0.24-0.46 s for ~235k rows, [performance.md](../../../docs/performance.md#reads)); moving it to
   its own thread would need a per-subscriber send path and is not done.

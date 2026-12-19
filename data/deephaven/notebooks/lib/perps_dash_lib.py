@@ -2,7 +2,7 @@
 Pure-Python (numpy only) math and reference data for the perpetual-futures dashboard.
 
 Kept free of Deephaven imports so it is unit-tested server-free
-(docker/cryptofeed/tests/unit/test_perps_dash_lib.py). perps_dashboard.py uses the venue
+(tests/notebooks/test_perps_dash_lib.py). perps_dashboard.py uses the venue
 registry (read from config/ through feeds_config.py), the perps_liquidity column names, the
 coverage helpers and the formatting. The book math (depth_within, walk_book, liquidity_row) re-derives the ingest's perps_liquidity metrics
 from a stored book, as an independent reference for cross-checks.

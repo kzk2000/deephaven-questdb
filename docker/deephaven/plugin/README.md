@@ -165,7 +165,7 @@ always in RAM.
   NullPointerException and the grid cannot open the table). Regression check: `test/tds/ttl_drop.py`; a clean
   head (one location per partition, removed with it) is on the [roadmap](../../../docs/ROADMAP.md).
 - **Watermark and settle.** Rows below the watermark W are published, W = min(`now - settle`, newest pushed
-  timestamp + 1) (`LiveIndex.Config.streamWatermark`, on by default). The second term matters: the shared writer
+  timestamp + 1) (`LiveIndex.Config.streamWatermark`, on by default). The second term matters: the ingest's writer
   stamps `trades`, `orderbooks`, `bbo` and `perps_liquidity` from one clock in commit order, so a later commit never
   holds an older stamp, but W = `now` alone ran ahead of the rows the writer had stamped since its last flush and
   made them late in the next commit ([measured](../../../docs/performance.md#java-tds-qdb_livetds_table)).

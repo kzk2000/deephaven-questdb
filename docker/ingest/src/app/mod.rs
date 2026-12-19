@@ -178,6 +178,13 @@ pub fn run(env: &Env, registry: &Registry) -> i32 {
             return EXIT_CONFIG;
         }
     };
+    let Ok(rt) = runtime() else {
+        log::error!("cannot start the async runtime");
+        return 1;
+    };
+    let (stop_tx, stop_rx) = stop_channel();
+    let running = Arc::new(AtomicBool::new(false));
+    rt.spawn(stop_on_signal(stop_tx, Arc::clone(&running)));
     let sql = sql_client(env);
     log::info!(
         "waiting for QuestDB at {} and creating the schema",
@@ -226,11 +233,6 @@ pub fn run(env: &Env, registry: &Registry) -> i32 {
             }
         }
     };
-    let Ok(rt) = runtime() else {
-        log::error!("cannot start the async runtime");
-        return 1;
-    };
-    let (stop_tx, stop_rx) = stop_channel();
     let sink: Arc<dyn Sink> = Arc::new(writer.feed());
     let (handles, stats) = spawn_tasks(&rt, &built, &sink, &clock, &stop_rx);
     drop(sink);
@@ -264,11 +266,12 @@ pub fn run(env: &Env, registry: &Registry) -> i32 {
             Arc::clone(&halt),
         ),
     ];
+    running.store(true, Ordering::SeqCst);
     log::info!("running");
-    rt.block_on(wait_for_signal());
+    let mut signalled = stop_rx.clone();
+    let _ = rt.block_on(signalled.wait_for(|stop| *stop));
     log::info!("stopping");
     let began = Instant::now();
-    let _ = stop_tx.send(true);
     rt.block_on(async {
         let end = tokio::time::Instant::now() + Duration::from_secs(8);
         for h in handles {
@@ -289,6 +292,18 @@ pub fn run(env: &Env, registry: &Registry) -> i32 {
         snapshot.state.name()
     );
     0
+}
+
+/// Raises the stop flag on SIGTERM / SIGINT. Before the feeds run (QuestDB still away) it ends the process: nothing
+/// was received yet, and what an earlier run left in the spool stays there. Without a handler PID 1 ignores SIGTERM.
+async fn stop_on_signal(stop: tokio::sync::watch::Sender<bool>, running: Arc<AtomicBool>) {
+    wait_for_signal().await;
+    if !running.load(Ordering::SeqCst) {
+        log::info!("stopped before the feeds started");
+        std::process::exit(0);
+    }
+    let _ = stop.send(true);
+    stop.closed().await; // keep the channel open until the last connection has seen the flag
 }
 
 async fn wait_for_signal() {

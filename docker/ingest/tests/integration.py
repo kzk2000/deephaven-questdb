@@ -7,8 +7,9 @@ kill and start, and it must not hold data you need: the tests TRUNCATE trades.
 
   cargo build --release --examples          (the probe binary: target/release/examples/probe)
   docker/ingest/tests/integration.py --questdb 127.0.0.1:39400 --container rust-writer-q1 --probe <path to probe>
-  optional: --fresh-questdb A --python-questdb B: two EMPTY disposable QuestDBs; the Rust init runs on A, the Python
-  init (in --python-image, default the cryptofeed image) on B, and tables(), table_columns(), materialized_views() are compared
+  optional: --fresh-questdb A --python-questdb B: two EMPTY disposable QuestDBs; the Rust init runs on A, the reference
+  init (tests/reference/init_questdb_tables.py, host Python with numpy: run this script with
+  `uv run --no-project --with numpy==2.5.5 python`) on B, and tables(), table_columns(), materialized_views() are compared
 
 Guarantees checked (each is one scenario below): init idempotent; kill -9 of the writer; QuestDB stopped and started;
 QuestDB killed; terminal rejection and recovery. In each: no accepted row lost, no duplicate, stamps strictly rising.
@@ -92,10 +93,14 @@ class Env:
         return args
 
     def run_probe(self, mode, **kw):
-        return subprocess.run(self.probe_cmd(mode, **kw), capture_output=True, text=True, timeout=300)
+        return subprocess.run(
+            self.probe_cmd(mode, **kw), capture_output=True, text=True, timeout=300
+        )
 
     def start_probe(self, mode, **kw):
-        return subprocess.Popen(self.probe_cmd(mode, **kw), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        return subprocess.Popen(
+            self.probe_cmd(mode, **kw), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        )
 
     def stored(self):
         wait_applied(self.addr)
@@ -113,7 +118,9 @@ class Env:
         problems = []
         if ids != list(range(1, len(ids) + 1)):
             missing = sorted(set(range(1, (max(ids) if ids else 0) + 1)) - set(ids))
-            problems.append(f"ids not 1..{len(ids)}: missing {missing[:10]}, duplicates {len(ids) - len(set(ids))}")
+            problems.append(
+                f"ids not 1..{len(ids)}: missing {missing[:10]}, duplicates {len(ids) - len(set(ids))}"
+            )
         if any(b <= a for a, b in zip(stamps, stamps[1:])):
             problems.append("stamps not strictly increasing")
         if len(ids) < lower:
@@ -148,23 +155,36 @@ def scenario_init(env):
     first = r.stdout.strip() or r.stderr.strip()
     r2 = env.run_probe("init")
     ok = r2.returncode == 0 and "altered=[]" in r2.stdout
-    report("init: second run alters nothing", [] if ok else [f"first: {first}", f"second: {r2.stdout}{r2.stderr}"])
+    report(
+        "init: second run alters nothing",
+        [] if ok else [f"first: {first}", f"second: {r2.stdout}{r2.stderr}"],
+    )
 
 
 def scenario_stats_and_books(env):
     r = env.run_probe("stats")
     got = []
     for _ in range(40):  # the insert is applied asynchronously
-        got = rows(env.addr, "select state, detail from ingest_health where worker = 'probe-writer'")
+        got = rows(
+            env.addr, "select state, detail from ingest_health where worker = 'probe-writer'"
+        )
         if got:
             break
         time.sleep(0.25)
-    report("ingest_stats row over HTTP, visible in ingest_health", [] if got == [["live", "disabled: SOME-SYMBOL refused by the venue"]] else [f"{r.stdout}{r.stderr} {got}"])
+    report(
+        "ingest_stats row over HTTP, visible in ingest_health",
+        []
+        if got == [["live", "disabled: SOME-SYMBOL refused by the venue"]]
+        else [f"{r.stdout}{r.stderr} {got}"],
+    )
     sql(env.addr, "truncate table orderbooks")
     r = env.run_probe("emptybook", sf=env.spool("book"))
     wait_applied(env.addr)
     n = rows(env.addr, "select count() from orderbooks where exchange = 'PROBEX'")[0][0]
-    report("orderbooks rows with 0 levels on one or both sides are stored", [] if n == 3 and "unsendable=0" in r.stdout else [f"{n} rows; {r.stdout}{r.stderr}"])
+    report(
+        "orderbooks rows with 0 levels on one or both sides are stored",
+        [] if n == 3 and "unsendable=0" in r.stdout else [f"{n} rows; {r.stdout}{r.stderr}"],
+    )
 
 
 def scenario_kill9(env):
@@ -177,7 +197,10 @@ def scenario_kill9(env):
     p.wait()
     sent, published, _ = read_status(status)
     r = env.run_probe("recover", sf=sf)
-    env.check("kill -9 of the writer: every published row is stored, no hole, no duplicate", published_before)
+    env.check(
+        "kill -9 of the writer: every published row is stored, no hole, no duplicate",
+        published_before,
+    )
     M = len(env.stored())
     # a new process continues numbering and its stamps stay above the old ones
     r = env.run_probe("stream", sf=sf, start=M + 1, count=500, rate=500)
@@ -188,7 +211,9 @@ def scenario_kill9(env):
 def during_outage(env, label, hurt):
     env.reset()
     sf = env.spool(label.split()[0])
-    p = env.start_probe("stream", sf=sf, count=4000, rate=400, status=os.path.join(env.tmp, "status"))
+    p = env.start_probe(
+        "stream", sf=sf, count=4000, rate=400, status=os.path.join(env.tmp, "status")
+    )
     time.sleep(3)
     hurt()
     out, _ = p.communicate(timeout=300)
@@ -225,7 +250,9 @@ def scenario_long_outage(env):
     env.reset()
     sf = env.spool("long")
     count = 40000  # 100 s at 400 rows/s
-    p = env.start_probe("stream", sf=sf, count=count, rate=400, status=os.path.join(env.tmp, "status"))
+    p = env.start_probe(
+        "stream", sf=sf, count=count, rate=400, status=os.path.join(env.tmp, "status")
+    )
     time.sleep(3)
     env.docker("stop", "-t", "2", env.container)
     time.sleep(90)
@@ -233,7 +260,9 @@ def scenario_long_outage(env):
     wait_up(env.addr)
     out, _ = p.communicate(timeout=300)
     env.run_probe("recover", sf=sf)
-    env.check(f"QuestDB away for 90 s: all {count} rows stored exactly once, stamps rising", count, count)
+    env.check(
+        f"QuestDB away for 90 s: all {count} rows stored exactly once, stamps rising", count, count
+    )
     report(
         "QuestDB away for 90 s: nothing discarded, the sender was never replaced for a stall",
         [] if "DONE" in out and "discarded=0 " in out else [f"probe said: {out[-300:]}"],
@@ -259,7 +288,10 @@ def scenario_long_outage_kill9(env):
     # While QuestDB is down the writer thread sleeps one reconnect backoff (up to ~375 ms) per drive turn, so the rows
     # that arrive during that sleep are still in the queue when the process is killed: 400 ms of rows (160 at
     # 400 rows/s) plus the flush window and the status file's lag.
-    env.check("QuestDB away 50 s, writer kill -9, restart of both: published rows stored, no hole or duplicate", published_before)
+    env.check(
+        "QuestDB away 50 s, writer kill -9, restart of both: published rows stored, no hole or duplicate",
+        published_before,
+    )
     n = len(env.stored())
     report(
         "kill -9 during the outage lost at most one reconnect backoff of rows (about 400 ms)",
@@ -272,7 +304,9 @@ def scenario_terminal(env):
     """Retype a column under the running writer: QuestDB rejects for good; fix it and the rows arrive."""
     env.reset()
     sf = env.spool("terminal")
-    p = env.start_probe("stream", sf=sf, count=3000, rate=300, status=os.path.join(env.tmp, "status"))
+    p = env.start_probe(
+        "stream", sf=sf, count=3000, rate=300, status=os.path.join(env.tmp, "status")
+    )
     time.sleep(3)
     sql(env.addr, "alter table trades drop column size_native")
     sql(env.addr, "alter table trades add column size_native boolean")
@@ -292,22 +326,30 @@ def scenario_terminal(env):
     sql(env.addr, "alter table trades add column size_native double")
     out, _ = p.communicate(timeout=300)
     env.run_probe("recover", sf=sf)
-    ok = env.check("terminal rejection and recovery: all 3000 rows stored exactly once", 3000, 3000)
-    report("terminal rejection seen and the sender replaced", problems + ([] if "terminals=" in out and "terminals=0" not in out else [f"probe said: {out[-300:]}"]))
+    env.check("terminal rejection and recovery: all 3000 rows stored exactly once", 3000, 3000)
+    report(
+        "terminal rejection seen and the sender replaced",
+        problems
+        + (
+            []
+            if "terminals=" in out and "terminals=0" not in out
+            else [f"probe said: {out[-300:]}"]
+        ),
+    )
 
 
 def scenario_python_parity(a):
     """A fresh Rust init and a fresh Python init give the same tables(), table_columns(), materialized_views()."""
     rust, py = a.fresh_questdb, a.python_questdb
     host, port = py.split(":")
+    ref = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "tests", "reference"
+    )
     code = (
-        "import sys; sys.path.insert(0, '/cryptofeed/src'); import init_questdb_tables as i; "
+        f"import sys; sys.path.insert(0, {ref!r}); import init_questdb_tables as i; "
         f"i.init_tables(host={host!r}, http_port={int(port)}, wait_for_db=True)"
     )
-    subprocess.run(
-        ["docker", "run", "--rm", "--network", "host", "-w", "/cryptofeed", a.python_image, "python", "-c", code],
-        check=True, capture_output=True,
-    )
+    subprocess.run([sys.executable, "-I", "-c", code], check=True, capture_output=True)
     probe = subprocess.run([a.probe, "init", f"addr={rust}"], capture_output=True, text=True)
     if probe.returncode:
         return report("schema parity with the Python init", [probe.stderr[-300:]])
@@ -327,11 +369,15 @@ def scenario_python_parity(a):
     problems = []
     for name, q in queries.items():
         a_rows, b_rows = rows(rust, q), rows(py, q)
-        if name == "columns of ingest_stats":  # ingest_stats gained columns of its own; compare the rest
+        if (
+            name == "columns of ingest_stats"
+        ):  # ingest_stats gained columns of its own; compare the rest
             extra = {"state", "last_live_age_s", "reconnects", "book_errors", "detail"}
             a_rows = [r for r in a_rows if r[0] not in extra]
         if a_rows != b_rows:
-            diff = [r for r in a_rows if r not in b_rows][:3] + [r for r in b_rows if r not in a_rows][:3]
+            diff = [r for r in a_rows if r not in b_rows][:3] + [
+                r for r in b_rows if r not in a_rows
+            ][:3]
             problems.append(f"{name} differ: {diff}")
     report("schema parity with the Python init (tables, columns, materialized views)", problems)
 
@@ -340,10 +386,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--questdb", default=os.environ.get("INGEST_TEST_QUESTDB"))
     ap.add_argument("--container", default=os.environ.get("INGEST_TEST_CONTAINER"))
-    ap.add_argument("--probe", default=os.environ.get("INGEST_TEST_PROBE", "target/release/examples/probe"))
+    ap.add_argument(
+        "--probe", default=os.environ.get("INGEST_TEST_PROBE", "target/release/examples/probe")
+    )
     ap.add_argument("--python-questdb", default=os.environ.get("INGEST_TEST_PYTHON_QUESTDB"))
     ap.add_argument("--fresh-questdb", default=os.environ.get("INGEST_TEST_FRESH_QUESTDB"))
-    ap.add_argument("--python-image", default="deephaven-questdb-cryptofeed:latest")
     a = ap.parse_args()
     if not a.questdb:
         print("SKIPPED: no QuestDB given (--questdb host:port or INGEST_TEST_QUESTDB)")
@@ -353,7 +400,9 @@ def main():
             print(f"REFUSED: {addr} is a live port ({', '.join(sorted(LIVE_PORTS))})")
             return 2
     if not a.container:
-        print("SKIPPED: --container (the disposable QuestDB's docker name) is needed to stop and kill it")
+        print(
+            "SKIPPED: --container (the disposable QuestDB's docker name) is needed to stop and kill it"
+        )
         return 0
     wait_up(a.questdb)
     env = Env(a)

@@ -1,5 +1,9 @@
 """Ingest health: one row per worker and channel, live (pushed from QuestDB's ingest_stats).
 
+Workers: `ingest` is the writer (channel `writer`: the one QWP sender, its rejections / discarded / resent
+counters); every other worker is an exchange in lower case (`coinbase`, `okx`, ...) with one row per channel
+it runs: trades, bbo, books, liquidity. Nothing here names an exchange: a new one appears by itself.
+
     exec(open('/data/storage/notebooks/ingest_dashboard.py').read())
 
 Tables
@@ -10,10 +14,10 @@ Tables
 Figures
   ingest_rates_fig, ingest_lag_fig
 
-Reading it: loop lag p99 above ~50 ms means a worker is saturated (it cannot keep up with its
-websockets): add workers or lower max_symbols_per_connection in feeds.yaml. Receipt delay is
+Reading it: loop lag p99 above ~50 ms means a feed is saturated (it cannot keep up with its
+websockets): lower max_symbols_per_connection in config/exchanges/<exchange>.yaml. Receipt delay is
 exchange timestamp -> our receipt (network + venue); it rises with venue load, not ours.
-Rejections > 0: QuestDB refused rows (schema mismatch); see the cryptofeed logs.
+Rejections > 0: QuestDB refused rows (schema mismatch); see the ingest logs (`make logs-ingest`).
 """
 
 import feeds_config

@@ -29,7 +29,7 @@ cannot read materialized views (views rewrite buckets).
   hint (a zero-row QWP result cannot tell `DOUBLE[]` from `DOUBLE[][]`). `QwpReader(flatten_arrays=True)` gives
   JSON strings.
 - `qdb_live.py`: `push_table`, `push_close(table, symbols)`, `tds_table`, `tds_close(table)`, `stats()`, `close_all()`; a TDS table
-  has `.stats()`. `tds_table(settle_ms=0)`: settle 0 for every table (the shared writer stamps them all); pass
+  has `.stats()`. `tds_table(settle_ms=0)`: settle 0 for every table (the ingest's one writer stamps them all); pass
   `settle_ms=` for a table stamped by another clock. A re-run with the same arguments returns the same table; any
   option that differs starts another instance (kept until `tds_close(table)`). A TDS table that cannot continue
   (table dropped or recreated, too many late rows, schema change) fails in Deephaven and the next call starts a new
@@ -52,9 +52,9 @@ cannot read materialized views (views rewrite buckets).
   coin, the quote of the exchange's first linear symbol rule). A symbol's `dashboards: [...]` tag limits it.
   Display names, colours, fees, coverage notes and freshness limits live in the exchange files. A notebook started
   without a configured ticker shows an empty table; preferences (`PD_REF_DEFAULT`, `PREFERRED_SYMBOL`) fall back to
-  the first configured one. `tests/unit/test_no_hardcoded_venues.py` fails when an exchange name or ticker literal
+  the first configured one. `tests/notebooks/test_no_hardcoded_venues.py` fails when an exchange name or ticker literal
   comes back into the notebooks, libs or `scripts/health_check.py`.
-- `crossarb_lib.py`, `perps_dash_lib.py`: dashboard logic (unit tested in `docker/cryptofeed/tests/unit/`).
+- `crossarb_lib.py`, `perps_dash_lib.py`: dashboard logic (unit tested in `tests/notebooks/`).
 
 ## Notebooks
 
@@ -86,7 +86,7 @@ is an upstream behaviour.
 
 ### Cross-exchange arbitrage board
 
-`crossarb_dashboard.py` (+ `lib/crossarb_lib.py`, tests `docker/cryptofeed/tests/unit/test_crossarb_lib.py`): gross
+`crossarb_dashboard.py` (+ `lib/crossarb_lib.py`, tests `tests/notebooks/test_crossarb_lib.py`): gross
 and net edge per ordered venue pair for linear perps on the 5 venues for BTC/ETH/SOL, on the `orderbooks` + `bbo`
 push feeds (`qdb_live.push_table`, ms latency, not polled). STALE pairs are never counted; USDC venues (Deribit,
 Hyperliquid) vs USDT venues include the USDT/USDC basis (not FX-adjusted). Quote time = `receipt_timestamp`; the

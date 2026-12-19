@@ -3,7 +3,9 @@
 Every number was measured on this stack on the date given (12-core host) and is not a guarantee. "2026-12" means
 the December 2026 shared-writer work (day not recorded); "undated" means before 2026-12-13 with no date kept. Only
 measurements that explain a current setting or design are kept here; the settings themselves are described in the
-guides, which link to this page.
+guides, which link to this page. Rows that mention cryptofeed, workers or the shared writer (and the 50 ms flush) were
+measured with the previous Python ingest; the Rust ingest (`INGEST_FLUSH` 10 ms) has no end-to-end numbers here yet:
+run `docker/e2e/latency_run.sh` for both images (`docker/e2e/README.md`).
 
 ## End-to-end latency
 
@@ -115,7 +117,7 @@ Source: the `tables()` columns `table_write_amp_*` (they do not depend on teleme
 - Writer start-up (`prepare`): ~0.25 s.
 - Send path: `send_book` p50 ~11 us; frame -> writer 1.1 ms.
 - One core, synthetic messages (our code only): trades ~175k msg/s, quotes ~250k msg/s, books ~70k updates/s
-  conflated to one row per symbol per 250 ms; trade path 2.2 us vs 3.8 us before (1.8x) (see INGEST.md "Sizing").
+  conflated to one row per symbol per 250 ms; trade path 2.2 us vs 3.8 us before (1.8x).
 - Synthetic feeds into a real QuestDB, 3 workers, 320 symbols, ~2.6k msg/s, 20 s: 32,320 trades sent = stored,
   8,320 quote changes = 8,320, 618 books = 618 (2026-10-17).
 

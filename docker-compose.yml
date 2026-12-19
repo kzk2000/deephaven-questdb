@@ -91,30 +91,32 @@ services:
     networks:
       - quest_ntw
 
-  cryptofeed:
+  ingest:
     <<: *service-defaults
     cpus: 3
-    container_name: cryptofeed
-    # the supervisor stops the producers (up to 10 s), then the shared writer (up to 10 s: it
-    # reads their last rows and flushes); the 10 s default would kill it mid-drain
+    mem_limit: 1g
+    container_name: ingest
+    # SIGTERM drains the queue and waits for QuestDB's last acknowledgements; the whole stop is bounded at 20 s
     stop_grace_period: 30s
     build:
-      context: docker/cryptofeed
+      context: docker/ingest
+    image: questdb-ingest:latest
     environment:
-      # ms a row may wait in the client buffer; each flush is one QuestDB WAL commit
-      QUESTDB_AUTO_FLUSH_MS: 50
-      # adaptive | interval (empty = feeds.yaml flush_mode, default adaptive)
-      QUESTDB_FLUSH_MODE: ${QUESTDB_FLUSH_MODE:-}
-      # 0 = no orderbooks rows (spot books channel off, perps books not written; liquidity stays)
+      QUESTDB_HOST: questdb
+      QUESTDB_PORT: 9000
+      # when buffered rows go to the spool (one WAL commit per table and flush): `10ms` or `idle`
+      INGEST_FLUSH: ${INGEST_FLUSH:-10ms}
+      # 0 = no orderbooks rows (books channels off; liquidity and bbo stay)
       INGEST_ORDERBOOKS: ${INGEST_ORDERBOOKS:-1}
-      # partition size per table at CREATE, e.g. "orderbooks=5 MINUTES,bbo=15 MINUTES" (empty =
-      # init_questdb_tables.DEFAULT_PARTITIONS); an existing table keeps its own
+      # partition size per table at CREATE, e.g. "orderbooks=5 MINUTES,bbo=15 MINUTES" (empty = built-in
+      # defaults); an existing table keeps its own
       QUESTDB_PARTITIONS: ${QUESTDB_PARTITIONS:-}
+    # the healthcheck is the image's: `ingest healthcheck` reads INGEST_HEALTH_FILE, refreshed every 5 s
     volumes:
-      # what to subscribe to; edit, then `docker compose restart cryptofeed`
-      - ./docker/cryptofeed/feeds.yaml:/cryptofeed/feeds.yaml:ro
+      # what is ingested: edit, then `docker compose restart ingest` (`make check-config` validates first)
+      - ./config:/config:ro
       # QuestDB client spool (rows not yet acknowledged by QuestDB)
-      - cryptofeed-spool:/var/spool/qdb
+      - ingest-spool:/var/spool/qdb
     depends_on:
       questdb:
         condition: service_healthy
@@ -122,7 +124,7 @@ services:
       - quest_ntw
 
 volumes:
-  cryptofeed-spool:
+  ingest-spool:
 
 networks:
   quest_ntw:

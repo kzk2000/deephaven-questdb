@@ -1,6 +1,6 @@
 //! Tables, views and their settings: create what is missing, change only what differs.
 //!
-//! The DDL is the one `docker/cryptofeed/src/init_questdb_tables.py` runs, statement for statement. Every ALTER
+//! The DDL is the one `tests/reference/init_questdb_tables.py` runs, statement for statement. Every ALTER
 //! ends the push subscriptions on its table, so each `ensure_*` reads the current state first and alters only on
 //! a difference ([`InitReport::altered`] lists what changed; a second run must list nothing).
 //!
