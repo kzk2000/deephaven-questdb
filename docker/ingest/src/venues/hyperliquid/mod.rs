@@ -44,8 +44,9 @@
 //!   `dump_liquidity_for_the_stored_row_comparison`) 10 of 10 rows differed, with the raw book applied after the two
 //!   aggregated ones only 2 of 10 (50 bp and 100 bp depth). So with liquidity configured the adapter **holds the raw
 //!   snapshot until the aggregated books of the same `time` have arrived** (they may arrive before it, too), and
-//!   releases it on the last of them. A push whose aggregated books do not come is released by `tick` after
-//!   `HOLD_NS`, so the book rows are never delayed by more than that; `resubscribe` and `closed` drop a held book
+//!   releases it on the last of them (live run: up to 144 ms later than the raw book). A push whose aggregated books do
+//!   not come is released by the first `tick` (about every second) at least `HOLD_NS` after its receipt, so a book
+//!   is delayed by at most about `HOLD_NS` plus one tick period (up to about 1.2 s); `resubscribe` and `closed` drop a held book
 //!   (the pipeline was reset). Without liquidity the raw book goes out at once.
 //! * **Ping** `{"method":"ping"}` every `ping_interval_s`, answer `{"channel":"pong"}` (recording; docs are silent).
 //!   A pong is not data and does not call `alive`. There is no heartbeat.
@@ -74,7 +75,8 @@ use std::collections::HashMap;
 use std::fmt;
 use wire::{Answer, BookHead, Envelope, RawBbo, RawTrade};
 
-/// A held raw book is released at the first tick after this long, whether or not the aggregated books came.
+/// A held raw book is released at the first tick at least this long after its receipt (ticks come about every
+/// second: the delay is at most this plus one tick), whether or not the aggregated books came.
 const HOLD_NS: Nanos = 200_000_000;
 
 pub struct Hyperliquid;
