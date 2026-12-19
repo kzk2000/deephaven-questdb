@@ -7,7 +7,8 @@ kill and start, and it must not hold data you need: the tests TRUNCATE trades.
 
   cargo build --release --examples          (the probe binary: target/release/examples/probe)
   docker/ingest/tests/integration.py --questdb 127.0.0.1:39400 --container rust-writer-q1 --probe <path to probe>
-  optional: --python-questdb 127.0.0.1:39401 --python-image <cryptofeed image>   (fresh Python init vs fresh Rust init)
+  optional: --fresh-questdb A --python-questdb B: two EMPTY disposable QuestDBs; the Rust init runs on A, the Python
+  init (in --python-image, default the cryptofeed image) on B, and tables(), table_columns(), materialized_views() are compared
 
 Guarantees checked (each is one scenario below): init idempotent; kill -9 of the writer; QuestDB stopped and started;
 QuestDB killed; terminal rejection and recovery. In each: no accepted row lost, no duplicate, stamps strictly rising.
@@ -140,6 +141,17 @@ def scenario_init(env):
     report("init: second run alters nothing", [] if ok else [f"first: {first}", f"second: {r2.stdout}{r2.stderr}"])
 
 
+def scenario_stats_and_books(env):
+    r = env.run_probe("stats")
+    got = rows(env.addr, "select state, detail from ingest_health where worker = 'probe-writer'")
+    report("ingest_stats row over HTTP, visible in ingest_health", [] if got == [["live", "disabled: SOME-SYMBOL refused by the venue"]] else [f"{r.stdout}{r.stderr} {got}"])
+    sql(env.addr, "truncate table orderbooks")
+    r = env.run_probe("emptybook", sf=env.spool("book"))
+    wait_applied(env.addr)
+    n = rows(env.addr, "select count() from orderbooks where exchange = 'PROBEX'")[0][0]
+    report("orderbooks rows with 0 levels on one or both sides are stored", [] if n == 3 and "unsendable=0" in r.stdout else [f"{n} rows; {r.stdout}{r.stderr}"])
+
+
 def scenario_kill9(env):
     env.reset()
     sf, status = env.spool("kill9"), os.path.join(env.tmp, "status")
@@ -150,7 +162,7 @@ def scenario_kill9(env):
     p.wait()
     sent, published, _ = read_status(status)
     r = env.run_probe("recover", sf=sf)
-    env.check("kill -9 of the writer: every published row is stored, no hole, no duplicate", published_before, sent + 1)
+    env.check("kill -9 of the writer: every published row is stored, no hole, no duplicate", published_before)
     M = len(env.stored())
     # a new process continues numbering and its stamps stay above the old ones
     r = env.run_probe("stream", sf=sf, start=M + 1, count=500, rate=500)
@@ -198,7 +210,8 @@ def scenario_terminal(env):
     sf = env.spool("terminal")
     p = env.start_probe("stream", sf=sf, count=3000, rate=300, status=os.path.join(env.tmp, "status"))
     time.sleep(3)
-    sql(env.addr, "alter table trades alter column size_native type varchar")
+    sql(env.addr, "alter table trades drop column size_native")
+    sql(env.addr, "alter table trades add column size_native boolean")
     time.sleep(1)
     problems = []
     deadline = time.time() + 20
@@ -211,7 +224,8 @@ def scenario_terminal(env):
     if state != "rejected":
         problems.append(f"writer state {state!r}, expected 'rejected' while the column is retyped")
     time.sleep(2)
-    sql(env.addr, "alter table trades alter column size_native type double")
+    sql(env.addr, "alter table trades drop column size_native")
+    sql(env.addr, "alter table trades add column size_native double")
     out, _ = p.communicate(timeout=300)
     env.run_probe("recover", sf=sf)
     ok = env.check("terminal rejection and recovery: all 3000 rows stored exactly once", 3000, 3000)
@@ -220,42 +234,36 @@ def scenario_terminal(env):
 
 def scenario_python_parity(a):
     """A fresh Rust init and a fresh Python init give the same tables(), table_columns(), materialized_views()."""
-    rust, py = a.questdb, a.python_questdb
-    for addr in (rust, py):
-        for t in rows(addr, "select table_name from tables() where table_name not like 'sys.%'"):
-            pass
-    snaps = {}
+    rust, py = a.fresh_questdb, a.python_questdb
     host, port = py.split(":")
     code = (
-        "import sys; sys.path.insert(0, '/app/src'); import init_questdb_tables as i; "
+        "import sys; sys.path.insert(0, '/cryptofeed/src'); import init_questdb_tables as i; "
         f"i.init_tables(host={host!r}, http_port={int(port)}, wait_for_db=True)"
     )
     subprocess.run(
-        ["docker", "run", "--rm", "--network", "host", "-w", "/app", a.python_image, "python", "-c", code],
+        ["docker", "run", "--rm", "--network", "host", "-w", "/cryptofeed", a.python_image, "python", "-c", code],
         check=True, capture_output=True,
     )
     probe = subprocess.run([a.probe, "init", f"addr={rust}"], capture_output=True, text=True)
     if probe.returncode:
         return report("schema parity with the Python init", [probe.stderr[-300:]])
+    tables = ("trades", "orderbooks", "bbo", "perps_liquidity", "ingest_stats")
     queries = {
-        "tables": "select table_name, designatedTimestamp, partitionBy, walEnabled, dedup, ttlValue, ttlUnit, "
-        "isMatView from tables() where table_name in ('trades','orderbooks','bbo','perps_liquidity','ingest_stats',"
-        "'orderbooks_1s','perps_liquidity_1m','perps_trades_10s','ingest_health') order by table_name",
-        "columns": "select table_name, \"column\", type, upsertKey, symbolCapacity, symbolCached from "
-        "(select 'trades' table_name, * from table_columns('trades') union all "
-        "select 'orderbooks', * from table_columns('orderbooks') union all "
-        "select 'bbo', * from table_columns('bbo') union all "
-        "select 'perps_liquidity', * from table_columns('perps_liquidity') union all "
-        "select 'ingest_stats', * from table_columns('ingest_stats'))",
-        "views": "select view_name, refresh_type, period_length, period_delay, view_sql from materialized_views() "
-        "order by view_name",
+        "tables": "select table_name, designatedTimestamp, partitionBy, walEnabled, dedup, ttlValue, ttlUnit, matView "
+        "from tables() order by table_name",
+        "views": "select view_name, refresh_type, base_table_name, period_length, period_delay, view_sql "
+        "from materialized_views() order by view_name",
     }
+    for t in tables:
+        queries[f"columns of {t}"] = (
+            f"select \"column\", type, upsertKey, symbolCapacity, symbolCached from table_columns('{t}')"
+        )
     problems = []
     for name, q in queries.items():
         a_rows, b_rows = rows(rust, q), rows(py, q)
-        if name == "columns":  # ingest_stats gained columns of its own; compare the rest
+        if name == "columns of ingest_stats":  # ingest_stats gained columns of its own; compare the rest
             extra = {"state", "last_live_age_s", "reconnects", "book_errors", "detail"}
-            a_rows = [r for r in a_rows if not (r[0] == "ingest_stats" and r[1] in extra)]
+            a_rows = [r for r in a_rows if r[0] not in extra]
         if a_rows != b_rows:
             diff = [r for r in a_rows if r not in b_rows][:3] + [r for r in b_rows if r not in a_rows][:3]
             problems.append(f"{name} differ: {diff}")
@@ -268,12 +276,13 @@ def main():
     ap.add_argument("--container", default=os.environ.get("INGEST_TEST_CONTAINER"))
     ap.add_argument("--probe", default=os.environ.get("INGEST_TEST_PROBE", "target/release/examples/probe"))
     ap.add_argument("--python-questdb", default=os.environ.get("INGEST_TEST_PYTHON_QUESTDB"))
+    ap.add_argument("--fresh-questdb", default=os.environ.get("INGEST_TEST_FRESH_QUESTDB"))
     ap.add_argument("--python-image", default="deephaven-questdb-cryptofeed:latest")
     a = ap.parse_args()
     if not a.questdb:
         print("SKIPPED: no QuestDB given (--questdb host:port or INGEST_TEST_QUESTDB)")
         return 0
-    for addr in (a.questdb, a.python_questdb):
+    for addr in (a.questdb, a.python_questdb, a.fresh_questdb):
         if addr and addr.rsplit(":", 1)[-1] in LIVE_PORTS:
             print(f"REFUSED: {addr} is a live port ({', '.join(sorted(LIVE_PORTS))})")
             return 2
@@ -284,12 +293,14 @@ def main():
     env = Env(a)
     try:
         scenario_init(env)
+        scenario_stats_and_books(env)
         scenario_kill9(env)
         scenario_stop_start(env)
         scenario_kill_questdb(env)
         scenario_terminal(env)
-        if a.python_questdb:
+        if a.python_questdb and a.fresh_questdb:
             wait_up(a.python_questdb)
+            wait_up(a.fresh_questdb)
             scenario_python_parity(a)
     finally:
         shutil.rmtree(env.tmp, ignore_errors=True)

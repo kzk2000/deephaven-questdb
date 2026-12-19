@@ -36,6 +36,19 @@ fn main() {
         );
         return;
     }
+    if mode == "stats" {
+        let row = ingest::stats::StatsRow {
+            worker: "probe-writer".into(),
+            channel: "trades".into(),
+            venues: "all".into(),
+            state: Some("live".into()),
+            detail: Some("disabled: SOME-SYMBOL refused by the venue".into()),
+            ..Default::default()
+        };
+        ingest::stats::write(&sql, system().now_ns(), &[row]).expect("stats insert");
+        println!("stats row written");
+        return;
+    }
     let mut all = Instruments::default();
     let id = all.add(Instrument {
         exchange: "PROBEX".into(),
@@ -54,6 +67,29 @@ fn main() {
     if mode == "recover" {
         let snap = writer.stop();
         println!("recovered: state={:?} unacked={}", snap.state, snap.unacked);
+        return;
+    }
+    if mode == "emptybook" {
+        use ingest::rows::{BookTop, SideLevels};
+        let book = |bids: &[(f64, f64)], asks: &[(f64, f64)]| Row {
+            instrument: id,
+            receipt: clock.now_ns(),
+            exchange_time: None,
+            data: RowData::Book(Box::new(BookTop {
+                bids: SideLevels::from_levels(bids.iter().copied()),
+                asks: SideLevels::from_levels(asks.iter().copied()),
+            })),
+        };
+        let feed = writer.feed();
+        feed.send(book(&[(1.0, 2.0)], &[(1.5, 1.0)]));
+        feed.send(book(&[], &[]));
+        feed.send(book(&[], &[(1.5, 1.0)]));
+        let snap = writer.stop();
+        println!(
+            "unsendable={} state={:?}",
+            snap.channel(ingest::writer::Channel::Orderbooks).unsendable,
+            snap.state
+        );
         return;
     }
     let (start, count): (u64, u64) = (

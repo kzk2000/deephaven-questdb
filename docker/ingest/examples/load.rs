@@ -100,8 +100,14 @@ fn main() {
     let latencies = Arc::new(Mutex::new(Vec::<u64>::new()));
     let stop = Arc::new(AtomicBool::new(false));
     let seen = Arc::new(AtomicU64::new(0));
-    let observers: Vec<_> = ["trades", "orderbooks", "bbo", "perps_liquidity"]
-        .into_iter()
+    // `observe=` lists the tables to watch, `poll_ms=` how often; none for a CPU-only run (the observers' own
+    // queries cost QuestDB CPU, so CPU and commits are read from runs without them)
+    let watched = arg("observe", "trades,bbo");
+    let poll_ms: u64 = arg("poll_ms", "5").parse().expect("poll_ms");
+    let observers: Vec<_> = watched
+        .split(',')
+        .filter(|t| !t.is_empty())
+        .map(String::from)
         .map(|table| {
             let (latencies, stop, seen, clock) = (latencies.clone(), stop.clone(), seen.clone(), clock.clone());
             let client = SqlClient::new(&SqlConfig::new(&addr));
@@ -126,7 +132,7 @@ fn main() {
                             }
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(1));
+                    std::thread::sleep(Duration::from_millis(poll_ms));
                 }
                 seen.fetch_add(local.len() as u64, Ordering::Relaxed);
                 latencies.lock().expect("lock").extend(local);
@@ -142,6 +148,8 @@ fn main() {
     );
     let t0 = Instant::now();
     let sent = Arc::new(AtomicU64::new(0));
+    // trade ids differ from run to run, or the replay guard would drop them
+    let run_id = (clock.now_ns() as u64 / 1_000_000_000 % 1_000_000) * 1_000_000_000_000;
     let generators: Vec<_> = (0..4u64)
         .map(|g| {
             let (feed, ids, clock, sent) = (feed.clone(), ids.clone(), clock.clone(), sent.clone());
@@ -157,7 +165,12 @@ fn main() {
                         std::thread::sleep(w);
                     }
                     n += 1;
-                    feed.send(row(&mut rng, clock.as_ref(), &ids, g * 1_000_000_000 + n));
+                    feed.send(row(
+                        &mut rng,
+                        clock.as_ref(),
+                        &ids,
+                        run_id + g * 1_000_000_000 + n,
+                    ));
                     sent.fetch_add(1, Ordering::Relaxed);
                 }
             })
@@ -182,10 +195,18 @@ fn main() {
     let mut lat = latencies.lock().expect("lock").clone();
     lat.sort_unstable();
     println!(
-        "policy={policy} secs={elapsed:.0} sent={} accepted={} discarded={} frames={} observed={} \
+        "policy={policy} secs={elapsed:.0} sent={} accepted={} skipped={} unsendable={} discarded={} frames={} observed={} \
          lat_ms p50={:.1} p99={:.1} p99.9={:.1} max={:.1} writer_cpu={:.2}% process_cpu={:.2}% questdb_cpu={:.1}% commits/s={:.1}",
         sent.load(Ordering::Relaxed),
         accepted_total(&snap),
+        ingest::writer::Channel::ALL
+            .iter()
+            .map(|c| snap.channel(*c).skipped)
+            .sum::<u64>(),
+        ingest::writer::Channel::ALL
+            .iter()
+            .map(|c| snap.channel(*c).unsendable)
+            .sum::<u64>(),
         snap.discarded(),
         snap.frames,
         seen.load(Ordering::Relaxed),
