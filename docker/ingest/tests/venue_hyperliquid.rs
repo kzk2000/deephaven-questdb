@@ -130,6 +130,45 @@ fn expected(frames: &Frames) -> Counts {
     c
 }
 
+/// Applies the snapshots among `events` to the book: exactly the 20 levels of each, best first.
+fn apply<I: ingest::book::rules::Integrity>(
+    book: &mut Book<I>,
+    id: ingest::instrument::InstrumentId,
+    events: &[Recorded],
+    name: &str,
+) {
+    for e in events {
+        if let Recorded::Snapshot {
+            instrument,
+            bids,
+            asks,
+            marks,
+            stamp,
+        } = e
+        {
+            assert_eq!(*instrument, id);
+            let snap = BookSnapshot {
+                instrument: id,
+                stamp: *stamp,
+                bids,
+                asks,
+                marks: *marks,
+            };
+            assert!(
+                matches!(book.apply_snapshot(&snap), Outcome::Applied { .. }),
+                "{name}"
+            );
+            // exactly the 20 levels of the snapshot, best first, also right after the resubscribe
+            let view = book.view().unwrap();
+            let got: Vec<Level> = view.bids_best_first().copied().collect();
+            let mut want = bids.clone();
+            want.sort_by_key(|l| std::cmp::Reverse(l.price));
+            assert_eq!(got, want, "{name}");
+            assert_eq!((view.bid_count(), view.ask_count()), (20, 20));
+        }
+    }
+}
+
 #[test]
 fn counts_equal_the_raw_frames_and_the_book_follows_the_snapshots() {
     for (name, frames) in recordings() {
@@ -149,38 +188,12 @@ fn counts_equal_the_raw_frames_and_the_book_follows_the_snapshots() {
                 resubscribed += 1;
             }
             replay.text(text, *recv);
-            for e in &replay.rec.events[seen..] {
-                if let Recorded::Snapshot {
-                    instrument,
-                    bids,
-                    asks,
-                    marks,
-                    stamp,
-                } = e
-                {
-                    assert_eq!(*instrument, id);
-                    let snap = BookSnapshot {
-                        instrument: id,
-                        stamp: *stamp,
-                        bids,
-                        asks,
-                        marks: *marks,
-                    };
-                    assert!(
-                        matches!(book.apply_snapshot(&snap), Outcome::Applied { .. }),
-                        "{name}"
-                    );
-                    // exactly the 20 levels of the snapshot, best first, also right after the resubscribe
-                    let view = book.view().unwrap();
-                    let got: Vec<Level> = view.bids_best_first().copied().collect();
-                    let mut want = bids.clone();
-                    want.sort_by_key(|l| std::cmp::Reverse(l.price));
-                    assert_eq!(got, want, "{name}");
-                    assert_eq!((view.bid_count(), view.ask_count()), (20, 20));
-                }
-            }
+            apply(&mut book, id, &replay.rec.events[seen..], name);
             seen = replay.rec.events.len();
         }
+        // a raw book whose aggregated books did not come (the last push of a cut recording) leaves at the next tick
+        replay.tick(frames.last().unwrap().0 + 2_000_000_000);
+        apply(&mut book, id, &replay.rec.events[seen..], name);
         let rec = &replay.rec;
         let want = expected(&frames);
         let count = |sig: u8| {
@@ -427,6 +440,8 @@ fn feed(frames: &[&str]) -> Vec<Recorded> {
     for f in frames {
         replay.text(f, 1);
     }
+    // a held raw book leaves at the first tick after `HOLD_NS`
+    replay.tick(1_000_000_000);
     replay.rec.events.split_off(before)
 }
 
@@ -520,10 +535,10 @@ fn malformed_truncated_and_unparsable_frames_do_not_panic() {
         matches!(ev[..], [Recorded::Trade { .. }, Recorded::Malformed(_)]),
         "{ev:?}"
     );
-    // a snapshot is followed by alive, also an empty one
+    // a snapshot counts as alive at once (also an empty one); it is held for its aggregated books and leaves at the tick
     let ev = feed(&[&book.replace(r#"[{"px":"100.5","sz":"2.0","n":2}]"#, "[]")]);
     assert!(
-        matches!(&ev[..], [Recorded::Snapshot { asks, .. }, Recorded::Alive] if asks.is_empty()),
+        matches!(&ev[..], [Recorded::Alive, Recorded::Snapshot { asks, .. }] if asks.is_empty()),
         "{ev:?}"
     );
     // aggregated: a book that fits none of the configured figures, and one with an empty side, are not used
@@ -590,4 +605,223 @@ fn dump_trades_for_the_stored_row_comparison() {
         }
     }
     std::fs::write(path, out).unwrap();
+}
+
+/// A context that feeds the events of one instrument into its pipeline: what the transport does.
+struct PipeCtx {
+    pipe: ingest::derive::pipeline::Pipeline<Box<dyn ingest::book::rules::Integrity + Send>>,
+    rows: Vec<ingest::rows::Row>,
+    /// Diagnostic: this figure's books are applied one push late.
+    lag: Option<u8>,
+    delayed: Option<(
+        Vec<ingest::derive::liquidity::Pair>,
+        Vec<ingest::derive::liquidity::Pair>,
+        i64,
+    )>,
+}
+
+impl ingest::venues::Ctx for PipeCtx {
+    fn send(&mut self, _: String) {}
+    fn trade(&mut self, _: &ingest::events::TradeEvent<'_>) {}
+    fn quote(&mut self, _: &ingest::events::QuoteEvent) {}
+    fn snapshot(&mut self, e: &BookSnapshot<'_>) {
+        self.pipe.snapshot(e, &mut self.rows);
+    }
+    fn delta(&mut self, _: &ingest::events::BookDelta<'_>) {}
+    fn aggregated(
+        &mut self,
+        _: ingest::instrument::InstrumentId,
+        sig_figs: u8,
+        bids: &[ingest::derive::liquidity::Pair],
+        asks: &[ingest::derive::liquidity::Pair],
+        receipt: i64,
+    ) {
+        let stamp = ingest::events::Stamp {
+            exchange: None,
+            receipt,
+        };
+        if self.lag == Some(sig_figs) {
+            if let Some((b, a, r)) = self
+                .delayed
+                .replace((bids.to_vec(), asks.to_vec(), receipt))
+            {
+                let old = ingest::events::Stamp {
+                    exchange: None,
+                    receipt: r,
+                };
+                self.pipe.aggregated(sig_figs, &b, &a, old);
+            }
+            return;
+        }
+        self.pipe.aggregated(sig_figs, bids, asks, stamp);
+    }
+    fn unparsable(&mut self, _: ingest::instrument::InstrumentId) {}
+    fn malformed(&mut self, _: &str) {}
+    fn subscribed(&mut self, _: ingest::instrument::InstrumentId, _: Stream) {}
+    fn refused(&mut self, _: Option<ingest::instrument::InstrumentId>, _: &str) {}
+    fn alive(&mut self) {}
+    fn resubscribe(&mut self, _: ingest::instrument::InstrumentId) {}
+    fn reconnect(&mut self, _: &str) {}
+}
+
+/// `DUMP_LIQUIDITY=<prefix>` writes the `perps_liquidity` rows computed from the recording twice, for the
+/// comparison with the stored rows (`<prefix>.arrival.jsonl`: the frames in the order they arrived;
+/// `<prefix>.push.jsonl`: within one push the raw book is applied after the two aggregated ones).
+#[test]
+fn dump_liquidity_for_the_stored_row_comparison() {
+    let Ok(prefix) = std::env::var("DUMP_LIQUIDITY") else {
+        return;
+    };
+    let dir = std::env::var("INGEST_FIXTURES").unwrap();
+    let frames = read(&format!("{dir}/hyperliquid/frames.jsonl"));
+    let c = connection();
+    let id = c.members[0].id;
+    let is_book = |t: &str| t.contains(r#""channel":"l2Book""#);
+    let time_of = |t: &str| {
+        let v: Value = serde_json::from_str(t).unwrap();
+        v["data"]["time"].as_i64().unwrap()
+    };
+    for (mode, reorder, lag) in [
+        ("arrival", false, None),
+        ("push", true, None),
+        ("lag3", true, Some(3)),
+        ("lag4", true, Some(4)),
+    ] {
+        let mut order: Vec<usize> = (0..frames.len()).collect();
+        if reorder {
+            // aggregated books (with `spread`) before the raw book of the same push, receipt times stay
+            let mut i = 0;
+            while i < order.len() {
+                if is_book(&frames[order[i]].1) {
+                    let t = time_of(&frames[order[i]].1);
+                    let mut j = i;
+                    while j < order.len()
+                        && is_book(&frames[order[j]].1)
+                        && time_of(&frames[order[j]].1) == t
+                    {
+                        j += 1;
+                    }
+                    order[i..j].sort_by_key(|&k| !frames[k].1.contains("spread"));
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        let mut replay = Replay::open(&HYPERLIQUID, &c).unwrap();
+        let _ = &mut replay;
+        let mut ctx = PipeCtx {
+            pipe: ingest::derive::pipeline::Pipeline::new(
+                id,
+                ingest::derive::convert::SizeSpec::BASE,
+                HYPERLIQUID.integrity(c.instruments.get(id).unwrap()),
+                &c.members[0].pipeline,
+            ),
+            rows: Vec::new(),
+            lag,
+            delayed: None,
+        };
+        let mut venue = HYPERLIQUID.connect(&c).unwrap();
+        for &k in &order {
+            let (recv, text) = &frames[k];
+            // receipt of a push is the time the frame had in the recording, in either order
+            venue.text(text, *recv, &mut ctx);
+        }
+        let mut out = String::new();
+        for r in &ctx.rows {
+            if let ingest::rows::RowData::Liquidity(l) = &r.data {
+                let metrics: serde_json::Map<String, Value> = l
+                    .metrics
+                    .iter()
+                    .map(|(n, v)| ((*n).to_string(), serde_json::json!(v)))
+                    .collect();
+                out += &format!(
+                    "{}\n",
+                    serde_json::json!({"exchange_ns": r.exchange_time, "receipt_ns": r.receipt,
+                        "bid_levels": l.bid_levels, "ask_levels": l.ask_levels, "metrics": metrics})
+                );
+            }
+        }
+        std::fs::write(format!("{prefix}.{mode}.jsonl"), out).unwrap();
+    }
+}
+
+/// With liquidity the raw book of a push leaves only when both aggregated books of that push are in, whichever
+/// order they arrive in; the row of the pipeline then uses all three.
+#[test]
+fn the_raw_book_waits_for_the_aggregated_books_of_its_push() {
+    let (_, frames) = recordings().remove(0);
+    let first_push: Vec<&str> = frames
+        .iter()
+        .map(|(_, t)| t.as_str())
+        .filter(|t| t.contains(r#""channel":"l2Book""#))
+        .take(3)
+        .collect();
+    let kinds = |ev: &[Recorded]| -> Vec<&'static str> {
+        ev.iter()
+            .filter_map(|e| match e {
+                Recorded::Snapshot { .. } => Some("raw"),
+                Recorded::Aggregated { .. } => Some("agg"),
+                _ => None,
+            })
+            .collect()
+    };
+    let play = |order: [usize; 3]| {
+        let mut replay = Replay::open(&HYPERLIQUID, &connection()).unwrap();
+        let before = replay.rec.events.len();
+        let mut seen = Vec::new();
+        for i in order {
+            replay.text(first_push[i], 5);
+            seen.push(kinds(&replay.rec.events[before..]).len());
+        }
+        (kinds(&replay.rec.events[before..]), seen)
+    };
+    // raw first: nothing but the aggregated books until the second of them, then the raw one
+    let (k, _) = play([0, 1, 2]);
+    assert_eq!(k, ["agg", "agg", "raw"]);
+    // an aggregated one first, the raw book third, the last aggregated one releases it
+    let (k, _) = play([1, 0, 2]);
+    assert_eq!(k, ["agg", "agg", "raw"]);
+    // both aggregated books first: the raw book goes out at once
+    let (k, seen) = play([1, 2, 0]);
+    assert_eq!(k, ["agg", "agg", "raw"]);
+    assert_eq!(seen, [1, 2, 3]);
+    // a raw book alone waits for the tick, once HOLD_NS has passed since its receipt
+    let mut replay = Replay::open(&HYPERLIQUID, &connection()).unwrap();
+    replay.text(first_push[0], 1_000_000_000);
+    replay.tick(1_100_000_000);
+    assert_eq!(replay.rec.snapshots(), 0);
+    replay.tick(1_300_000_000);
+    assert_eq!(replay.rec.snapshots(), 1);
+    replay.tick(9_000_000_000);
+    assert_eq!(replay.rec.snapshots(), 1, "released once");
+    // the next push releases a book still held
+    let mut replay = Replay::open(&HYPERLIQUID, &connection()).unwrap();
+    replay.text(first_push[0], 5);
+    replay.text(
+        first_push[0]
+            .replace("1797709371916", "1797709381916")
+            .as_str(),
+        6,
+    );
+    assert_eq!(replay.rec.snapshots(), 1);
+    // resubscribe and a closed socket drop a held book: it must not bring the old state back
+    let id = connection().members[0].id;
+    let mut replay = Replay::open(&HYPERLIQUID, &connection()).unwrap();
+    replay.text(first_push[0], 5);
+    replay.resubscribe(id);
+    replay.tick(9_000_000_000);
+    assert_eq!(replay.rec.snapshots(), 0);
+    replay.text(first_push[0], 5);
+    replay.venue.closed();
+    replay.tick(9_000_000_000);
+    assert_eq!(replay.rec.snapshots(), 0);
+    // without liquidity (no aggregated subscriptions) the raw book leaves at once
+    let mut c = connection();
+    for m in &mut c.members {
+        m.pipeline.liquidity = None;
+    }
+    let mut replay = Replay::open(&HYPERLIQUID, &c).unwrap();
+    replay.text(first_push[0], 5);
+    assert_eq!(replay.rec.snapshots(), 1);
 }
