@@ -1,0 +1,4 @@
+feeds.yaml: venues[0].max_symbols_per_connection: must be >= 1
+feeds.yaml: venues[0].bbo.conflate_ms: expected an integer, got float (1.5)
+feeds.yaml: venues[0].books.depth: expected an integer, got float (20.5)
+feeds.yaml: venues[0].books.interval_ms: must be >= 0, got -1
