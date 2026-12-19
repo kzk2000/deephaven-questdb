@@ -299,13 +299,4 @@ and the CI jobs (counts go stale; at 2026-12-13 the portal suite has 79 test met
 
 ## License
 
-The repository's own code is MIT ([LICENSE](LICENSE)), with one exception: the ingest service in
-`docker/cryptofeed/` installs and builds on cryptofeed 3.0.1, which is licensed **AGPL-3.0-or-later**
-(with an additional attribution term), and its dependency order_book 1.2.1 is **GPL-3.0-or-later**.
-`src/coinbase.py` (which replaces cryptofeed's Coinbase module) and the Binance, Bybit, OKX and
-perps feed modules are derived from cryptofeed, so the MIT licence does not cover them as a
-combined work with it; whether and how the copyleft terms reach users of a deployment is not
-decided here (see [docker/cryptofeed/NOTICE](docker/cryptofeed/NOTICE)). The other components
-(Deephaven plugins, QuestDB plugin, portal, notebooks) do not use cryptofeed.
-
-> This product includes software developed by Bryant Moscon (https://github.com/bmoscon/cryptofeed)
+MIT ([LICENSE](LICENSE)).

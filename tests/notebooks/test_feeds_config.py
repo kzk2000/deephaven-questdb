@@ -213,24 +213,3 @@ def test_load_is_cached_until_a_file_changes(tmp_path):
     p.write_text(p.read_text().replace("BTC-USD, ETH-USD, AVAX-USD, SOL-USD]", "BTC-USD]", 1))
     second = fc.load(tmp_path)
     assert second is not first and second.venue("COINBASE").instruments[-1].symbol == "BTC-USD"
-
-
-# ---- the two ingests agree while both exist ---------------------------------------------------
-
-
-def test_spot_tickers_equal_the_python_ingest_feeds_yaml(cfg):
-    """docker/cryptofeed/feeds.yaml stays until the Python ingest is removed: both must ask for
-    the same spot symbols and channels."""
-    import yaml
-
-    old = yaml.safe_load((REPO / "docker" / "cryptofeed" / "feeds.yaml").read_text())
-    for venue in old["venues"]:
-        new = cfg.venue(venue["exchange"])
-        assert [i.symbol for i in new.instruments] == venue["symbols"], venue["exchange"]
-        assert new.trades == venue.get("trades", False)
-        assert (new.bbo_conflate_ms is not None) == bool(venue.get("bbo"))
-        books = venue.get("books")
-        assert (new.books.symbols if new.books else None) == (
-            tuple(books["symbols"]) if isinstance(books, dict) else None
-        )
-    assert {v["exchange"] for v in old["venues"]} == set(cfg.exchange_names("spot"))

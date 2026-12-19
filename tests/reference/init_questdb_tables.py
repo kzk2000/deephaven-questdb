@@ -1,7 +1,8 @@
 """
 Create or bring up to date every QuestDB table and view the stack uses (trades, orderbooks, bbo,
-perps_liquidity, ingest_stats and the materialized views), with TTLs. Idempotent; run by the
-supervisor (src/ingest/supervisor.py) before the feeds start:  python src/init_questdb_tables.py [host]
+perps_liquidity, ingest_stats and the materialized views), with TTLs. Idempotent.
+This is the reference the Rust ingest's table definitions are compared with (tests/reference/README.md):
+python tests/reference/init_questdb_tables.py [host]
 """
 
 import os
