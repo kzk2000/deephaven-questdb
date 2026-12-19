@@ -14,6 +14,15 @@ public final class GuardsCheck {
         }
     }
 
+    private static boolean throwsParse(String sql) {
+        try {
+            Subscribe.parse(sql);
+            return false;
+        } catch (IllegalArgumentException e) {
+            return true;
+        }
+    }
+
     public static void main(String[] args) {
         // table identity: dropped, recreated (new dir and/or id), unchanged
         eq("same", false, Guards.tableChanged("trades~7", 7, "trades~7", 7));
@@ -51,6 +60,19 @@ public final class GuardsCheck {
         eq("progress after where", 500L, w.progressMillis);
         eq("where kept", 2, w.filterValues.size());
         eq("since kept", 5L, w.sinceTicks);
+        eq("progress tab separated", 70L, Subscribe.parse("SUBSCRIBE t\tPROGRESS\t\t70").progressMillis);
+        eq("progress digits only is no option", true, throwsParse("SUBSCRIBE t 500"));
+        eq("progress word glued to a token", true, throwsParse("SUBSCRIBE t xPROGRESS"));
+        // the old regex backtracked quadratically on whitespace runs: 100k spaces took ~10 s on the one pub/sub thread
+        for (String tail : new String[]{"x", "PROGRESS x", "PROGRESS 5 x", "PROGRESS 5;"}) {
+            long t0 = System.nanoTime();
+            throwsParse("SUBSCRIBE t " + " ".repeat(100_000) + tail);
+            eq("long whitespace run parses fast (" + tail + ")", true, (System.nanoTime() - t0) < 1_000_000_000L);
+        }
+        long t1 = System.nanoTime();
+        eq("long run before PROGRESS", 0L, Subscribe.parse("SUBSCRIBE t" + " ".repeat(500_000) + "PROGRESS").progressMillis);
+        eq("long run before PROGRESS n", 25L, Subscribe.parse("SUBSCRIBE t" + " ".repeat(500_000) + "PROGRESS" + " ".repeat(500_000) + "25").progressMillis);
+        eq("1 MiB statements parse fast", true, (System.nanoTime() - t1) < 1_000_000_000L);
         eq("table named progress", "progress", Subscribe.parse("SUBSCRIBE progress").table);
         eq("table named progress, option", 0L, Subscribe.parse("SUBSCRIBE progress PROGRESS").progressMillis);
         eq("quoted value ending in progress", -1L, Subscribe.parse("SUBSCRIBE t WHERE s = 'x PROGRESS'").progressMillis);
