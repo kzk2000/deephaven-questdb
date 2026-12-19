@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pyarrow as pa
 
-notebooks = Path(__file__).parent.parent.parent.parent.parent / "data" / "deephaven" / "notebooks"
+notebooks = Path(__file__).resolve().parents[2] / "data" / "deephaven" / "notebooks"
 sys.path.insert(0, str(notebooks / "lib"))
 
 from qdb_qwp import (  # noqa: E402

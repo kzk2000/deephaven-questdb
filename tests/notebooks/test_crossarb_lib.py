@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-notebooks = Path(__file__).parent.parent.parent.parent.parent / "data" / "deephaven" / "notebooks"
+notebooks = Path(__file__).resolve().parents[2] / "data" / "deephaven" / "notebooks"
 sys.path.insert(0, str(notebooks / "lib"))
 
 import crossarb_lib as lib  # noqa: E402
@@ -369,7 +369,7 @@ def test_live_model_text_and_change_detection():
 
 import feeds_config  # noqa: E402
 
-_CONFIG = Path(__file__).resolve().parents[4] / "config"
+_CONFIG = Path(__file__).resolve().parents[2] / "config"
 
 
 def _cfg(case):

@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-notebooks = Path(__file__).parent.parent.parent.parent.parent / "data" / "deephaven" / "notebooks"
+notebooks = Path(__file__).resolve().parents[2] / "data" / "deephaven" / "notebooks"
 sys.path.insert(0, str(notebooks / "lib"))
 
 import perps_dash_lib as lib  # noqa: E402
@@ -265,7 +265,7 @@ def test_fmt_reach_and_signed_color():
 
 import feeds_config  # noqa: E402
 
-_CONFIG = Path(__file__).resolve().parents[4] / "config"
+_CONFIG = Path(__file__).resolve().parents[2] / "config"
 
 
 def _cfg(case):

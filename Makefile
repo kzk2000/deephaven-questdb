@@ -221,7 +221,7 @@ test:
 # depend on what is latest today.
 PYTEST = uvx --with numpy==2.5.5 --with questdb==6.1.0 --with pyarrow==26.0.0 --with PyYAML==6.0.5 pytest@9.1.1
 pytest:
-	$(PYTEST) docker/cryptofeed/tests/unit -q
+	$(PYTEST) tests docker/cryptofeed/tests/unit -q
 
 # Integration + simulation tests create and drop test_* tables: they need a DISPOSABLE QuestDB, e.g.
 #   QUESTDB_TEST_PORT=39000 make pytest-integration   (docker/e2e/run.sh); on the live ports they refuse to run

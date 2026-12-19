@@ -75,7 +75,7 @@ manual.
 
 ## Health check (`make health`, `scripts/health_check.py`)
 
-Stdlib + QuestDB REST; unit tests `docker/cryptofeed/tests/unit/test_health_check.py`. Exit 1 with one line per
+Stdlib + QuestDB REST; unit tests `tests/ops/test_health_check.py`. Exit 1 with one line per
 problem.
 
 - **Freshness** per (table, venue) from `feeds.yaml` plus the 5 perps venues. Limits come from a measured hour:

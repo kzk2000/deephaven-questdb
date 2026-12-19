@@ -3,11 +3,11 @@
 import sys
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "scripts"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
 import health_check as hc  # noqa: E402
 
-REPO_CONFIG = Path(__file__).resolve().parents[4] / "config"
+REPO_CONFIG = Path(__file__).resolve().parents[2] / "config"
 CONFIG = hc.load_config(REPO_CONFIG)
 NOW = 1_000_000.0
 GB = 1_000_000_000

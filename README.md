@@ -104,7 +104,7 @@ its base coin. `{symbol: SOL-USDT-PERP, dashboards: [crossarb]}` limits a symbol
 `display_name`, `color`, `docs`, `channels`, `connection`, `symbols` rules, `fees_bps`), add the
 adapter to the ingest, then a block under `venues:` in `feeds.yaml`. Dashboards, health check and
 freshness limits pick it up; nothing else changes. Check with `config/testdata/` style cases
-(`docker/cryptofeed/tests/unit/test_feeds_config.py`).
+(`tests/notebooks/test_feeds_config.py`).
 
 ## Start the portal / personal servers
 

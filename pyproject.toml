@@ -61,9 +61,10 @@ known-third-party = ["config"]
 [tool.ruff.lint.per-file-ignores]
 # Tests put docker/cryptofeed/src on sys.path before importing the writer
 "docker/cryptofeed/tests/**" = ["E402"]
+"tests/**" = ["E402"]
 
 [tool.pytest.ini_options]
-testpaths = ["docker/cryptofeed/tests"]
+testpaths = ["tests", "docker/cryptofeed/tests"]
 python_files = "test_*.py"
 python_classes = "Test*"
 python_functions = "test_*"
