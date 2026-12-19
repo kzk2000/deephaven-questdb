@@ -12,16 +12,25 @@
 //!
 //! # Structure choice
 //!
-//! Measured in `benches/book.rs` (results in `docs/ingest-book.md`): a sorted `Vec` against a
-//! `BTreeMap` for 20 to 20,000 levels with updates near the best price. The `Vec` wins at every size
-//! tried for the delta mix we see, so it is the only implementation.
+//! Measured in `benches/book.rs` (results in `BOOK.md`): a sorted `Vec` against a `BTreeMap` for 20 to
+//! 20,000 levels with updates near the best price. The `Vec` wins for the delta mix we see, so it is
+//! the only implementation.
 //!
 //! # Crossed books
 //!
-//! After a message is fully applied a best bid at or above the best ask is a corrupt book, except
-//! on venues documented to cross: OKX says the best ask "may be lower than the best bid during the
-//! pre-open period". No other venue documents a crossed state. [`Config::allow_crossed`] turns the
-//! check off for those.
+//! A best bid at or above the best ask after a complete message is a real state of any venue whose
+//! matching is paused (Coinbase during cancel-only maintenance, OKX pre-open), and a resubscribe does
+//! not end it. So a crossed book keeps applying updates but is `State::Crossed`: no [`Book::view`], hence
+//! no row, and the episode is counted. It asks for a resubscribe only when it stays crossed for
+//! [`Config::crossed_resubscribe_after`], and then not again until it was uncrossed or
+//! [`Config::crossed_resubscribe_every`] passed. [`Book::take_recovered`] says the first uncrossed state
+//! arrived, which derivations publish at once.
+//!
+//! # Unparsable levels
+//!
+//! A level the adapter cannot parse must never be skipped: on a venue without sequence or checksum the
+//! book would be silently wrong. The adapter calls [`Book::reject_unparsable`] instead, which invalidates
+//! the book with its own counted reason.
 
 pub mod rules;
 mod side;
@@ -38,18 +47,21 @@ pub enum Reason {
     Gap,
     /// Our book disagrees with the venue's checksum.
     Checksum,
-    /// Best bid at or above best ask after a complete message.
-    Crossed,
     /// More deltas arrived before the snapshot than the buffer holds.
     BufferOverflow,
+    /// The adapter could not parse a level of the message.
+    Unparsable,
+    /// Crossed for longer than the configured time.
+    Crossed,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 4] = [
+    pub const ALL: [Reason; 5] = [
         Self::Gap,
         Self::Checksum,
-        Self::Crossed,
         Self::BufferOverflow,
+        Self::Unparsable,
+        Self::Crossed,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -58,6 +70,7 @@ impl Reason {
             Self::Checksum => "checksum",
             Self::Crossed => "crossed",
             Self::BufferOverflow => "buffer_overflow",
+            Self::Unparsable => "unparsable",
         }
     }
 }
@@ -66,6 +79,8 @@ impl Reason {
 pub enum State {
     WaitingSnapshot,
     Live,
+    /// Best bid at or above best ask: updates are applied, nothing is published.
+    Crossed,
     Invalid(Reason),
 }
 
@@ -80,7 +95,7 @@ pub enum Outcome {
     Resubscribe(Reason),
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Config {
     /// Keep only this many best levels per side after every message (Kraken requires its
     /// subscribed depth). `None` keeps everything.
@@ -88,8 +103,21 @@ pub struct Config {
     /// Keep up to this many deltas that arrive before the snapshot and replay them after it
     /// (venues whose snapshot comes over REST). 0 drops them.
     pub buffer_before_snapshot: usize,
-    /// Do not treat a crossed book as corrupt (OKX pre-open).
-    pub allow_crossed: bool,
+    /// Ask for a resubscribe when the book stays crossed this long (ns).
+    pub crossed_resubscribe_after: Nanos,
+    /// After one such request, not again before this long (ns) unless the book was uncrossed.
+    pub crossed_resubscribe_every: Nanos,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            max_depth: None,
+            buffer_before_snapshot: 0,
+            crossed_resubscribe_after: 10_000_000_000,
+            crossed_resubscribe_every: 60_000_000_000,
+        }
+    }
 }
 
 /// Read access to both sides, best level last in the slices; use the iterators for best first.
@@ -152,6 +180,10 @@ pub struct Book<I> {
     dropped: u64,
     stale: u64,
     last_change: Option<Nanos>,
+    crossed_since: Option<Nanos>,
+    last_crossed_resubscribe: Option<Nanos>,
+    crossed_episodes: u64,
+    recovered: bool,
 }
 
 impl<I: Integrity> Book<I> {
@@ -168,6 +200,10 @@ impl<I: Integrity> Book<I> {
             dropped: 0,
             stale: 0,
             last_change: None,
+            crossed_since: None,
+            last_crossed_resubscribe: None,
+            crossed_episodes: 0,
+            recovered: false,
         }
     }
 
@@ -175,12 +211,13 @@ impl<I: Integrity> Book<I> {
         self.state
     }
 
-    /// The book, only while live.
+    /// The book, only while live: nothing is published from a waiting, crossed or invalid book.
     pub fn view(&self) -> Option<BookView<'_>> {
-        (self.state == State::Live).then(|| self.raw_view())
+        (self.state == State::Live).then(|| self.inspect())
     }
 
-    fn raw_view(&self) -> BookView<'_> {
+    /// The levels whatever the state, for diagnostics and tests; never publish from this.
+    pub fn inspect(&self) -> BookView<'_> {
         BookView {
             bids: self.bids.as_slice(),
             asks: self.asks.as_slice(),
@@ -207,6 +244,67 @@ impl<I: Integrity> Book<I> {
         self.stale
     }
 
+    /// Times the book became crossed (episodes, not messages).
+    pub fn crossed_episodes(&self) -> u64 {
+        self.crossed_episodes
+    }
+
+    /// True once after a crossed book became uncrossed: publish this state at once.
+    pub fn take_recovered(&mut self) -> bool {
+        std::mem::take(&mut self.recovered)
+    }
+
+    /// When a crossed book must be checked again (ns), `None` unless crossed. Wait for it, then
+    /// call [`Self::poll`]. A caller whose clock stepped back should simply poll.
+    pub fn due(&self, now: Nanos) -> Option<Nanos> {
+        let since = self.crossed_since?;
+        if self.state != State::Crossed {
+            return None;
+        }
+        if now < since {
+            return Some(now);
+        }
+        let mut due = since + self.config.crossed_resubscribe_after;
+        if let Some(last) = self.last_crossed_resubscribe {
+            due = due.max(last + self.config.crossed_resubscribe_every);
+        }
+        Some(due)
+    }
+
+    /// Time passes: a book crossed for too long asks for a resubscribe.
+    pub fn poll(&mut self, now: Nanos) -> Outcome {
+        if self.state == State::Crossed && self.crossed_resubscribe_due(now) {
+            return self.crossed_resubscribe(now);
+        }
+        Outcome::Ignored
+    }
+
+    /// The adapter could not parse a level of a message: the book can no longer be trusted. Never skip
+    /// the level; call this, publish nothing and resubscribe.
+    pub fn reject_unparsable(&mut self) -> Outcome {
+        self.invalidate(Reason::Unparsable)
+    }
+
+    fn crossed_resubscribe_due(&mut self, now: Nanos) -> bool {
+        let Some(since) = self.crossed_since else {
+            return false;
+        };
+        if now < since {
+            // the clock stepped back: measure from here
+            self.crossed_since = Some(now);
+            return false;
+        }
+        now - since >= self.config.crossed_resubscribe_after
+            && self.last_crossed_resubscribe.is_none_or(|last| {
+                now < last || now - last >= self.config.crossed_resubscribe_every
+            })
+    }
+
+    fn crossed_resubscribe(&mut self, now: Nanos) -> Outcome {
+        self.last_crossed_resubscribe = Some(now);
+        self.invalidate(Reason::Crossed)
+    }
+
     /// The connection restarted: wait for a snapshot. The old levels stay, to tell whether the next
     /// snapshot changed anything, but no view is given.
     pub fn reset(&mut self) {
@@ -220,9 +318,8 @@ impl<I: Integrity> Book<I> {
         let changed = self.bids.replace(snapshot.bids, &mut self.scratch)
             | self.asks.replace(snapshot.asks, &mut self.scratch);
         self.integrity.on_snapshot(&snapshot.marks);
-        self.state = State::Live;
-        if let Some(reason) = self.check(&snapshot.marks) {
-            return self.invalidate(reason);
+        if let Err(outcome) = self.settle(&snapshot.marks, receipt) {
+            return outcome;
         }
         if changed {
             self.last_change = Some(receipt);
@@ -252,7 +349,7 @@ impl<I: Integrity> Book<I> {
 
     pub fn apply_delta(&mut self, delta: &BookDelta<'_>) -> Outcome {
         match self.state {
-            State::Live => {
+            State::Live | State::Crossed => {
                 self.apply_live(delta.bids, delta.asks, &delta.marks, delta.stamp.receipt)
             }
             State::WaitingSnapshot if self.config.buffer_before_snapshot > 0 => {
@@ -296,8 +393,8 @@ impl<I: Integrity> Book<I> {
         for &level in asks {
             changed |= self.asks.apply(level);
         }
-        if let Some(reason) = self.check(marks) {
-            return self.invalidate(reason);
+        if let Err(outcome) = self.settle(marks, receipt) {
+            return outcome;
         }
         if changed {
             self.last_change = Some(receipt);
@@ -305,27 +402,38 @@ impl<I: Integrity> Book<I> {
         Outcome::Applied { changed }
     }
 
-    /// Truncation, crossed check and the venue's own check, after a whole message.
-    fn check(&mut self, marks: &Marks) -> Option<Reason> {
+    /// After a whole message: truncation, the venue's own check, then live or crossed. `Err` is the
+    /// resubscribe request.
+    fn settle(&mut self, marks: &Marks, now: Nanos) -> Result<(), Outcome> {
         if let Some(depth) = self.config.max_depth {
             self.bids.truncate_worst(depth);
             self.asks.truncate_worst(depth);
-        }
-        if !self.config.allow_crossed
-            && let (Some(bid), Some(ask)) = (self.bids.best(), self.asks.best())
-            && bid.price >= ask.price
-        {
-            return Some(Reason::Crossed);
         }
         let view = BookView {
             bids: self.bids.as_slice(),
             asks: self.asks.as_slice(),
         };
-        if self.integrity.verify(&view, marks) {
-            None
-        } else {
-            Some(Reason::Checksum)
+        let crossed = matches!((view.best_bid(), view.best_ask()), (Some(bid), Some(ask)) if bid.price >= ask.price);
+        if !self.integrity.verify(&view, marks) {
+            return Err(self.invalidate(Reason::Checksum));
         }
+        if crossed {
+            if self.crossed_since.is_none() {
+                self.crossed_since = Some(now);
+                self.crossed_episodes += 1;
+            }
+            self.state = State::Crossed;
+            if self.crossed_resubscribe_due(now) {
+                return Err(self.crossed_resubscribe(now));
+            }
+        } else {
+            if self.crossed_since.take().is_some() {
+                self.last_crossed_resubscribe = None;
+                self.recovered = true;
+            }
+            self.state = State::Live;
+        }
+        Ok(())
     }
 
     fn invalidate(&mut self, reason: Reason) -> Outcome {

@@ -47,14 +47,14 @@ fn random_level(rng: &mut Rng, mid: i64, bid: bool, spread: i64) -> Level {
     let offset = spread + rng.below(reach) as i64;
     let ticks = if bid { mid - offset } else { mid + offset };
     let price = if rng.below(4) == 0 {
-        Decimal::new(ticks * 10, 2).unwrap()
+        Decimal::new(i128::from(ticks * 10), 2).unwrap()
     } else {
-        Decimal::new(ticks, 1).unwrap()
+        Decimal::new(i128::from(ticks), 1).unwrap()
     };
     let size = if rng.below(3) == 0 {
         Decimal::ZERO
     } else {
-        Decimal::new(1 + rng.below(5000) as i64, 3).unwrap()
+        Decimal::new(1 + rng.below(5000) as i128, 3).unwrap()
     };
     Level::new(price, size)
 }

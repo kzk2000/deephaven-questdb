@@ -50,6 +50,12 @@ impl OrderbookRows {
         self.after_reset = true;
     }
 
+    /// The book was crossed and is uncrossed: its next state is written at once.
+    pub fn on_recovered(&mut self) {
+        self.conflator.open();
+        self.held = None;
+    }
+
     /// A message changed the live book.
     pub fn on_book(&mut self, view: &BookView<'_>, stamp: Stamp) -> Option<Row> {
         if self.after_reset {
@@ -71,8 +77,8 @@ impl OrderbookRows {
         }
     }
 
-    pub fn due(&self) -> Option<Nanos> {
-        self.conflator.due()
+    pub fn due(&self, now: Nanos) -> Option<Nanos> {
+        self.conflator.due(now)
     }
 
     /// Writes the newest state if a held one is due; `view` is the live book, `None` if it is not.

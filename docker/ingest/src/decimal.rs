@@ -1,26 +1,29 @@
 //! An exact decimal for venue prices and sizes.
 //!
-//! # Representation: `i64` mantissa and `u8` scale (16 bytes, `Copy`)
+//! # Representation: one `i128`, mantissa and scale packed (16 bytes, `Copy`)
 //!
 //! The value is `mantissa / 10^scale`, with the scale being the number of fraction digits of the text
-//! it was parsed from. That is everything a book needs:
+//! it was parsed from. The `i128` holds `mantissa << 6 | scale`. That is everything a book needs:
 //!
 //! * **Ordering and equality** are exact and by value (`1.50 == 1.5`). Equal scales, which is every
-//!   comparison inside one book in practice, compare two integers. Mixed scales widen to `i128`.
+//!   comparison inside one book in practice, compare the two packed integers (the scale is in the low
+//!   bits and equal, so the order is the mantissa's). Mixed scales widen one side by a power of ten.
 //! * **The `f64`** is `mantissa / 10^scale`. While the mantissa is at most 2^53 and the scale at most
 //!   22 both operands are exact doubles, and one IEEE division is correctly rounded, so the result is
 //!   bit-identical to parsing the text (Clinger's fast path, which is also what Python's `float()` gives).
-//!   Larger mantissas take the slow path through `str::parse::<f64>`, also correctly rounded.
+//!   Trailing zeros of a large mantissa (`12345678901.00000000`) are divided out first to reach that
+//!   path. Anything else takes the slow path through `str::parse::<f64>`, also correctly rounded.
 //! * **The venue text** is rebuilt exactly, trailing zeros included (`0.00100000`), which Kraken and OKX
 //!   checksums need. The scale is the only thing that keeps them.
 //!
-//! Why not the alternatives: `f64` loses the text and cannot be a map key; a fixed 1e-18 `i128` costs
-//! 16 bytes before the scale and halves the density of a price ladder in cache; `u64` ticks would need
-//! per-instrument tick sizes. Real ranges: prices 1e-10 .. 1e7 with at most 10 decimals, sizes up to
-//! about 1e10 with 8 decimals (1e18 < 9.22e18 = `i64::MAX`). Anything outside (`> 18` digits of
-//! mantissa or `> 18` decimals) is rejected with [`ParseError`], so the caller counts and drops one
-//! message instead of storing a wrong number. [`MAX_SCALE`] is 18 so that scaling an `i64` by the
-//! largest scale difference still fits an `i128`.
+//! Range: 36 digits of mantissa (121 bits) and 36 decimals. Real values need far less: prices 1e-10 to
+//! 1e7, sizes up to about 1e12 with 8 decimals (1e20, which is over `i64`), and low-priced coins keep
+//! growing. An `i64` mantissa would reject sizes like `12,345,678,901.00000000` (19 digits), and a
+//! rejected level is a silently wrong book. Anything outside the range is a [`ParseError`]: the adapter
+//! must then invalidate the book (`Book::reject_unparsable`), never skip the level.
+//!
+//! Why not the alternatives: `f64` loses the text and cannot be a map key; a fixed 1e-18 `i128` costs the
+//! same 16 bytes but no text scale; `u64` ticks would need per-instrument tick sizes.
 //!
 //! Negative zero is not preserved (`-0.0` parses to `0`); no venue sends it.
 
@@ -29,17 +32,23 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 
 /// Most fraction digits accepted.
-pub const MAX_SCALE: u8 = 18;
+pub const MAX_SCALE: u8 = 36;
+
+/// Largest mantissa magnitude: 2^121 - 1, so that `mantissa << 6` fits an `i128`.
+const MAX_MANTISSA: u128 = (1 << 121) - 1;
+
+const SCALE_BITS: u32 = 6;
+const SCALE_MASK: i128 = (1 << SCALE_BITS) - 1;
 
 const POW10_F64: [f64; 23] = [
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
     1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
 ];
 
-const POW10_I128: [i128; 19] = {
-    let mut table = [1i128; 19];
+const POW10_I128: [i128; 39] = {
+    let mut table = [1i128; 39];
     let mut i = 1;
-    while i < 19 {
+    while i < 39 {
         table[i] = table[i - 1] * 10;
         i += 1;
     }
@@ -51,7 +60,7 @@ const POW10_I128: [i128; 19] = {
 pub enum ParseError {
     /// Empty, no digits, a stray character or a missing fraction / exponent digit.
     Syntax,
-    /// More than 18 significant digits, or more than [`MAX_SCALE`] decimals.
+    /// More than 36 significant digits, or more than [`MAX_SCALE`] decimals.
     Range,
 }
 
@@ -67,21 +76,26 @@ impl fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 /// Exact decimal, see the module documentation.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct Decimal {
-    mantissa: i64,
-    scale: u8,
+    /// `mantissa << 6 | scale`.
+    packed: i128,
 }
 
 impl Decimal {
-    pub const ZERO: Self = Self {
-        mantissa: 0,
-        scale: 0,
-    };
+    pub const ZERO: Self = Self { packed: 0 };
 
-    /// `mantissa / 10^scale`; `None` for a scale above [`MAX_SCALE`].
-    pub fn new(mantissa: i64, scale: u8) -> Option<Self> {
-        (scale <= MAX_SCALE).then_some(Self { mantissa, scale })
+    /// `mantissa / 10^scale`; `None` for a scale above [`MAX_SCALE`] or a mantissa above 36 digits.
+    pub fn new(mantissa: i128, scale: u8) -> Option<Self> {
+        (scale <= MAX_SCALE && mantissa.unsigned_abs() <= MAX_MANTISSA)
+            .then(|| Self::pack(mantissa, scale))
+    }
+
+    #[inline(always)]
+    fn pack(mantissa: i128, scale: u8) -> Self {
+        Self {
+            packed: (mantissa << SCALE_BITS) | i128::from(scale),
+        }
     }
 
     /// Parses `[-]digits[.digits][(e|E)[+-]digits]`. A `+` sign, a leading or trailing dot and
@@ -96,14 +110,14 @@ impl Decimal {
             Some((b'-', tail)) => (true, tail),
             _ => (false, text),
         };
-        let mut mantissa: u64 = 0;
+        let mut mantissa = Accumulator::default();
         let mut integer_digits = 0usize;
         while let Some((&byte, tail)) = rest.split_first() {
             let digit = byte.wrapping_sub(b'0');
             if digit > 9 {
                 break;
             }
-            mantissa = accumulate(mantissa, digit)?;
+            mantissa.push(digit)?;
             integer_digits += 1;
             rest = tail;
         }
@@ -118,7 +132,7 @@ impl Decimal {
                 if digit > 9 {
                     break;
                 }
-                mantissa = accumulate(mantissa, digit)?;
+                mantissa.push(digit)?;
                 scale += 1;
                 rest = tail;
             }
@@ -134,40 +148,59 @@ impl Decimal {
             return Err(ParseError::Syntax);
         }
         if scale < 0 {
-            let factor = 10u64
-                .checked_pow(scale.unsigned_abs())
+            let factor = POW10_I128
+                .get(scale.unsigned_abs() as usize)
                 .ok_or(ParseError::Range)?;
-            mantissa = mantissa.checked_mul(factor).ok_or(ParseError::Range)?;
+            let widened = mantissa
+                .wide()
+                .checked_mul(*factor as u128)
+                .ok_or(ParseError::Range)?;
+            mantissa = Accumulator::from_wide(widened)?;
             scale = 0;
         }
-        if scale > i32::from(MAX_SCALE) || mantissa > i64::MAX as u64 {
+        let wide = mantissa.wide();
+        if scale > i32::from(MAX_SCALE) || wide > MAX_MANTISSA {
             return Err(ParseError::Range);
         }
-        let magnitude = mantissa as i64;
-        Ok(Self {
-            mantissa: if negative { -magnitude } else { magnitude },
-            scale: scale as u8,
-        })
+        let magnitude = wide as i128;
+        Ok(Self::pack(
+            if negative { -magnitude } else { magnitude },
+            scale as u8,
+        ))
     }
 
-    pub fn mantissa(self) -> i64 {
-        self.mantissa
+    pub fn mantissa(self) -> i128 {
+        self.packed >> SCALE_BITS
     }
 
     pub fn scale(self) -> u8 {
-        self.scale
+        (self.packed & SCALE_MASK) as u8
     }
 
     pub fn is_zero(self) -> bool {
-        self.mantissa == 0
+        self.mantissa() == 0
     }
 
     /// The nearest `f64`, identical to parsing the text.
     #[inline]
     pub fn to_f64(self) -> f64 {
-        if self.mantissa.unsigned_abs() <= 1 << 53 && self.scale <= 22 {
-            return self.mantissa as f64 / POW10_F64[usize::from(self.scale)];
+        let scale = self.scale();
+        if let Ok(mut mantissa) = i64::try_from(self.mantissa()) {
+            let mut scale = scale;
+            // trailing zeros of a big mantissa (fixed 8 decimals) do not matter: reach the exact range
+            while mantissa.unsigned_abs() > 1 << 53 && scale > 0 && mantissa % 10 == 0 {
+                mantissa /= 10;
+                scale -= 1;
+            }
+            if mantissa.unsigned_abs() <= 1 << 53 && scale <= 22 {
+                return mantissa as f64 / POW10_F64[usize::from(scale)];
+            }
         }
+        self.to_f64_slow()
+    }
+
+    #[cold]
+    fn to_f64_slow(self) -> f64 {
         let mut buf = [0u8; TEXT_LEN];
         std::str::from_utf8(self.render(&mut buf))
             .ok()
@@ -178,16 +211,8 @@ impl Decimal {
     /// The decimal digits of the mantissa without sign and leading zeros: the venue text with the
     /// point and leading zeros removed (Kraken's checksum input). `0` for zero.
     pub fn digits(self, buf: &mut [u8; DIGITS_LEN]) -> &[u8] {
-        let mut value = self.mantissa.unsigned_abs();
         let mut at = DIGITS_LEN;
-        loop {
-            at -= 1;
-            buf[at] = b'0' + (value % 10) as u8;
-            value /= 10;
-            if value == 0 {
-                break;
-            }
-        }
+        put_digits(self.mantissa().unsigned_abs(), buf, &mut at, 1, None);
         &buf[at..]
     }
 
@@ -199,49 +224,129 @@ impl Decimal {
 
     /// Renders the text right-aligned in `buf` and returns the used tail.
     fn render(self, buf: &mut [u8; TEXT_LEN]) -> &[u8] {
-        let mut value = self.mantissa.unsigned_abs();
+        let (mantissa, scale) = (self.mantissa(), self.scale());
         let mut at = TEXT_LEN;
-        let mut written = 0u8;
-        loop {
-            if self.scale > 0 && written == self.scale {
-                at -= 1;
-                buf[at] = b'.';
-            }
-            at -= 1;
-            buf[at] = b'0' + (value % 10) as u8;
-            value /= 10;
-            written += 1;
-            if value == 0 && written > self.scale {
-                break;
-            }
-        }
-        if self.mantissa < 0 {
+        // at least scale + 1 digits, the point after the `scale` last ones
+        let point = (scale > 0).then_some(usize::from(scale));
+        put_digits(
+            mantissa.unsigned_abs(),
+            buf,
+            &mut at,
+            usize::from(scale) + 1,
+            point,
+        );
+        if mantissa < 0 {
             at -= 1;
             buf[at] = b'-';
         }
         &buf[at..]
     }
 
-    fn normalized(self) -> (i64, u8) {
-        let (mut mantissa, mut scale) = (self.mantissa, self.scale);
+    fn normalized(self) -> (i128, u8) {
+        let (mut mantissa, mut scale) = (self.mantissa(), self.scale());
         while scale > 0 && mantissa % 10 == 0 {
             mantissa /= 10;
             scale -= 1;
         }
         (mantissa, scale)
     }
+
+    #[cold]
+    fn cmp_mixed(self, other: Self) -> Ordering {
+        let (a, sa) = (self.mantissa(), self.scale());
+        let (b, sb) = (other.mantissa(), other.scale());
+        // widen the one with the smaller scale; an overflow means its magnitude exceeds the other's
+        if sa < sb {
+            match a.checked_mul(POW10_I128[usize::from(sb - sa)]) {
+                Some(a) => a.cmp(&b),
+                None if a > 0 => Ordering::Greater,
+                None => Ordering::Less,
+            }
+        } else {
+            match b.checked_mul(POW10_I128[usize::from(sa - sb)]) {
+                Some(b) => a.cmp(&b),
+                None if b > 0 => Ordering::Less,
+                None => Ordering::Greater,
+            }
+        }
+    }
 }
 
-/// Longest text: sign, 19 digits, point (or `-0.` and 18 fraction digits).
-const TEXT_LEN: usize = 24;
-pub const DIGITS_LEN: usize = 20;
+/// Longest text: sign, 36 digits, point (or `-0.` and 36 fraction digits).
+const TEXT_LEN: usize = 48;
+pub const DIGITS_LEN: usize = 40;
 
-#[inline(always)]
-fn accumulate(mantissa: u64, digit: u8) -> Result<u64, ParseError> {
-    mantissa
-        .checked_mul(10)
-        .and_then(|shifted| shifted.checked_add(u64::from(digit)))
-        .ok_or(ParseError::Range)
+/// Writes `value` right-aligned ending at `*at` (moved left), at least `min_digits` digits, with a point
+/// after `point` digits when given. The 128-bit division is used only above `u64`.
+fn put_digits(
+    mut value: u128,
+    buf: &mut [u8],
+    at: &mut usize,
+    min_digits: usize,
+    point: Option<usize>,
+) {
+    let mut written = 0;
+    let mut emit = |digit: u8, at: &mut usize, written: &mut usize| {
+        if point == Some(*written) {
+            *at -= 1;
+            buf[*at] = b'.';
+        }
+        *at -= 1;
+        buf[*at] = b'0' + digit;
+        *written += 1;
+    };
+    while value > u128::from(u64::MAX) {
+        emit((value % 10) as u8, at, &mut written);
+        value /= 10;
+    }
+    let mut small = value as u64;
+    loop {
+        emit((small % 10) as u8, at, &mut written);
+        small /= 10;
+        if small == 0 && written >= min_digits {
+            break;
+        }
+    }
+}
+
+/// Digit accumulation in a `u64` (the usual case) that widens to `u128` only when needed: 128-bit
+/// multiplies and divisions cost several times more.
+#[derive(Default)]
+struct Accumulator {
+    small: u64,
+    /// Set once the value no longer fits `u64`.
+    wide: Option<u128>,
+}
+
+impl Accumulator {
+    #[inline(always)]
+    fn push(&mut self, digit: u8) -> Result<(), ParseError> {
+        if let Some(wide) = &mut self.wide {
+            if *wide > MAX_MANTISSA / 10 {
+                return Err(ParseError::Range);
+            }
+            *wide = *wide * 10 + u128::from(digit);
+        } else if self.small <= (u64::MAX - 9) / 10 {
+            self.small = self.small * 10 + u64::from(digit);
+        } else {
+            self.wide = Some(u128::from(self.small) * 10 + u128::from(digit));
+        }
+        Ok(())
+    }
+
+    fn wide(&self) -> u128 {
+        self.wide.unwrap_or(u128::from(self.small))
+    }
+
+    fn from_wide(value: u128) -> Result<Self, ParseError> {
+        if value > MAX_MANTISSA {
+            return Err(ParseError::Range);
+        }
+        Ok(Self {
+            small: 0,
+            wide: Some(value),
+        })
+    }
 }
 
 /// Digits of an exponent with optional sign, must be non-empty and ends the text.
@@ -284,21 +389,11 @@ impl PartialOrd for Decimal {
 impl Ord for Decimal {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        if self.scale == other.scale {
-            return self.mantissa.cmp(&other.mantissa);
+        // same scale (the low bits): the packed order is the mantissa order
+        if (self.packed ^ other.packed) & SCALE_MASK == 0 {
+            return self.packed.cmp(&other.packed);
         }
-        let (a, b) = if self.scale < other.scale {
-            (
-                i128::from(self.mantissa) * POW10_I128[usize::from(other.scale - self.scale)],
-                i128::from(other.mantissa),
-            )
-        } else {
-            (
-                i128::from(self.mantissa),
-                i128::from(other.mantissa) * POW10_I128[usize::from(self.scale - other.scale)],
-            )
-        };
-        a.cmp(&b)
+        self.cmp_mixed(*other)
     }
 }
 
@@ -312,6 +407,12 @@ impl fmt::Display for Decimal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut buf = [0u8; TEXT_LEN];
         f.write_str(std::str::from_utf8(self.render(&mut buf)).unwrap_or(""))
+    }
+}
+
+impl fmt::Debug for Decimal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Decimal({self})")
     }
 }
 
@@ -401,10 +502,10 @@ mod tests {
             assert_eq!(Decimal::parse(text), Err(ParseError::Syntax), "{text:?}");
         }
         for text in [
-            "9223372036854775808",
-            "1.0000000000000000001",
-            "1e30",
-            "1e-30",
+            "9999999999999999999999999999999999999",
+            "0.0000000000000000000000000000000000001",
+            "1e40",
+            "1e-40",
         ] {
             assert_eq!(Decimal::parse(text), Err(ParseError::Range), "{text:?}");
         }
@@ -417,6 +518,25 @@ mod tests {
         assert_eq!(d("45285.2").digits(&mut buf), b"452852");
         assert_eq!(d("0").digits(&mut buf), b"0");
         assert_eq!(d("0.00").digits(&mut buf), b"0");
+    }
+
+    #[test]
+    fn big_sizes_are_exact_and_take_the_fast_f64_path_when_trailing_zeros_allow() {
+        let size = d("12345678901.00000000");
+        assert_eq!(size.mantissa(), 1_234_567_890_100_000_000);
+        assert_eq!(size.to_f64(), 12_345_678_901.0);
+        assert_eq!(size.to_string(), "12345678901.00000000");
+        assert!(d("12345678901.00000001") > size);
+    }
+
+    #[test]
+    fn mixed_scale_comparison_survives_overflowing_widening() {
+        let big = d("123456789012345678901234567890123456");
+        let tiny = d("0.000000000000000000000000000000000001");
+        assert!(big > tiny);
+        assert!(tiny < big);
+        assert!(d("-123456789012345678901234567890123456") < tiny);
+        assert_eq!(big.cmp(&big), Ordering::Equal);
     }
 
     #[test]
@@ -434,8 +554,10 @@ mod tests {
             state
         };
         for _ in 0..20_000 {
-            let scale = (next() % 19) as u8;
-            let mantissa = (next() >> (next() % 60)) as i64 >> 1;
+            let scale = (next() % 37) as u8;
+            let wide = (i128::from(next()) << 64) | i128::from(next());
+            let mantissa = (wide >> (next() % 128)) % 10i128.pow(36);
+            let mantissa = if next() % 2 == 0 { -mantissa } else { mantissa };
             let value = Decimal::new(mantissa, scale).unwrap();
             let text = value.to_string();
             let back = d(&text);

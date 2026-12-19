@@ -4,7 +4,7 @@ mod common;
 
 use common::*;
 use ingest::book::rules::{NoCheck, PrevEqualsLast};
-use ingest::book::{Config, Reason};
+use ingest::book::{Book, Config, Reason};
 use ingest::derive::bbo::BboRows;
 use ingest::derive::convert::{SizeSpec, TradeIds};
 use ingest::derive::orderbook::OrderbookRows;
@@ -56,13 +56,13 @@ fn bbo_conflates_and_writes_the_newest_state_when_due() {
         bbo.on_quote(&quote(100.7, 1.0, 101.0, 1.0, 20 * MS))
             .is_none()
     );
-    assert_eq!(bbo.due(), Some(100 * MS));
+    assert_eq!(bbo.due(20 * MS), Some(100 * MS));
     assert_eq!(bbo.replaced(), 1);
     assert!(bbo.poll(99 * MS).is_none());
     let row = bbo.poll(100 * MS).unwrap();
     assert_eq!(quote_of(&row).bid, 100.7);
     assert_eq!(row.receipt, 20 * MS, "the receipt of the newest update");
-    assert_eq!(bbo.due(), None);
+    assert_eq!(bbo.due(100 * MS), None);
 }
 
 #[test]
@@ -125,12 +125,12 @@ fn orderbook_conflation_never_loses_the_last_state() {
         book.apply_delta(&delta(&bids, &[], Marks::default(), at));
         assert!(rows.on_book(&book.view().unwrap(), stamp(at)).is_none());
     }
-    assert_eq!(rows.due(), Some(50 * MS));
+    assert_eq!(rows.due(12 * MS), Some(50 * MS));
     assert_eq!(rows.replaced(), 2);
     let row = rows.poll(50 * MS, book.view().as_ref()).unwrap();
     assert_eq!(flat(&row).0, vec![99.0, 4.0]);
     assert_eq!(row.receipt, 12 * MS);
-    assert_eq!(rows.due(), None);
+    assert_eq!(rows.due(60 * MS), None);
 }
 
 #[test]
@@ -141,7 +141,7 @@ fn a_held_state_of_a_book_that_is_no_longer_live_is_not_published() {
     rows.on_book(&book.view().unwrap(), stamp(10 * MS));
     book.reset();
     assert!(rows.poll(60 * MS, book.view().as_ref()).is_none());
-    assert_eq!(rows.due(), None);
+    assert_eq!(rows.due(60 * MS), None);
 }
 
 #[test]
@@ -258,10 +258,10 @@ fn pipeline_publishes_books_and_liquidity_and_resubscribes_on_a_gap() {
         None
     );
     assert!(out.is_empty());
-    assert_eq!(pipe.next_due(), Some(50 * MS));
+    assert_eq!(pipe.next_due(10 * MS), Some(50 * MS));
     pipe.poll(50 * MS, &mut out);
     assert_eq!(out.len(), 1);
-    assert_eq!(pipe.next_due(), None);
+    assert_eq!(pipe.next_due(50 * MS), None);
     out.clear();
 
     // a heartbeat changes nothing and publishes nothing
@@ -340,4 +340,85 @@ fn fixed_state_per_instrument_is_small() {
     );
     assert!(pipeline < 1024);
     assert_eq!(std::mem::size_of::<ingest::events::Level>(), 32);
+}
+
+#[test]
+fn liquidity_interval_survives_a_clock_set_back() {
+    let bids = levels(&[("100.0", "5")]);
+    let asks = levels(&[("101.0", "5")]);
+    let mut book = Book::new(NoCheck, Config::default());
+    book.apply_snapshot(&snapshot(&bids, &asks, Marks::default(), 1));
+    let view = book.view().unwrap();
+    let mut rows =
+        ingest::derive::liquidity::LiquidityRows::new(instrument(), SizeSpec::BASE, 1_000 * MS);
+    assert!(rows.on_book(&view, stamp(1_000_000 * MS), None).is_some());
+    assert!(
+        rows.on_book(&view, stamp(1_000_000 * MS + 100 * MS), None)
+            .is_none()
+    );
+    // set back by a minute: not throttled until a full interval after the new time
+    assert!(rows.on_book(&view, stamp(940_000 * MS), None).is_some());
+    assert!(
+        rows.on_book(&view, stamp(940_000 * MS + 500 * MS), None)
+            .is_none()
+    );
+}
+
+#[test]
+fn pipeline_publishes_nothing_while_crossed_and_the_first_uncrossed_state_at_once() {
+    use ingest::derive::pipeline::Pipeline;
+    let config = PipelineConfig {
+        orderbook: Some((20, 50 * MS)),
+        liquidity: Some(1_000 * MS),
+        ..PipelineConfig::default()
+    };
+    let mut pipe = Pipeline::new(instrument(), SizeSpec::BASE, NoCheck, &config);
+    let mut out = Vec::new();
+    let sec = 1_000 * MS;
+    // a normal first state, then (inside the 50 ms interval and the 1 s liquidity throttle) a crossed one
+    pipe.snapshot(
+        &snapshot(
+            &levels(&[("99", "10")]),
+            &levels(&[("101", "10")]),
+            Marks::default(),
+            100 * sec,
+        ),
+        &mut out,
+    );
+    assert_eq!(out.len(), 2);
+    out.clear();
+    assert_eq!(
+        pipe.delta(
+            &delta(
+                &levels(&[("102", "5")]),
+                &[],
+                Marks::default(),
+                100 * sec + MS
+            ),
+            &mut out
+        ),
+        None
+    );
+    assert!(out.is_empty(), "crossed: no row");
+    assert_eq!(pipe.next_due(100 * sec + MS), Some(110 * sec + MS));
+    // uncrossed 2 ms after the last write: published at once, not held, and liquidity is not throttled
+    pipe.delta(
+        &delta(
+            &levels(&[("102", "0")]),
+            &[],
+            Marks::default(),
+            100 * sec + 2 * MS,
+        ),
+        &mut out,
+    );
+    assert_eq!(out.len(), 2, "{out:?}");
+    // a long crossed episode asks for a resubscribe through poll, once
+    out.clear();
+    pipe.delta(
+        &delta(&levels(&[("102", "5")]), &[], Marks::default(), 200 * sec),
+        &mut out,
+    );
+    assert_eq!(pipe.poll(209 * sec, &mut out), None);
+    assert_eq!(pipe.poll(210 * sec, &mut out), Some(Reason::Crossed));
+    assert!(out.is_empty());
 }

@@ -30,8 +30,8 @@ impl Rng {
 
 fn level(ticks: i64, size: i64) -> Level {
     Level::new(
-        Decimal::new(ticks, 1).unwrap(),
-        Decimal::new(size, 4).unwrap(),
+        Decimal::new(i128::from(ticks), 1).unwrap(),
+        Decimal::new(i128::from(size), 4).unwrap(),
     )
 }
 

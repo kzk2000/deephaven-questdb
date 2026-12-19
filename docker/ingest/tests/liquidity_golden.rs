@@ -49,16 +49,11 @@ fn matches_the_python_code() {
             case["inverse"].as_bool().unwrap(),
             case["multiplier"].as_f64().unwrap(),
         );
-        let mut book = Book::new(
-            NoCheck,
-            Config {
-                allow_crossed: true,
-                ..Config::default()
-            },
-        );
+        let mut book = Book::new(NoCheck, Config::default());
         let (bids, asks) = (levels(&case["bids"]), levels(&case["asks"]));
         book.apply_snapshot(&snapshot(&bids, &asks, Marks::default(), 1));
-        let view = book.view().unwrap();
+        // the crossed case is not live: liquidity must still refuse it on its own
+        let view = book.inspect();
 
         let mut deep = AggBooks::new(30_000_000_000);
         let aggregated = case["aggregated"].as_object().unwrap();

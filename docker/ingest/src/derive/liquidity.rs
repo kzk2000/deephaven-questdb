@@ -300,6 +300,11 @@ impl LiquidityRows {
         }
     }
 
+    /// The book was crossed and is uncrossed: the next row is not throttled.
+    pub fn on_recovered(&mut self) {
+        self.last_emit = None;
+    }
+
     /// A book update at `stamp.receipt`; `now` is the same clock (used for the throttle and the age
     /// of aggregated books).
     pub fn on_book(
@@ -309,9 +314,10 @@ impl LiquidityRows {
         deep: Option<&AggBooks>,
     ) -> Option<Row> {
         let now = stamp.receipt;
+        // a `now` before the last row (the clock was set back) is an open interval
         if self
             .last_emit
-            .is_some_and(|last| now - last < self.interval)
+            .is_some_and(|last| now >= last && now - last < self.interval)
         {
             return None;
         }

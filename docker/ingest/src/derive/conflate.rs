@@ -23,11 +23,12 @@ impl Conflator {
         }
     }
 
-    /// An update arrived at `now`: true = write now, false = held until [`Self::due`].
+    /// An update arrived at `now`: true = write now, false = held until [`Self::due`]. A `now` before the
+    /// last write (the clock was set back) counts as an open interval, so nothing stalls.
     pub fn offer(&mut self, now: Nanos) -> bool {
         let open = self
             .last_write
-            .is_none_or(|last| now - last >= self.interval);
+            .is_none_or(|last| now < last || now - last >= self.interval);
         if open {
             self.last_write = Some(now);
             self.pending = false;
@@ -41,15 +42,22 @@ impl Conflator {
         }
     }
 
-    /// When the held state should be written, if any.
-    pub fn due(&self) -> Option<Nanos> {
-        self.pending
-            .then(|| self.last_write.map_or(0, |last| last + self.interval))
+    /// When the held state should be written, if any. After a clock step back (`now` before the last
+    /// write) it is due at once.
+    pub fn due(&self, now: Nanos) -> Option<Nanos> {
+        if !self.pending {
+            return None;
+        }
+        match self.last_write {
+            Some(last) if now >= last => Some(last + self.interval),
+            Some(_) => Some(now),
+            None => Some(0),
+        }
     }
 
     /// True once if a held state is due at `now`: write the newest state.
     pub fn take_due(&mut self, now: Nanos) -> bool {
-        match self.due() {
+        match self.due(now) {
             Some(due) if now >= due => {
                 self.pending = false;
                 self.last_write = Some(now);
@@ -61,6 +69,12 @@ impl Conflator {
 
     pub fn is_pending(&self) -> bool {
         self.pending
+    }
+
+    /// The next update is written at once, whatever was written last (the first uncrossed state).
+    pub fn open(&mut self) {
+        self.last_write = None;
+        self.pending = false;
     }
 
     /// Drops a held state (its source is gone).
@@ -135,13 +149,13 @@ mod tests {
         assert!(!c.offer(1010));
         assert!(!c.offer(1020));
         assert_eq!(c.replaced(), 1);
-        assert_eq!(c.due(), Some(1050));
+        assert_eq!(c.due(1020), Some(1050));
         assert!(!c.take_due(1049));
         assert!(c.take_due(1060));
-        assert_eq!(c.due(), None);
+        assert_eq!(c.due(1060), None);
         // the interval restarts from the write at 1060
         assert!(!c.offer(1100));
-        assert_eq!(c.due(), Some(1110));
+        assert_eq!(c.due(1100), Some(1110));
         assert!(c.offer(1111));
     }
 
@@ -150,7 +164,19 @@ mod tests {
         let mut c = Conflator::new(0);
         assert!(c.offer(5));
         assert!(c.offer(5));
-        assert_eq!(c.due(), None);
+        assert_eq!(c.due(5), None);
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_stall_held_states() {
+        let mut c = Conflator::new(50);
+        assert!(c.offer(10_000));
+        assert!(!c.offer(10_010));
+        // the clock is set back a minute: the held state is due now, a new update writes at once
+        assert_eq!(c.due(4_000), Some(4_000));
+        assert!(c.take_due(4_000));
+        assert!(c.offer(3_000));
+        assert!(c.offer(3_000 + 50));
     }
 
     #[test]

@@ -25,10 +25,6 @@ impl<const BID: bool> Side<BID> {
         &self.levels
     }
 
-    pub fn best(&self) -> Option<&Level> {
-        self.levels.last()
-    }
-
     /// Index of `price`, or where it would go.
     #[inline]
     fn locate(&self, price: &Decimal) -> Result<usize, usize> {

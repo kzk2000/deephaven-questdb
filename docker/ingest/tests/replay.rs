@@ -82,7 +82,10 @@ fn run<I: Integrity>(
             continue;
         };
         let book = books.entry(key.clone()).or_insert_with(&mut new_book);
-        let n = n as i64;
+        let n = line
+            .get("recv_ns")
+            .and_then(Value::as_i64)
+            .unwrap_or(n as i64);
         let outcome = if is_snapshot {
             snapshots += 1;
             book.apply_snapshot(&snapshot(&bids, &asks, marks, n))
@@ -273,77 +276,193 @@ fn deribit_prev_change_id_chain_holds_on_real_changes() {
     }
 }
 
-/// The recorded Coinbase book is crossed from its first snapshot (the best bid is above the best ask)
-/// and stays so; only the full recording is large enough to check, so this runs with `INGEST_FIXTURES`.
-#[test]
-fn coinbase_recording_needs_allow_crossed() {
-    let Ok(dir) = std::env::var("INGEST_FIXTURES") else {
-        return;
-    };
-    let path = format!("{dir}/coinbase/frames.jsonl");
-    if !std::path::Path::new(&path).exists() {
-        return;
+type Parsed = (String, bool, Vec<Level>, Vec<Level>, Marks);
+
+fn coinbase_parse(msg: &Value) -> Option<Parsed> {
+    let kind = msg["type"].as_str()?;
+    if kind != "snapshot" && kind != "l2update" {
+        return None;
     }
-    let lines = read(&path);
-    let parse = |msg: &Value| {
-        let kind = msg["type"].as_str()?;
-        if kind != "snapshot" && kind != "l2update" {
-            return None;
-        }
-        let (mut bids, mut asks) = (Vec::new(), Vec::new());
-        if kind == "snapshot" {
-            bids = pairs(&msg["bids"], |l| &l[0], |l| &l[1]);
-            asks = pairs(&msg["asks"], |l| &l[0], |l| &l[1]);
-        } else {
-            for change in msg["changes"].as_array().unwrap() {
-                let level = Level::new(num(&change[1]), num(&change[2]));
-                if change[0] == "buy" {
-                    bids.push(level)
-                } else {
-                    asks.push(level)
-                }
+    let (mut bids, mut asks) = (Vec::new(), Vec::new());
+    if kind == "snapshot" {
+        bids = pairs(&msg["bids"], |l| &l[0], |l| &l[1]);
+        asks = pairs(&msg["asks"], |l| &l[0], |l| &l[1]);
+    } else {
+        for change in msg["changes"].as_array().unwrap() {
+            let level = Level::new(num(&change[1]), num(&change[2]));
+            if change[0] == "buy" {
+                bids.push(level)
+            } else {
+                asks.push(level)
             }
         }
+    }
+    Some((
+        msg["product_id"].as_str().unwrap().to_string(),
+        kind == "snapshot",
+        bids,
+        asks,
+        Marks::default(),
+    ))
+}
+
+fn full_recording(venue: &str) -> Option<Vec<Value>> {
+    let dir = std::env::var("INGEST_FIXTURES").ok()?;
+    let path = format!("{dir}/{venue}/frames.jsonl");
+    std::path::Path::new(&path).exists().then(|| read(&path))
+}
+
+/// Coinbase during cancel-only maintenance (matching paused): the book is crossed from the first snapshot
+/// to the last update. It must give no view, be counted once, and ask for a resubscribe rarely and not in a loop.
+#[test]
+fn coinbase_maintenance_recording_stays_unpublished_without_a_resubscribe_loop() {
+    let Some(lines) = full_recording("coinbase-maintenance") else {
+        return;
+    };
+    let mut books: HashMap<String, Book<NoCheck>> = HashMap::new();
+    let (mut requests, mut views, mut first, mut last) = (0, 0, i64::MAX, 0);
+    for line in &lines {
+        let Some(msg) = frame(line) else { continue };
+        let Some((key, is_snapshot, bids, asks, marks)) = coinbase_parse(&msg) else {
+            continue;
+        };
+        let at = line["recv_ns"].as_i64().unwrap();
+        (first, last) = (first.min(at), last.max(at));
+        let book = books
+            .entry(key)
+            .or_insert_with(|| Book::new(NoCheck, Config::default()));
+        let outcome = if is_snapshot {
+            book.apply_snapshot(&snapshot(&bids, &asks, marks, at))
+        } else {
+            book.apply_delta(&delta(&bids, &asks, marks, at))
+        };
+        if matches!(outcome, Outcome::Resubscribe(_)) {
+            requests += 1;
+        }
+        // the harness is the transport: it answers a request by waiting for the next snapshot
+        views += usize::from(book.view().is_some());
+    }
+    let seconds = (last - first) / 1_000_000_000;
+    assert_eq!(views, 0, "a crossed book must never be published");
+    assert!(
+        books
+            .values()
+            .all(|b| b.crossed_episodes() == 1 && b.state() != State::Live)
+    );
+    assert!(requests >= 1, "no request in {seconds} s of crossed book");
+    assert!(
+        requests as i64 <= 2 * (seconds / 60 + 1),
+        "{requests} requests in {seconds} s"
+    );
+    eprintln!("coinbase-maintenance: {requests} resubscribe requests in {seconds} s, 0 views");
+}
+
+/// Share of the snapshot's levels that the rebuilt book has with the same size, per side, at each
+/// resubscribe (a snapshot of a book that already had one). `strip_deletes` drops the size-0 levels
+/// of every delta before the book sees them: the mutation that this proof must notice.
+fn resubscribe_shares<I: Integrity>(
+    lines: &[Value],
+    mut new_book: impl FnMut() -> Book<I>,
+    mut parse: impl FnMut(&Value) -> Option<Parsed>,
+    strip_deletes: bool,
+) -> Vec<(String, f64)> {
+    let mut books: HashMap<String, Book<I>> = HashMap::new();
+    let mut shares = Vec::new();
+    for line in lines {
+        let Some(msg) = frame(line) else { continue };
+        let Some((key, is_snapshot, mut bids, mut asks, marks)) = parse(&msg) else {
+            continue;
+        };
+        let at = line["recv_ns"].as_i64().unwrap();
+        let book = books.entry(key.clone()).or_insert_with(&mut new_book);
+        if is_snapshot {
+            if book.state() != State::WaitingSnapshot && book.last_change().is_some() {
+                let ours = book.inspect();
+                let share = |theirs: &[Level], ours: Vec<&Level>| {
+                    let live: Vec<_> = theirs.iter().filter(|l| !l.size.is_zero()).collect();
+                    let same = live
+                        .iter()
+                        .filter(|t| ours.iter().any(|o| o.price == t.price && o.size == t.size))
+                        .count();
+                    same as f64 / live.len().max(ours.len()) as f64
+                };
+                let bid = share(&bids, ours.bids_best_first().collect());
+                let ask = share(&asks, ours.asks_best_first().collect());
+                shares.push((format!("{key} bids"), bid));
+                shares.push((format!("{key} asks"), ask));
+            }
+            book.apply_snapshot(&snapshot(&bids, &asks, marks, at));
+        } else {
+            if strip_deletes {
+                bids.retain(|l| !l.size.is_zero());
+                asks.retain(|l| !l.size.is_zero());
+            }
+            book.apply_delta(&delta(&bids, &asks, marks, at));
+        }
+    }
+    shares
+}
+
+fn assert_share_proof(
+    name: &str,
+    shares: Vec<(String, f64)>,
+    strip: Vec<(String, f64)>,
+    floor: f64,
+) {
+    assert!(shares.len() >= 4, "{name}: {} comparisons", shares.len());
+    let worst = shares.iter().map(|s| s.1).fold(1.0, f64::min);
+    let worst_broken = strip.iter().map(|s| s.1).fold(1.0, f64::min);
+    eprintln!(
+        "{name}: rebuilt book vs resubscribe snapshot, worst share {worst:.4} (without deletes {worst_broken:.4})"
+    );
+    for (what, share) in &shares {
+        assert!(*share >= floor, "{name} {what}: {share:.4} < {floor}");
+    }
+    assert!(
+        worst_broken < floor,
+        "{name}: losing deletes is not noticed ({worst_broken:.4})"
+    );
+}
+
+#[test]
+fn coinbase_rebuilt_book_matches_the_snapshot_after_a_resubscribe() {
+    let Some(lines) = full_recording("coinbase") else {
+        return;
+    };
+    let new = || Book::new(NoCheck, Config::default());
+    let shares = resubscribe_shares(&lines, new, coinbase_parse, false);
+    let broken = resubscribe_shares(&lines, new, coinbase_parse, true);
+    assert_share_proof("coinbase", shares, broken, 0.995);
+}
+
+#[test]
+fn deribit_rebuilt_book_matches_the_snapshot_after_a_resubscribe() {
+    let Some(lines) = full_recording("deribit") else {
+        return;
+    };
+    let parse = |msg: &Value| -> Option<Parsed> {
+        let params = msg.get("params")?;
+        if !params["channel"].as_str()?.starts_with("book.") {
+            return None;
+        }
+        let data = &params["data"];
+        let side = |v: &Value| pairs(v, |l| &l[1], |l| &l[2]);
+        let marks = Marks {
+            seq: Some(data["change_id"].as_u64().unwrap()),
+            prev_seq: data["prev_change_id"].as_u64(),
+            checksum: None,
+        };
         Some((
-            msg["product_id"].as_str().unwrap().to_string(),
-            kind == "snapshot",
-            bids,
-            asks,
-            Marks::default(),
+            data["instrument_name"].as_str().unwrap().to_string(),
+            data["type"] == "snapshot",
+            side(&data["bids"]),
+            side(&data["asks"]),
+            marks,
         ))
     };
-    let (snapshots, applied, books) = run(
-        &lines,
-        || {
-            Book::new(
-                NoCheck,
-                Config {
-                    allow_crossed: true,
-                    ..Config::default()
-                },
-            )
-        },
-        parse,
-    );
-    assert!(snapshots >= 2 && applied > 1000);
-    let crossed = books.values().filter(|b| {
-        let v = b.view().unwrap();
-        v.best_bid().unwrap().price >= v.best_ask().unwrap().price
-    });
-    assert!(
-        crossed.count() > 0,
-        "the recording is expected to be crossed"
-    );
-    // and the default config rejects it at the first snapshot
-    let mut strict = Book::new(NoCheck, Config::default());
-    let first = lines
-        .iter()
-        .filter_map(frame)
-        .find(|m| m["type"] == "snapshot")
-        .unwrap();
-    let (_, _, bids, asks, marks) = parse(&first).unwrap();
-    assert!(matches!(
-        strict.apply_snapshot(&snapshot(&bids, &asks, marks, 1)),
-        Outcome::Resubscribe(_)
-    ));
+    // the venue's own rule is off here: the proof is that the levels agree, not the ids
+    let new = || Book::new(NoCheck, Config::default());
+    let shares = resubscribe_shares(&lines, new, parse, false);
+    let broken = resubscribe_shares(&lines, new, parse, true);
+    assert_share_proof("deribit", shares, broken, 0.99);
 }

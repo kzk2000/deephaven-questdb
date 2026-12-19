@@ -68,8 +68,8 @@ impl BboRows {
     }
 
     /// When a held quote is to be written.
-    pub fn due(&self) -> Option<Nanos> {
-        self.conflator.due()
+    pub fn due(&self, now: Nanos) -> Option<Nanos> {
+        self.conflator.due(now)
     }
 
     /// Writes the held quote if it is due at `now`.

@@ -125,24 +125,41 @@ impl<I: Integrity> Pipeline<I> {
         }
     }
 
-    /// The earliest time a held row must be written; wait until then and call [`Self::poll`].
-    pub fn next_due(&self) -> Option<Nanos> {
-        let a = self.orderbook.as_ref().and_then(OrderbookRows::due);
-        let b = self.bbo.as_ref().and_then(BboRows::due);
-        match (a, b) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+    /// The earliest time something must happen (a held row, a crossed book to re-check); wait until
+    /// then and call [`Self::poll`]. `now` is the same clock as the stamps: after a step back everything
+    /// is due at once.
+    pub fn next_due(&self, now: Nanos) -> Option<Nanos> {
+        [
+            self.orderbook.as_ref().and_then(|o| o.due(now)),
+            self.bbo.as_ref().and_then(|b| b.due(now)),
+            self.book.due(now),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
-    /// Writes held rows that are due at `now`.
-    pub fn poll(&mut self, now: Nanos, out: &mut Vec<Row>) {
+    /// Writes held rows that are due at `now`. `Some(reason)`: the book became invalid (a crossed book
+    /// that stayed crossed), resubscribe this symbol.
+    pub fn poll(&mut self, now: Nanos, out: &mut Vec<Row>) -> Option<Reason> {
+        if let Outcome::Resubscribe(reason) = self.book.poll(now) {
+            return Some(reason);
+        }
         if let Some(orderbook) = &mut self.orderbook {
             let view = self.book.view();
             out.extend(orderbook.poll(now, view.as_ref()));
         }
         if let Some(bbo) = &mut self.bbo {
             out.extend(bbo.poll(now));
+        }
+        None
+    }
+
+    /// The adapter could not parse a level: invalidate the book (never skip the level).
+    pub fn unparsable(&mut self) -> Reason {
+        match self.book.reject_unparsable() {
+            Outcome::Resubscribe(reason) => reason,
+            _ => Reason::Unparsable,
         }
     }
 
@@ -167,6 +184,15 @@ impl<I: Integrity> Pipeline<I> {
         };
         // A delta that changed nothing (a heartbeat) is not a new state. Every snapshot is one except
         // the repeat of the book as it was before a reconnect (`snapshot == Some(true)`).
+        if self.book.take_recovered() {
+            if let Some(orderbook) = &mut self.orderbook {
+                orderbook.on_recovered();
+            }
+            if let Some(liquidity) = &mut self.liquidity {
+                liquidity.on_recovered();
+            }
+        }
+        // no view while crossed or invalid: nothing is published
         let view = self.book.view()?;
         if let Some(orderbook) = &mut self.orderbook
             && (changed || snapshot.is_some())

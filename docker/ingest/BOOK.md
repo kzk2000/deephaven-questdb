@@ -65,13 +65,25 @@ are 10-20 MB.
 `kraken_checksum` is venue protocol living in `book::rules`; it only needs `BookView` and `Decimal::digits`, so it
 moves to `venues/kraken` unchanged.
 
-Crossed books: only OKX documents one ("Best ask price may be lower than the best bid price during the pre-open
-period"), so OKX needs `allow_crossed`. No other venue documents a crossed state. The recorded Coinbase book was crossed
-from its first snapshot on (see the report), so Coinbase needs `allow_crossed` too until that is explained.
+Crossed books are a real state of any venue whose matching is paused (Coinbase during cancel-only maintenance:
+the recorded book was crossed from the first snapshot to the last update; OKX pre-open). A resubscribe does not end
+it, so for every venue: while crossed the book keeps applying updates but is `State::Crossed`, gives no `view()`
+(no orderbooks or liquidity row), and the episode is counted (`crossed_episodes`). Only after
+`crossed_resubscribe_after` (default 10 s) it asks for a resubscribe, and not again until it was uncrossed or
+`crossed_resubscribe_every` (60 s) passed. The first uncrossed state is published at once (`take_recovered`:
+conflation and the liquidity throttle are opened). `Book::due(now)` / `Pipeline::next_due(now)` report the next
+check; `poll(now)` makes the request.
+
+Decimal range: `i128` packed (36 digits, 36 decimals), see `decimal.rs`. **An adapter must invalidate the book
+when it cannot parse a level and never skip the level**: call `Pipeline::unparsable()` (`Book::reject_unparsable()`),
+which counts the reason `unparsable`, publishes nothing and asks for a resubscribe.
+
+Clock steps: `Conflator`, the liquidity interval and the crossed timers treat a `now` before the last write as an
+open interval; `due(now)` is then `now`. After a step back the event loop should `poll` every pipeline once.
 
 ## Differences from the Python code
 
-* An invalid book publishes nothing and asks for a resubscribe of that symbol (Python kept publishing).
+* An invalid book publishes nothing and asks for a resubscribe of that symbol (Python kept publishing); a crossed one publishes nothing and asks only after 10 s.
 * A delta that changes nothing (heartbeat) publishes no orderbook row; Python wrote a row per message.
 * After a reconnect, the first book is published only if its top levels differ from the last published (hash of
   the converted levels); a held conflated state of a book that is no longer live is dropped, Python wrote the stale object.

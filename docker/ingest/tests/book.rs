@@ -206,28 +206,93 @@ fn increasing_seq_ignores_old_updates() {
     ));
 }
 
-#[test]
-fn crossed_book_is_invalid_unless_allowed() {
-    let bids = levels(&[("102", "1")]);
-    let asks = levels(&[("101", "1")]);
-    let mut book = plain();
-    assert_eq!(
-        book.apply_snapshot(&snapshot(&bids, &asks, Marks::default(), 1)),
-        Outcome::Resubscribe(Reason::Crossed)
-    );
-    assert!(book.view().is_none());
+const SEC: i64 = 1_000_000_000;
 
-    let mut tolerant = Book::new(
-        NoCheck,
-        Config {
-            allow_crossed: true,
-            ..Config::default()
-        },
-    );
+#[test]
+fn a_crossed_book_keeps_updating_but_shows_no_view_and_is_counted() {
+    let mut book = plain();
+    let bids = levels(&[("102", "1"), ("100", "1")]);
+    let asks = levels(&[("101", "1"), ("103", "1")]);
     assert!(matches!(
-        tolerant.apply_snapshot(&snapshot(&bids, &asks, Marks::default(), 1)),
+        book.apply_snapshot(&snapshot(&bids, &asks, Marks::default(), SEC)),
         Outcome::Applied { .. }
     ));
+    assert_eq!(book.state(), State::Crossed);
+    assert!(book.view().is_none());
+    assert_eq!(book.crossed_episodes(), 1);
+    // updates are applied meanwhile: the ask moves up, the book uncrosses, the first state is flagged
+    let up = levels(&[("101", "0"), ("104", "1")]);
+    assert!(matches!(
+        book.apply_delta(&delta(&[], &up, Marks::default(), 2 * SEC)),
+        Outcome::Applied { .. }
+    ));
+    assert_eq!(book.state(), State::Live);
+    assert!(book.view().is_some());
+    assert!(book.take_recovered());
+    assert!(!book.take_recovered());
+}
+
+#[test]
+fn a_book_crossed_for_too_long_asks_for_one_resubscribe_then_waits() {
+    let mut book = plain();
+    let bids = levels(&[("102", "1")]);
+    let asks = levels(&[("101", "1")]);
+    let at = |n: i64| n * SEC;
+    book.apply_snapshot(&snapshot(&bids, &asks, Marks::default(), at(100)));
+    assert_eq!(book.due(at(100)), Some(at(110)));
+    assert_eq!(book.poll(at(109)), Outcome::Ignored);
+    // 10 s: the request
+    assert_eq!(book.poll(at(110)), Outcome::Resubscribe(Reason::Crossed));
+    assert_eq!(book.count(Reason::Crossed), 1);
+    // the fresh snapshot is still crossed: no new request for 60 s
+    assert!(matches!(
+        book.apply_snapshot(&snapshot(&bids, &asks, Marks::default(), at(111))),
+        Outcome::Applied { .. }
+    ));
+    assert_eq!(book.state(), State::Crossed);
+    assert_eq!(book.due(at(111)), Some(at(170)));
+    assert_eq!(book.poll(at(169)), Outcome::Ignored);
+    assert_eq!(book.poll(at(170)), Outcome::Resubscribe(Reason::Crossed));
+    assert_eq!(book.count(Reason::Crossed), 2);
+    // uncrossed: the episode is over and the next one starts its own 10 s
+    let fixed = levels(&[("101", "0"), ("105", "1")]);
+    book.apply_snapshot(&snapshot(
+        &bids,
+        &levels(&[("105", "1")]),
+        Marks::default(),
+        at(171),
+    ));
+    let _ = fixed;
+    assert_eq!(book.state(), State::Live);
+    assert!(book.take_recovered());
+    book.apply_snapshot(&snapshot(&bids, &asks, Marks::default(), at(200)));
+    assert_eq!(book.crossed_episodes(), 2);
+    assert_eq!(book.poll(at(205)), Outcome::Ignored);
+    assert_eq!(book.poll(at(210)), Outcome::Resubscribe(Reason::Crossed));
+}
+
+#[test]
+fn crossed_timing_survives_a_clock_set_back() {
+    let mut book = plain();
+    let bids = levels(&[("102", "1")]);
+    let asks = levels(&[("101", "1")]);
+    book.apply_snapshot(&snapshot(&bids, &asks, Marks::default(), 1_000 * SEC));
+    // the clock is set back 15 minutes: no immediate request, the measurement restarts
+    assert_eq!(book.poll(100 * SEC), Outcome::Ignored);
+    assert_eq!(book.poll(105 * SEC), Outcome::Ignored);
+    assert_eq!(book.poll(110 * SEC), Outcome::Resubscribe(Reason::Crossed));
+}
+
+#[test]
+fn an_unparsable_level_invalidates_with_its_own_reason() {
+    let mut book = live_book();
+    assert_eq!(
+        book.reject_unparsable(),
+        Outcome::Resubscribe(Reason::Unparsable)
+    );
+    assert_eq!(book.count(Reason::Unparsable), 1);
+    assert!(book.view().is_none());
+    assert_eq!(book.state(), State::Invalid(Reason::Unparsable));
 }
 
 #[test]
@@ -240,6 +305,8 @@ fn crossing_is_judged_after_the_whole_message() {
         book.apply_delta(&delta(&bids, &asks, Marks::default(), 2)),
         Outcome::Applied { .. }
     ));
+    assert_eq!(book.crossed_episodes(), 0);
+    assert_eq!(book.state(), State::Live);
 }
 
 #[test]

@@ -1,6 +1,11 @@
 //! What a venue adapter emits. Adapters parse and follow their protocol, nothing else: no clock, no
 //! books, no QuestDB. Sizes are as the venue reports them (its `size_unit`); `derive` converts.
 //!
+//! A level the adapter cannot parse (`Decimal::parse` fails, e.g. out of range) must never be skipped: on a
+//! venue without sequence or checksum the book would be silently wrong. The adapter calls
+//! `Pipeline::unparsable` (`Book::reject_unparsable`) instead, publishes nothing and resubscribes; the
+//! reason `unparsable` is counted.
+//!
 //! Book events borrow their levels, so an adapter parses into a reused scratch `Vec<Level>` and the
 //! steady state allocates nothing per message.
 
