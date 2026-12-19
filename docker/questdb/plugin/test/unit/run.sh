@@ -7,7 +7,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 OUT=$(mktemp -d)
 trap 'rm -rf "$OUT"' EXIT
 # shellcheck disable=SC2046  # find output: source paths without spaces
-javac --system "$QDB" -nowarn -d "$OUT" $(find "$HERE/../../src/main/java" -name '*.java') "$HERE/GuardsCheck.java" "$HERE/NullRecordCheck.java"
+javac --system "$QDB" -nowarn -d "$OUT" $(find "$HERE/../../src/main/java" -name '*.java') "$HERE/GuardsCheck.java" "$HERE/NullRecordCheck.java" "$HERE/GrantsCheck.java"
 java -cp "$OUT" qdb.pubsub.GuardsCheck
-# needs QuestDB classes at run time: the runtime's own java
 "$QDB/bin/java" -cp "$OUT" qdb.pubsub.NullRecordCheck
+"$QDB/bin/java" -cp "$OUT" qdb.acl.GrantsCheck
