@@ -38,16 +38,14 @@
 //!      no configured N is counted as malformed and not used. A side without levels does not classify and is skipped.
 //!      The classified book goes to `ctx.aggregated` (native sizes).
 //! * **A liquidity row is computed when the raw book is applied**, from whatever aggregated books the pipeline holds
-//!   then. The three books of a push arrive within about 0.3 ms of each other, the raw one first in all 12 pushes of
-//!   the recording, so a row would use the aggregated books of the PREVIOUS push (about 18 s old) for everything
-//!   beyond the raw book's 20 levels: measured against the stored rows (`tests/venue_hyperliquid.rs`,
-//!   `dump_liquidity_for_the_stored_row_comparison`) 10 of 10 rows differed, with the raw book applied after the two
-//!   aggregated ones only 2 of 10 (50 bp and 100 bp depth). So with liquidity configured the adapter **holds the raw
-//!   snapshot until the aggregated books of the same `time` have arrived** (they may arrive before it, too), and
-//!   releases it on the last of them (live run: up to 144 ms later than the raw book). A push whose aggregated books do
-//!   not come is released by the first `tick` (about every second) at least `HOLD_NS` after its receipt, so a book
-//!   is delayed by at most about `HOLD_NS` plus one tick period (up to about 1.2 s); `resubscribe` and `closed` drop a held book
-//!   (the pipeline was reset). Without liquidity the raw book goes out at once.
+//!   then. The three books of a push arrive within about 0.3 ms of each other (up to 150 ms in a live run), the raw
+//!   one first in all 12 pushes of the recording, so a row would use the aggregated books of the PREVIOUS push (about
+//!   18 s old) for everything beyond the raw book's 20 levels: measured against the stored rows
+//!   (`tests/venue_hyperliquid.rs`, `dump_liquidity_for_the_stored_row_comparison`) 10 of 10 rows differed, with the raw
+//!   book applied after the two aggregated ones only 2 of 10 (50 bp and 100 bp depth). The orderbook row must not
+//!   wait, so the adapter passes everything on at once, the aggregated books with the venue time of their push, and
+//!   `tune` tells the pipeline how many aggregated books to wait for (`books.aggregated_sig_figs`) and for how long
+//!   (`WAIT_NS`): only the LIQUIDITY row waits (`Pipeline::snapshot`).
 //! * **Ping** `{"method":"ping"}` every `ping_interval_s`, answer `{"channel":"pong"}` (recording; docs are silent).
 //!   A pong is not data and does not call `alive`. There is no heartbeat.
 //! * **Errors** `{"channel":"error","data":"<text>"}` (probe): `Error parsing JSON into valid websocket request: ..`
@@ -62,8 +60,10 @@
 mod wire;
 
 use super::{Adapter, Connection, Ctx, Natives, Stream, Streams, Venue};
+use crate::config::BookFacts;
 use crate::decimal::Decimal;
 use crate::derive::liquidity::Pair;
+use crate::derive::pipeline::PipelineConfig;
 use crate::events::{BookSnapshot, Level, Marks, QuoteEvent, Stamp, TradeEvent};
 use crate::instrument::{Instrument, InstrumentId};
 use crate::rows::{Nanos, Side};
@@ -71,13 +71,12 @@ use compact_str::format_compact;
 use serde::Deserialize;
 use serde::de::{Deserializer, SeqAccess, Visitor};
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::fmt;
 use wire::{Answer, BookHead, Envelope, RawBbo, RawTrade};
 
-/// A held raw book is released at the first tick at least this long after its receipt (ticks come about every
-/// second: the delay is at most this plus one tick), whether or not the aggregated books came.
-const HOLD_NS: Nanos = 200_000_000;
+/// The longest a liquidity row waits for the aggregated books of its push (a protocol timing: the pushes are at least
+/// 0.5 s apart, the aggregated books follow within 150 ms in the recordings).
+const WAIT_NS: Nanos = 200_000_000;
 
 pub struct Hyperliquid;
 
@@ -94,6 +93,17 @@ impl Adapter for Hyperliquid {
 
     fn endpoint(&self, _: Stream, _: &Instrument) -> &'static str {
         "public"
+    }
+
+    fn tune(&self, mut config: PipelineConfig, facts: &BookFacts) -> PipelineConfig {
+        if config.liquidity.is_some() {
+            let mut figures = facts.aggregated_sig_figs.clone();
+            figures.sort_unstable();
+            figures.dedup();
+            config.aggregated_expected = u8::try_from(figures.len()).unwrap_or(u8::MAX);
+            config.aggregated_wait = WAIT_NS;
+        }
+        config
     }
 
     fn connect(&self, c: &Connection) -> Result<Box<dyn Venue>, String> {
@@ -113,15 +123,7 @@ impl Adapter for Hyperliquid {
                 "HYPERLIQUID: books.aggregated_sig_figs {bad} is not accepted by l2Book (nSigFigs 2 to 5)"
             ));
         }
-        let slots = c
-            .members
-            .iter()
-            .filter(|m| m.streams.has(Stream::Books) && m.pipeline.liquidity.is_some())
-            .filter(|_| !sigs.is_empty())
-            .map(|m| (m.id, Slot::new(sigs.len())))
-            .collect();
         Ok(Box::new(Session {
-            slots,
             natives: Natives::new(&c.members),
             ascending: {
                 let mut a = sigs.clone();
@@ -137,50 +139,7 @@ impl Adapter for Hyperliquid {
     }
 }
 
-/// What one instrument with aggregated books keeps between frames.
-struct Slot {
-    /// `time` of the last aggregated book per configured figure (same order as `Session::sigs`).
-    seen: Vec<Option<i64>>,
-    /// A raw book waiting for the aggregated books of its push: `(time, receipt)`, levels in `bids` / `asks`.
-    held: Option<(i64, Nanos)>,
-    bids: Vec<Level>,
-    asks: Vec<Level>,
-}
-
-impl Slot {
-    fn new(figures: usize) -> Self {
-        Self {
-            seen: vec![None; figures],
-            held: None,
-            bids: Vec::with_capacity(32),
-            asks: Vec::with_capacity(32),
-        }
-    }
-
-    fn complete(&self, time: i64) -> bool {
-        self.seen.iter().all(|t| *t == Some(time))
-    }
-
-    /// Hands the held book to the context.
-    fn release(&mut self, id: InstrumentId, ctx: &mut dyn Ctx) {
-        if let Some((time, receipt)) = self.held.take() {
-            ctx.snapshot(&BookSnapshot {
-                instrument: id,
-                stamp: Stamp {
-                    exchange: millis(time),
-                    receipt,
-                },
-                bids: &self.bids,
-                asks: &self.asks,
-                marks: Marks::default(),
-            });
-        }
-    }
-}
-
 struct Session {
-    /// Instruments whose raw book waits for the aggregated ones.
-    slots: HashMap<InstrumentId, Slot>,
     natives: Natives,
     /// `books.aggregated_sig_figs` as configured (the order they are subscribed in).
     sigs: Vec<u8>,
@@ -258,29 +217,8 @@ impl Venue for Session {
         ctx.send(r#"{"method":"ping"}"#.to_string());
     }
 
-    fn tick(&mut self, now: Nanos, ctx: &mut dyn Ctx) {
-        for (&id, slot) in &mut self.slots {
-            if slot
-                .held
-                .is_some_and(|(_, receipt)| now - receipt >= HOLD_NS)
-            {
-                slot.release(id, ctx);
-            }
-        }
-    }
-
-    fn closed(&mut self) {
-        for slot in self.slots.values_mut() {
-            slot.held = None;
-            slot.seen.fill(None);
-        }
-    }
-
     /// The raw book only: a new snapshot is the next push. The aggregated books stay subscribed.
     fn resubscribe(&mut self, instrument: InstrumentId, ctx: &mut dyn Ctx) {
-        if let Some(slot) = self.slots.get_mut(&instrument) {
-            slot.held = None; // the pipeline was reset: a held book must not bring the old state back
-        }
         let Some(m) = self.natives.of(instrument) else {
             return;
         };
@@ -429,15 +367,6 @@ impl Session {
         }
         if has_spread {
             self.aggregated(id, time, receipt, ctx);
-        } else if let (Some(slot), Some(time)) = (self.slots.get_mut(&id), time) {
-            // an earlier held book of this instrument goes out first
-            slot.release(id, ctx);
-            std::mem::swap(&mut slot.bids, &mut self.bids);
-            std::mem::swap(&mut slot.asks, &mut self.asks);
-            slot.held = Some((time, receipt));
-            if slot.complete(time) {
-                slot.release(id, ctx);
-            }
         } else {
             ctx.snapshot(&BookSnapshot {
                 instrument: id,
@@ -486,17 +415,11 @@ impl Session {
         };
         pairs(&self.bids, &mut self.bid_pairs);
         pairs(&self.asks, &mut self.ask_pairs);
-        ctx.aggregated(id, sig, &self.bid_pairs, &self.ask_pairs, receipt);
-        if let (Some(slot), Some(time), Some(i)) = (
-            self.slots.get_mut(&id),
-            time,
-            self.sigs.iter().position(|&n| n == sig),
-        ) {
-            slot.seen[i] = Some(time);
-            if slot.held.is_some_and(|(t, _)| t == time) && slot.complete(time) {
-                slot.release(id, ctx);
-            }
-        }
+        let stamp = Stamp {
+            exchange: time.and_then(millis),
+            receipt,
+        };
+        ctx.aggregated(id, sig, &self.bid_pairs, &self.ask_pairs, stamp);
     }
 
     fn answer(&mut self, data: &str, ctx: &mut dyn Ctx) {

@@ -26,10 +26,13 @@ fn connection() -> Connection {
         ..BookFacts::default()
     };
     for m in &mut c.members {
-        m.pipeline = PipelineConfig {
-            liquidity: Some(1_000_000_000),
-            ..PipelineConfig::default()
-        };
+        m.pipeline = HYPERLIQUID.tune(
+            PipelineConfig {
+                liquidity: Some(1_000_000_000),
+                ..PipelineConfig::default()
+            },
+            &c.book_facts,
+        );
     }
     c
 }
@@ -191,9 +194,6 @@ fn counts_equal_the_raw_frames_and_the_book_follows_the_snapshots() {
             apply(&mut book, id, &replay.rec.events[seen..], name);
             seen = replay.rec.events.len();
         }
-        // a raw book whose aggregated books did not come (the last push of a cut recording) leaves at the next tick
-        replay.tick(frames.last().unwrap().0 + 2_000_000_000);
-        apply(&mut book, id, &replay.rec.events[seen..], name);
         let rec = &replay.rec;
         let want = expected(&frames);
         let count = |sig: u8| {
@@ -440,8 +440,6 @@ fn feed(frames: &[&str]) -> Vec<Recorded> {
     for f in frames {
         replay.text(f, 1);
     }
-    // a held raw book leaves at the first tick after `HOLD_NS`
-    replay.tick(1_000_000_000);
     replay.rec.events.split_off(before)
 }
 
@@ -535,10 +533,10 @@ fn malformed_truncated_and_unparsable_frames_do_not_panic() {
         matches!(ev[..], [Recorded::Trade { .. }, Recorded::Malformed(_)]),
         "{ev:?}"
     );
-    // a snapshot counts as alive at once (also an empty one); it is held for its aggregated books and leaves at the tick
+    // a snapshot counts as alive at once (also an empty one)
     let ev = feed(&[&book.replace(r#"[{"px":"100.5","sz":"2.0","n":2}]"#, "[]")]);
     assert!(
-        matches!(&ev[..], [Recorded::Alive, Recorded::Snapshot { asks, .. }] if asks.is_empty()),
+        matches!(&ev[..], [Recorded::Snapshot { asks, .. }, Recorded::Alive] if asks.is_empty()),
         "{ev:?}"
     );
     // aggregated: a book that fits none of the configured figures, and one with an empty side, are not used
@@ -616,7 +614,7 @@ struct PipeCtx {
     delayed: Option<(
         Vec<ingest::derive::liquidity::Pair>,
         Vec<ingest::derive::liquidity::Pair>,
-        i64,
+        ingest::events::Stamp,
     )>,
 }
 
@@ -634,26 +632,16 @@ impl ingest::venues::Ctx for PipeCtx {
         sig_figs: u8,
         bids: &[ingest::derive::liquidity::Pair],
         asks: &[ingest::derive::liquidity::Pair],
-        receipt: i64,
+        stamp: ingest::events::Stamp,
     ) {
-        let stamp = ingest::events::Stamp {
-            exchange: None,
-            receipt,
-        };
         if self.lag == Some(sig_figs) {
-            if let Some((b, a, r)) = self
-                .delayed
-                .replace((bids.to_vec(), asks.to_vec(), receipt))
-            {
-                let old = ingest::events::Stamp {
-                    exchange: None,
-                    receipt: r,
-                };
-                self.pipe.aggregated(sig_figs, &b, &a, old);
+            if let Some((b, a, r)) = self.delayed.replace((bids.to_vec(), asks.to_vec(), stamp)) {
+                self.pipe.aggregated(sig_figs, &b, &a, r, &mut self.rows);
             }
             return;
         }
-        self.pipe.aggregated(sig_figs, bids, asks, stamp);
+        self.pipe
+            .aggregated(sig_figs, bids, asks, stamp, &mut self.rows);
     }
     fn unparsable(&mut self, _: ingest::instrument::InstrumentId) {}
     fn malformed(&mut self, _: &str) {}
@@ -746,82 +734,65 @@ fn dump_liquidity_for_the_stored_row_comparison() {
     }
 }
 
-/// With liquidity the raw book of a push leaves only when both aggregated books of that push are in, whichever
-/// order they arrive in; the row of the pipeline then uses all three.
+/// The orderbook row never waits for the aggregated books: the snapshot reaches the context before them.
 #[test]
-fn the_raw_book_waits_for_the_aggregated_books_of_its_push() {
+fn the_raw_book_is_passed_on_at_once_and_the_aggregated_books_carry_the_venue_time() {
     let (_, frames) = recordings().remove(0);
-    let first_push: Vec<&str> = frames
+    let push: Vec<&(i64, String)> = frames
         .iter()
-        .map(|(_, t)| t.as_str())
-        .filter(|t| t.contains(r#""channel":"l2Book""#))
+        .filter(|(_, t)| t.contains(r#""channel":"l2Book""#))
         .take(3)
         .collect();
-    let kinds = |ev: &[Recorded]| -> Vec<&'static str> {
-        ev.iter()
-            .filter_map(|e| match e {
-                Recorded::Snapshot { .. } => Some("raw"),
-                Recorded::Aggregated { .. } => Some("agg"),
-                _ => None,
-            })
-            .collect()
-    };
-    let play = |order: [usize; 3]| {
-        let mut replay = Replay::open(&HYPERLIQUID, &connection()).unwrap();
-        let before = replay.rec.events.len();
-        let mut seen = Vec::new();
-        for i in order {
-            replay.text(first_push[i], 5);
-            seen.push(kinds(&replay.rec.events[before..]).len());
-        }
-        (kinds(&replay.rec.events[before..]), seen)
-    };
-    // raw first: nothing but the aggregated books until the second of them, then the raw one
-    let (k, _) = play([0, 1, 2]);
-    assert_eq!(k, ["agg", "agg", "raw"]);
-    // an aggregated one first, the raw book third, the last aggregated one releases it
-    let (k, _) = play([1, 0, 2]);
-    assert_eq!(k, ["agg", "agg", "raw"]);
-    // both aggregated books first: the raw book goes out at once
-    let (k, seen) = play([1, 2, 0]);
-    assert_eq!(k, ["agg", "agg", "raw"]);
-    assert_eq!(seen, [1, 2, 3]);
-    // a raw book alone waits for the tick, once HOLD_NS has passed since its receipt
     let mut replay = Replay::open(&HYPERLIQUID, &connection()).unwrap();
-    replay.text(first_push[0], 1_000_000_000);
-    replay.tick(1_100_000_000);
-    assert_eq!(replay.rec.snapshots(), 0);
-    replay.tick(1_300_000_000);
-    assert_eq!(replay.rec.snapshots(), 1);
-    replay.tick(9_000_000_000);
-    assert_eq!(replay.rec.snapshots(), 1, "released once");
-    // the next push releases a book still held
-    let mut replay = Replay::open(&HYPERLIQUID, &connection()).unwrap();
-    replay.text(first_push[0], 5);
-    replay.text(
-        first_push[0]
-            .replace("1797709371916", "1797709381916")
-            .as_str(),
-        6,
-    );
-    assert_eq!(replay.rec.snapshots(), 1);
-    // resubscribe and a closed socket drop a held book: it must not bring the old state back
-    let id = connection().members[0].id;
-    let mut replay = Replay::open(&HYPERLIQUID, &connection()).unwrap();
-    replay.text(first_push[0], 5);
-    replay.resubscribe(id);
-    replay.tick(9_000_000_000);
-    assert_eq!(replay.rec.snapshots(), 0);
-    replay.text(first_push[0], 5);
-    replay.venue.closed();
-    replay.tick(9_000_000_000);
-    assert_eq!(replay.rec.snapshots(), 0);
-    // without liquidity (no aggregated subscriptions) the raw book leaves at once
-    let mut c = connection();
-    for m in &mut c.members {
-        m.pipeline.liquidity = None;
+    let before = replay.rec.events.len();
+    replay.text(&push[0].1, push[0].0);
+    assert_eq!(replay.rec.snapshots(), 1, "no wait in the adapter");
+    replay.text(&push[1].1, push[1].0);
+    replay.text(&push[2].1, push[2].0);
+    let stamps: Vec<_> = replay.rec.events[before..]
+        .iter()
+        .filter_map(|e| match e {
+            Recorded::Aggregated { stamp, .. } => Some(*stamp),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stamps.len(), 2);
+    for (stamp, (recv, _)) in stamps.iter().zip(&push[1..]) {
+        assert_eq!(stamp.exchange, Some(1_797_709_371_916_000_000));
+        assert_eq!(stamp.receipt, *recv);
     }
-    let mut replay = Replay::open(&HYPERLIQUID, &c).unwrap();
-    replay.text(first_push[0], 5);
-    assert_eq!(replay.rec.snapshots(), 1);
+}
+
+/// `tune` asks the pipeline to wait for as many aggregated books as the exchange file lists (distinct), only with
+/// liquidity; nothing else changes.
+#[test]
+fn tune_sets_the_number_of_aggregated_books_to_wait_for() {
+    let facts = |figures: Vec<u8>| BookFacts {
+        aggregated_sig_figs: figures,
+        ..BookFacts::default()
+    };
+    let with = PipelineConfig {
+        liquidity: Some(1),
+        ..PipelineConfig::default()
+    };
+    let tuned = HYPERLIQUID.tune(with.clone(), &facts(vec![4, 3]));
+    assert_eq!(
+        (tuned.aggregated_expected, tuned.aggregated_wait),
+        (2, 200_000_000)
+    );
+    assert_eq!(
+        HYPERLIQUID
+            .tune(with.clone(), &facts(vec![4, 4]))
+            .aggregated_expected,
+        1
+    );
+    assert_eq!(
+        HYPERLIQUID.tune(with, &facts(vec![])).aggregated_expected,
+        0
+    );
+    let without = HYPERLIQUID.tune(PipelineConfig::default(), &facts(vec![4, 3]));
+    assert_eq!(
+        without.aggregated_expected, 0,
+        "no liquidity: nothing to wait for"
+    );
 }

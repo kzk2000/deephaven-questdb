@@ -45,7 +45,7 @@ use crate::book::rules::{Integrity, Verdict};
 use crate::config::BookFacts;
 use crate::derive::liquidity::Pair;
 use crate::derive::pipeline::PipelineConfig;
-use crate::events::{BookDelta, BookSnapshot, Marks, QuoteEvent, TradeEvent};
+use crate::events::{BookDelta, BookSnapshot, Marks, QuoteEvent, Stamp, TradeEvent};
 use crate::instrument::{Instrument, InstrumentId, Instruments};
 use crate::rows::Nanos;
 use serde_json::{Map, Value};
@@ -225,14 +225,15 @@ pub trait Ctx {
     fn quote(&mut self, event: &QuoteEvent);
     fn snapshot(&mut self, event: &BookSnapshot<'_>);
     fn delta(&mut self, event: &BookDelta<'_>);
-    /// A Hyperliquid style aggregated book (`sig_figs`), native sizes: it extends the liquidity reach.
+    /// A Hyperliquid style aggregated book (`sig_figs`), native sizes: it extends the liquidity reach. `stamp.exchange`
+    /// is the venue time of its push: the liquidity row of a raw book with the same time waits for it.
     fn aggregated(
         &mut self,
         instrument: InstrumentId,
         sig_figs: u8,
         bids: &[Pair],
         asks: &[Pair],
-        receipt: Nanos,
+        stamp: Stamp,
     );
 
     /// A level of this instrument's message did not parse: the book is invalid and resubscribed.

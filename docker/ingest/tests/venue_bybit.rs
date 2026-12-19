@@ -395,8 +395,8 @@ fn first_trades_and_books_are_as_recorded() {
         ("47036.60".into(), "0.273".into())
     );
     assert_eq!((marks.seq, marks.prev_seq), (Some(4_118_314), None));
-    // "cts":1797708999719 is the matching engine time, "ts" is 3 ms later
-    assert_eq!(stamp.exchange, Some(1_797_708_999_719_000_000));
+    // "ts":1797708999722 is the exchange time (what the stored rows carry); "cts":1797708999719 is 3 ms earlier
+    assert_eq!(stamp.exchange, Some(1_797_708_999_722_000_000));
 
     // inverse: sizes are USD contracts, passed on as they are; the first recorded trade is a buy of 6
     let c2 = inverse();
