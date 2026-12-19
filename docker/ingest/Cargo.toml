@@ -15,6 +15,7 @@ log = "0.4"
 questdb-rs = { version = "7.3.0", default-features = false, features = ["sync-sender-qwp-ws", "tls-webpki-certs", "ring-crypto"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0.230", features = ["derive"] }
+saphyr-parser = "0.0"
 serde_json = "1"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
