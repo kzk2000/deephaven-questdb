@@ -309,9 +309,7 @@ impl Registry {
 
     /// Every adapter of the service: one line per exchange.
     pub fn builtin() -> Self {
-        Self::new()
-            .with(&coinbase::Coinbase)
-            .with(&kraken::KRAKEN)
+        Self::new().with(&coinbase::Coinbase).with(&kraken::KRAKEN)
     }
 
     pub fn get(&self, exchange: &str) -> Option<&'static dyn Adapter> {

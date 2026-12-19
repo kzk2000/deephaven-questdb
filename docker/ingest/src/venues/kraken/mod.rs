@@ -36,6 +36,7 @@ mod wire;
 
 pub use checksum::kraken_checksum;
 
+use super::iso::parse_ns;
 use super::{Adapter, Connection, Ctx, Member, Natives, Stream, Streams, Venue};
 use crate::book::rules::{ChecksumRule, Integrity};
 use crate::config::BookFacts;
@@ -47,7 +48,6 @@ use compact_str::format_compact;
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use std::fmt;
-use super::iso::parse_ns;
 use wire::{AckResult, Elem, Envelope, Levels, RawTicker, RawTrade, each, number};
 
 pub struct Kraken;
