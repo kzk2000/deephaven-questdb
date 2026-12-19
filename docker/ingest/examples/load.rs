@@ -83,6 +83,7 @@ fn main() {
     let container = arg("container", "");
     let policy: FlushPolicy = arg("policy", "10ms").parse().expect("policy");
     let secs: u64 = arg("secs", "60").parse().expect("secs");
+    let warm: u64 = arg("warm", "20").parse().expect("warm");
     let base_rate: f64 = arg("rate", "400").parse().expect("rate");
     let sf = arg("sf", "/tmp/ingest-load-spool");
     let _ = std::fs::remove_dir_all(&sf);
@@ -110,6 +111,7 @@ fn main() {
         .map(String::from)
         .map(|table| {
             let (latencies, stop, seen, clock) = (latencies.clone(), stop.clone(), seen.clone(), clock.clone());
+            let measure_from = clock.now_ns() + warm as i64 * 1_000_000_000;
             let client = SqlClient::new(&SqlConfig::new(&addr));
             std::thread::spawn(move || {
                 let mut last = client
@@ -128,7 +130,9 @@ fn main() {
                         for r in rows.iter() {
                             if let (Some(ts), Some(rx)) = (r[0].as_i64(), r[1].as_i64()) {
                                 last = last.max(ts);
-                                local.push((now - rx).max(0) as u64);
+                                if rx >= measure_from {
+                                    local.push((now - rx).max(0) as u64);
+                                }
                             }
                         }
                     }
@@ -140,12 +144,6 @@ fn main() {
         })
         .collect();
 
-    let (ticks0, proc0, qdb0, commits0) = (
-        thread_cpu_ticks("writer"),
-        process_cpu_ticks(),
-        questdb_cpu_us(&container),
-        commits(&sql),
-    );
     let t0 = Instant::now();
     let sent = Arc::new(AtomicU64::new(0));
     // trade ids differ from run to run, or the replay guard would drop them
@@ -157,7 +155,7 @@ fn main() {
                 let mut rng = Rng(0x9E37_79B9_7F4A_7C15 ^ (g + 1));
                 let mut next = Instant::now();
                 let mut n = 0u64;
-                while t0.elapsed() < Duration::from_secs(secs) {
+                while t0.elapsed() < Duration::from_secs(warm + secs) {
                     let burst = t0.elapsed().as_secs() % 10 == 9;
                     let rate = base_rate / 4.0 * if burst { 10.0 } else { 1.0 };
                     next += Duration::from_secs_f64(-rng.unit().max(1e-9).ln() / rate);
@@ -176,10 +174,18 @@ fn main() {
             })
         })
         .collect();
+    std::thread::sleep(Duration::from_secs(warm));
+    let (ticks0, proc0, qdb0, commits0) = (
+        thread_cpu_ticks("writer"),
+        process_cpu_ticks(),
+        questdb_cpu_us(&container),
+        commits(&sql),
+    );
+    let t1 = Instant::now();
     for g in generators {
         let _ = g.join();
     }
-    let elapsed = t0.elapsed().as_secs_f64();
+    let elapsed = t1.elapsed().as_secs_f64();
     let (ticks1, proc1, qdb1, commits1) = (
         thread_cpu_ticks("writer"),
         process_cpu_ticks(),

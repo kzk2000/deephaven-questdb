@@ -61,6 +61,16 @@ def wait_applied(addr, seconds=60):
     raise RuntimeError("WAL of trades not applied")
 
 
+def wait_all_applied(addr, seconds=60):
+    """Every WAL table applied: DDL such as ALTER ... SYMBOL CAPACITY is applied asynchronously."""
+    end = time.time() + seconds
+    while time.time() < end:
+        r = rows(addr, "select writerTxn, sequencerTxn from wal_tables()")
+        if all(a == b for a, b in r):
+            return
+        time.sleep(0.3)
+
+
 class Env:
     def __init__(self, a):
         self.addr, self.container, self.probe = a.questdb, a.container, a.probe
@@ -143,7 +153,12 @@ def scenario_init(env):
 
 def scenario_stats_and_books(env):
     r = env.run_probe("stats")
-    got = rows(env.addr, "select state, detail from ingest_health where worker = 'probe-writer'")
+    got = []
+    for _ in range(40):  # the insert is applied asynchronously
+        got = rows(env.addr, "select state, detail from ingest_health where worker = 'probe-writer'")
+        if got:
+            break
+        time.sleep(0.25)
     report("ingest_stats row over HTTP, visible in ingest_health", [] if got == [["live", "disabled: SOME-SYMBOL refused by the venue"]] else [f"{r.stdout}{r.stderr} {got}"])
     sql(env.addr, "truncate table orderbooks")
     r = env.run_probe("emptybook", sf=env.spool("book"))
@@ -258,6 +273,8 @@ def scenario_python_parity(a):
         queries[f"columns of {t}"] = (
             f"select \"column\", type, upsertKey, symbolCapacity, symbolCached from table_columns('{t}')"
         )
+    wait_all_applied(rust)
+    wait_all_applied(py)
     problems = []
     for name, q in queries.items():
         a_rows, b_rows = rows(rust, q), rows(py, q)
