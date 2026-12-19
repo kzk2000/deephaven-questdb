@@ -195,6 +195,11 @@ pub trait Venue: Send {
     /// Subscribe the book of this instrument again (the pipeline was reset): a new snapshot must follow.
     fn resubscribe(&mut self, _instrument: InstrumentId, _ctx: &mut dyn Ctx) {}
 
+    /// A binary frame (none of the exchanges sends one today; the default counts it as malformed).
+    fn binary(&mut self, _receipt: Nanos, ctx: &mut dyn Ctx) {
+        ctx.malformed("unexpected binary frame");
+    }
+
     /// The socket is gone; forget per-connection state.
     fn closed(&mut self) {}
 }
@@ -227,7 +232,9 @@ pub trait Ctx {
     fn subscribed(&mut self, instrument: InstrumentId, stream: Stream);
     /// The venue refused: `None` = the whole subscription. Only the symbol is disabled, retried slowly.
     fn refused(&mut self, instrument: Option<InstrumentId>, reason: &str);
-    /// The frame proves the feed is up without carrying data (a heartbeat): resets the watchdog.
+    /// The frame proves the feed is up without carrying new data (a heartbeat, or every snapshot of a venue whose
+    /// book is snapshots only): resets the watchdog and the reconnect backoff. A snapshot passed to `snapshot()`
+    /// alone is not live data.
     fn alive(&mut self);
     /// Resubscribe this instrument's book (the venue said so); same path as an invalid book.
     fn resubscribe(&mut self, instrument: InstrumentId);

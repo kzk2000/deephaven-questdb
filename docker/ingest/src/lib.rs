@@ -14,5 +14,6 @@ pub mod schema;
 pub mod sql;
 pub mod stats;
 pub mod time;
+pub mod transport;
 pub mod venues;
 pub mod writer;
