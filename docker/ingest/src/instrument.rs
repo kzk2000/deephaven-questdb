@@ -4,6 +4,13 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InstrumentId(u32);
 
+impl InstrumentId {
+    /// Position in the [`Instruments`] table, for dense per-instrument arrays.
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContractType {
     Spot,
@@ -62,6 +69,22 @@ impl Instruments {
         let id = InstrumentId(self.0.len() as u32);
         self.0.push(instrument);
         id
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// All instruments with their ids, in the order they were added.
+    pub fn iter(&self) -> impl Iterator<Item = (InstrumentId, &Instrument)> {
+        self.0
+            .iter()
+            .enumerate()
+            .map(|(i, x)| (InstrumentId(i as u32), x))
     }
 
     /// `None` only for an id that came from another table.
