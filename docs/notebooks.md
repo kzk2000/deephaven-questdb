@@ -28,8 +28,13 @@ cannot read materialized views (views rewrite buckets).
   `qdb_qwp.schema()` reads the true dimensions from `table_columns()` and adds a `deephaven:type="double[][]"` field
   hint (a zero-row QWP result cannot tell `DOUBLE[]` from `DOUBLE[][]`). `QwpReader(flatten_arrays=True)` gives
   JSON strings.
-- `qdb_live.py`: `push_table`, `tds_table`, `stats()`, `tds_stats(table)`, `close_all()`. `tds_table(settle_ms=0)`: settle 0
-  for every table (the shared writer stamps them all); pass `settle_ms=` for a table stamped by another clock.
+- `qdb_live.py`: `push_table`, `push_close(table, symbols)`, `tds_table`, `tds_close(table)`, `stats()`, `close_all()`; a TDS table
+  has `.stats()`. `tds_table(settle_ms=0)`: settle 0 for every table (the shared writer stamps them all); pass
+  `settle_ms=` for a table stamped by another clock. A re-run with the same arguments returns the same table; any
+  option that differs starts another instance (kept until `tds_close(table)`). A TDS table that cannot continue
+  (table dropped or recreated, too many late rows, schema change) fails in Deephaven and the next call starts a new
+  one; a short outage such as a QuestDB restart recovers by itself. `push_close(table, symbols=...)` closes only the
+  subscriptions made with that filter.
 - `qdb_feed.py`: polls QuestDB and publishes each row once through a table publisher.
   `feed_table(name, history_seconds=900, capacity=100_000, where=...)` for raw rows (a bounded `ring_table` by
   default; `capacity=None` opts into unbounded append-only; rows appear within ~0.25 s and late rows are appended,
@@ -48,7 +53,7 @@ cannot read materialized views (views rewrite buckets).
 Top level: `trades_live_push.py` (Java push), `orderbooks_live.py` (Java TDS: binds `orderbooks`,
 `history_seconds=900`, adds `latency_seconds` from `receipt_timestamp`), `ingest_dashboard.py` (worker health from
 `ingest_health`), `trades_chart_live.py` (TradingView candles + volume, tick lines; `tds_table("trades",
-history_seconds=600)`; the `tvl` plugin 0.0.1 has no `tvl.legend`; candles are binned with `agg_by` because the
+history_seconds=600)`; the `tvl` plugin (0.1.0 pinned; 0.0.1 had no `tvl.legend`); candles are binned with `agg_by` because the
 plugin's `auto_bin` produced a 0-based price axis), `perps_dashboard.py`, `crossarb_dashboard.py`.
 `examples/`: `trades_static.py` binds `trades_static`, `orderbooks_static.py` binds `orderbooks_static`,
 `trades_chart_simple.py`, `trades_live_paged_history.py` (Java TDS), `portal_publish_demo.py`. Live notebooks bind

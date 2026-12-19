@@ -59,7 +59,8 @@ With QuestDB access control on (qdb.acl), every (re)connect sends `Authorization
 from `QDB_TOKEN_FILE` (re-read each time, so a file refreshed before expiry keeps long-lived
 subscriptions going) or `QDB_TOKEN` (`-Dqdb.token.file` / `-Dqdb.token` also work). A rejected
 token fails `start` at once; a revoked grant ends the stream, which retries (1, 2, 4, 8 s, then every 8 s) and
-resumes exactly (SINCE + row-hash dedup) when access returns.
+resumes exactly (SINCE + row-hash dedup) when access returns. The TDS sends the same token on its schema read
+(REST `table_columns()`, 5 s connect / 15 s request timeout), its page-read pool and HISTOGRAM connections.
 
 ## Layout: one jar per function
 
@@ -151,6 +152,13 @@ from qdb_live import tds_table
 trades = tds_table("trades", history_seconds=600, symbols=["BTC-USD"])
 trades.stats()   # dict: size, late_rows, missing_rows, settle_ms, lag_ms, ...
 ```
+
+**Lifetime.** One instance per (host, ports, table, symbol filter, every option): the same call returns the same
+table (a notebook re-run), another option starts another one, kept until `tds_close(table)` (Deephaven gives no
+safe release point). A failure no retry fixes (table dropped or recreated, schema change, more than
+`max_late_rows` late rows) fails the Deephaven table, stops the stream (no resubscribing), the fold timer and the
+pool, and removes the instance: the next `tds_table` call starts a working one. Outages (QuestDB restart, network)
+are retried as before. Run `test/tds_lifecycle.py` for this against a disposable stack.
 
 **What it serves.** Deephaven's TableDataService addresses rows by position, fetches each column lazily at
 different moments, re-reads pages it dropped and ignores a size that shrinks. So the table is a sequence of
