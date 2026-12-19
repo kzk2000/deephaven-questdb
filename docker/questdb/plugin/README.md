@@ -12,9 +12,9 @@ with db.query("SUBSCRIBE trades SNAPSHOT 15m") as result:
 ```
 
 **Why.** QuestDB has no way to wait for new rows: a client that wants a live view must poll with
-`count()` / range queries (`qdb_feed` does, every ~0.25 s). This plugin instead tails the WAL behind QuestDB's apply job and pushes each applied row
+`count()` / range queries (`qdb_feed` does). This plugin instead tails the WAL behind QuestDB's apply job and pushes each applied row
 once, a few ms after it becomes visible to SQL. The consumer in this repository is
-[`qdb-deephaven-push.jar`](../../deephaven/plugin/README.md) (Deephaven tables); any QWP client works.
+the [Deephaven plugin](../../deephaven/plugin/README.md) (push tables and the Java TableDataService); any QWP client works.
 
 **Port and framing.** `:9010` (`pubsub.port`), HTTP upgrade to WebSocket, then QuestDB's QWP egress
 frames written by QuestDB's own encoder: `SERVER_INFO` right after the 101, `QUERY_REQUEST` /
@@ -42,19 +42,21 @@ A separate jar, loaded by `PubSubServerMain` (`-m qdb.pubsub/qdb.pubsub.PubSubSe
 - **Snapshot, then WAL tail (MVCC).** A snapshot is an ordinary SQL read at a known `seqTxn`; live
   rows start right after it, so there is no gap and no overlap. The `seqTxn` is that of the `TableReader`
   the cursor is pinned to: `PinningContext` (an `SqlExecutionContextImpl` subclass) records the readers
-  `getCursor()` acquires and their `getSeqTxn()` is read while the cursor is open, so a snapshot is one scan
-  (it used to read the applied txn after streaming and rescan up to 5 times, because at ~30 commits/s it
-  always moved, blocking the single pub/sub thread and with it every subscriber: a `SNAPSHOT 15m` of
-  ~280k trade rows raised another subscriber's max gap from 65 ms to 0.97-1.4 s). QuestDB's own
-  `ResourcePoolSupervisor` hook cannot be used, `QueryProgress` replaces it while a cursor opens. If no reader
-  is identified the old compare-and-rescan is the fallback. The hub logs one line per snapshot
+  `getCursor()` acquires and their `getSeqTxn()` is read while the cursor is open, so a snapshot is one scan.
+  (QuestDB's own `ResourcePoolSupervisor` hook cannot be used: `QueryProgress` replaces it while a cursor opens.)
+  If no reader is identified, the fallback compares the applied txn after streaming and rescans up to 5 times. The hub logs one line per snapshot
   (`rows`, `seqTxn`, `pinned`, `scans`). Only *applied* transactions are
   pushed, so a row is never visible in the stream before it is visible to SQL. SYMBOL keys are
   resolved per transaction (`SymbolMapDiff`), not with WalReader's segment-cumulative map.
-- **Snapshot window.** `SNAPSHOT <n>s|m|h|d` is bounded from QuestDB's engine clock and applied like
-  `SINCE` (micro or nanosecond ticks per the designated column). It used to use SQL `now()`, which
-  is epoch 0 in the plugin's execution context, so every windowed snapshot streamed the whole table
-  (on a 4M-row table that hit the 2,000,000 pending-row limit). `pubsub.max.snapshot.rows` caps a snapshot, but a snapshot over `pubsub.max.pending.rows` rows ends with "subscriber too slow" (the snapshot is buffered whole before its first frame): bound large ones with a window or `SINCE`. The scan stops at the row that trips the limit (`Subscriber.accepting()`, checked per row in `TableHub.snapshotWhere`; it used to run to the end of the table on the single pub/sub thread) and the ended connection is never registered with the hub (it used to be re-added and stayed until its client left). Streaming a snapshot in chunks was evaluated and not done: the scan, the hub's live tail and the socket share one thread, so mid-scan frames would either block that thread on a slow client or need a resumable pinned cursor plus per-subscriber buffering of the live rows that arrive meanwhile, i.e. the per-subscriber send path listed under Limits.
+- **Snapshot window.** `SNAPSHOT <n>s|m|h|d` is bounded from QuestDB's engine clock (SQL `now()` is epoch 0 in
+  the plugin's execution context) and applied like `SINCE` (micro or nanosecond ticks per the designated column).
+- **Snapshot size.** A snapshot is buffered whole before its first frame, so it is capped by
+  `pubsub.max.pending.rows` (2,000,000) before `pubsub.max.snapshot.rows`: over it the subscriber gets "subscriber
+  too slow ... resnapshot and resubscribe", the scan stops at the row that trips the limit and the connection is
+  not registered with the hub. `SNAPSHOT ALL` on a table that holds more (`trades`) therefore fails: use a window
+  or `SINCE`. Streaming a snapshot in chunks was evaluated and not done: the scan, the hub's live tail and the
+  sockets share one thread, so it would need a resumable pinned cursor plus per-subscriber buffering of the live
+  rows that arrive meanwhile.
 - **Events that end a stream.** Only data transactions are streamed. The stream ends with a
   `QUERY_ERROR` naming the cause for: `UPDATE` / `ALTER` (SQL transactions, so every `ALTER`, even
   a no-op `SET TTL`), `TRUNCATE`, materialized-view invalidation or refresh state, `REPLACE_RANGE`
@@ -134,10 +136,9 @@ one per `pubsub.progress.min.millis` (100), and (b) as a heartbeat every idle in
 (`pubsub.progress.idle.millis`, default 1000, or the `<ms>` given, 10 to 3,600,000), even when the table is
 idle. A marker is not queued while the previous one is still unsent (a blocked client gets one, not a
 pile). Clients that do not say `PROGRESS` see no change at all. The marker's NULL cells come from
-`MappedRecord.NULL` (QuestDB's NULL of every type): `io.questdb.cairo.sql.NullRecord` overrides no getter on
-10.2.0, so encoding the NULL designated timestamp threw `UnsupportedOperationException` in the hub loop ~600
-times a second and no marker was ever sent (fixed 2026-12-13; `test/unit/NullRecordCheck.java`). A marker that
-still fails to encode is logged once and ends only that subscriber (`progress marker failed`), never the loop.
+`MappedRecord.NULL` (QuestDB's NULL of every type; `io.questdb.cairo.sql.NullRecord` overrides no getter and
+throws; `test/unit/NullRecordCheck.java`). A marker that fails to encode is logged once and ends only that
+subscriber (`progress marker failed`), never the loop.
 
 Why a row and not a new frame type: QWP clients (the Java client 1.3.x used by the Deephaven plugin,
 the Python SDK 6.1.0) reject message kinds they do not know, and a zero-row RESULT_BATCH cannot carry
@@ -193,9 +194,7 @@ QuestDB it runs in). Outside Docker:
    `authorizeSqlEngineAdmin()`, `isSystemAdmin()` is true, `/settings` writable unless constructed read-only):
    `AclSecurityContext` denies them unless the identity holds the `admin` grant (otherwise every token could
    call `files()`, `glob()`, `reload_config()` and see every user's `query_activity()`); grep the new
-   `SecurityContext` for any other `authorize*` / `is*` method the read-only base allows. Releases that add `isTableVisible` / `getSelectCacheScope` pick up the
-   overrides in `AclSecurityContext` (enabled in QuestDB 10.1.0). 10.1.0 -> 10.2.0: `SecurityContext.java`
-   and `cairo/security/` unchanged, nothing to override.
+   `SecurityContext` for any other `authorize*` / `is*` method the read-only base allows.
 5. Re-run the checks against a disposable container (never the live stack; each script takes
    `QDB_HTTP` / `QDB_PUBSUB`): `test/pubsub_checks.py` (SUBSCRIBE / SNAPSHOT / SINCE / WHERE /
    HISTOGRAM / PROGRESS / end-of-stream events),
@@ -203,16 +202,7 @@ QuestDB it runs in). Outside Docker:
    forged tokens; header has the `docker run`), the Java TDS checks in `docker/deephaven/plugin/test/tds/`,
    and the portal's access matrix in `docker/portal/README.md`.
 
-10.1.0 -> 10.2.0 needed no plugin source change: every API above still exists with the same
-signature (`QwpIngressHttpProcessor` gained `writeResponse` / `responseSize` overloads; the 3-argument
-`writeResponse` used here is unchanged; `SeqTxnTracker` gained durable-epoch state for the opt-in
-`cairo.commit.mode=adaptive`, while `getWriterTxn` and the dedup signal are unchanged). The patch's
-WAL conversion now goes through `PartitionCompactionRequestQueue` (`../STORAGE_POLICY.md`).
-
-10.2.0 -> 10.3.0: everything compiles unchanged (only additions in the classes above:
-`QwpEgressMsgKind` query flags / caps, `QwpEgressFrameWriter.writeQueryStats`, `QwpEgressRequestDecoder`
-paging fields, `QwpIngressHttpProcessor` owned-by overloads; `WalReader`, `SymbolMapDiff`,
-`TransactionLogCursor`, the WebSocket frame classes are identical). `SecurityContext` gained
+Last upgrade (10.2.0 -> 10.3.0): everything compiled unchanged. `SecurityContext` gained
 `authorizeAutoCreateOwner()` (write path: QWP ingestion calls it before auto-creating a table or column)
 and `setAutoCreateOwner()` (Enterprise, refuses by default); `AbstractReadOnlySecurityContext` denies the
 former, so `AclSecurityContext` overrides it to allow principals with an insert grant (no new read path).
@@ -228,13 +218,9 @@ new DNS-rebinding Host check does not apply to the ACL mode). `qdb.tier` `Partit
 docker compose build questdb      # docker/questdb/Dockerfile compiles plugin/src
 ```
 
-Then in compose:
-
-```yaml
-  questdb:
-    image: questdb-pubsub:10.3.0
-    ports: ["9000:9000", "8812:8812", "9009:9009", "9010:9010"]
-```
+The image is `questdb-pubsub:10.3.0`; the service definition, with the ports bound to `127.0.0.1`, is in the
+repository's `docker-compose.yml`. Port 9010 has no authentication unless access control (below) is on: do not
+publish it beyond the host.
 
 **Bare JVM:** use the usual QuestDB flags, then:
 
@@ -309,28 +295,14 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
 
 - **One thread** runs the socket loop and every table hub. WAL decoding and dedup happen once
   per table, with one `WalReader` per WAL directory rebound incrementally (a single reader rebound
-  across WALs re-walked the segment's whole event file per transaction under QuestDB's global
-  FdCache lock, fell behind under load and lost the segment to the purge). The hub holds no `TableReader`
-  between polls (the one that resolves old symbol keys is released at the end of each `poll()`: pinned
-  across polls it kept the table's partitions open, so TTL-dropped partitions stayed on disk while anyone
-  was subscribed; check with `SELECT * FROM reader_pool()`: no row of the table with an `owner_thread_id`
-  while idle). Each subscriber gets QuestDB's own `QwpResultBatchBuffer` encoding: its
+  across WALs falls behind under load and loses the segment to the purge: "hub fell behind the WAL purge").
+  The hub holds no `TableReader` between polls: pinned across polls it would keep TTL-dropped partitions on
+  disk while anyone is subscribed (check with `SELECT * FROM reader_pool()`: no row of the table with an
+  `owner_thread_id` while idle). Each subscriber gets QuestDB's own `QwpResultBatchBuffer` encoding: its
   connection-scoped symbol dictionary, Gorilla timestamps and credit flow control.
-- **Snapshots** are one scan stamped with the seqTxn of the `TableReader` its cursor is pinned to
-  (`PinningContext` records the readers `getCursor()` acquires); it used to rescan up to 5 times because the
-  applied txn always moved, blocking the single hub thread (another subscriber's max gap 1.0-1.4 s per
-  `SNAPSHOT 15m` of ~280k trade rows, 2026-12-05; 0.24-0.46 s now, see
-  [performance.md](../../../docs/performance.md)). A snapshot is buffered whole, so it is effectively capped by
-  `pubsub.max.pending.rows` (2,000,000): over it the subscriber gets "subscriber too slow ... resnapshot and
-  resubscribe" (`trades` already holds more, so `SNAPSHOT ALL` on it fails: use a window or `SINCE`). The scan stops
-  at the row that trips the limit and the ended connection is not registered with the hub (both used to run on).
-  Chunked snapshot streaming was evaluated and not done: one thread shares scan, live tail and sockets.
-  `SNAPSHOT <n>s|m|h|d` takes its bound from the engine clock (SQL `now()` is epoch 0 in the plugin's context and
-  streamed the whole table). Symbol keys are resolved per transaction (`SymbolMapDiff`), not with WalReader's
-  segment-cumulative map. Unauthenticated connections hold ~18 KB until the upgrade succeeds: they are capped
+- **Handshakes.** Unauthenticated connections hold ~18 KB until the upgrade succeeds: they are capped
   (`pubsub.max.pending.handshakes` 256, counting only handshakes older than 250 ms; `.per.address` 16) and closed
-  after `pubsub.handshake.timeout.millis` (5000). The "hub fell behind the WAL purge" error is the symptom of a hub
-  that fell behind (the per-WAL `WalReader` fixed the cause: an mremap per event under the FdCache lock).
+  after `pubsub.handshake.timeout.millis` (5000).
 - **Wire compatibility.** Frames are written by QuestDB's `QwpEgressFrameWriter` and
   `QwpResultBatchBuffer`. The handshake uses `QwpIngressHttpProcessor.writeResponse`, followed
   by `SERVER_INFO`, the same sequence as the built-in `/read/v1` endpoint.
@@ -342,20 +314,20 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
 - **Version lock.** The plugin uses internal, unstable APIs. Rebuild for every QuestDB upgrade,
   and compile it against each new tag (`docker compose build questdb`; CI builds the image and runs the pub/sub and ACL checks).
 
-## Limits (v1)
+## Limits
 
 - One subscription per connection. Open more connections for more tables.
 - Table auto-create is not table-scoped: QuestDB's create hooks (`authorizeTableCreate()`, 10.3.0's
   `authorizeAutoCreateOwner()`) carry no table name, so a principal holding any `insert` grant can make ILP or
   QWP ingestion create an empty table of any name; its rows are refused (`insert=<table>` denied). Measured on
-  10.3.0 by `test/acl_checks.py` (2026-12-14); the same holds for ILP on 10.2.0.
+  10.3.0 by `test/acl_checks.py`.
 - Resume is by timestamp, not by transaction offset: `SINCE <ticks>` re-sends every row with
   `ts >= ticks`, so a client needs its own dedup (the Deephaven client keeps row hashes). Rows
   arriving later than the overlap behind the newest timestamp are not recovered.
 - A stream ends on `ALTER` / `UPDATE` / `TRUNCATE` / `REPLACE_RANGE` (see Semantics); the repository's
   `init_questdb_tables.py` therefore only ALTERs when the state differs.
-- `SNAPSHOT` runs on the pub/sub thread, so a very large snapshot still delays other subscribers for the
-  length of its one scan (a rescan loop made that several times longer, see Semantics); moving it to
+- `SNAPSHOT` runs on the pub/sub thread, so a very large snapshot delays other subscribers for the length of
+  its one scan (0.24-0.46 s for ~235k rows, [performance.md](../../../docs/performance.md#reads)); moving it to
   its own thread would need a per-subscriber send path and is not done.
 - `HISTOGRAM` reads native partitions only: a range touching a Parquet partition fails ("count over SQL instead").
 - Very high-cardinality SYMBOL columns grow the per-connection dictionary without bound
@@ -381,5 +353,4 @@ All take `QDB_HTTP` / `QDB_PUBSUB` and create and drop throwaway tables; never p
 The Deephaven side is [`docker/deephaven/plugin`](../../deephaven/plugin/README.md): push tables
 (`qdb_live.push_table`) and the Java TableDataService (`qdb_live.tds_table`, a whole table of any
 size paged from QuestDB with a pushed tail). The TDS counts history with `HISTOGRAM` (exact, pinned to one
-transaction) and relies on `PROGRESS`; `docs/history/README.md` points to the retired Python hybrid
-table.
+transaction) and relies on `PROGRESS`.

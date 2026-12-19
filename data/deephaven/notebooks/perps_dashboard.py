@@ -1,14 +1,15 @@
 """
-Perpetual-futures liquidity desk: Deribit against the other venues, live from QuestDB.
+Perpetual-futures liquidity desk: one reference venue against the other venues, live from QuestDB.
 
 Headline: bid-ask spread, USD resting within 1..100 bp of mid and market-order cost for
-$10k..$5M, per asset (BTC / ETH) and family:
-    inverse = coin-margined -USD-PERP (Deribit, OKX, Bybit)
-    linear  = -USDT-PERP and -USDC-PERP, USDT/USDC treated as USD (Deribit and Hyperliquid
-              list USDC books, OKX / Binance / Bybit USDT)
-Venues come from perps_dash_lib.VENUES (data, not layout): a venue without data shows as a grey NO DATA row and lights up when rows
-arrive. Coverage matters: a venue's published book reaches only so far from mid (OKX 400
-levels, Hyperliquid 20 plus aggregated books, Bybit 1000, Binance 20), so wider buckets are lower bounds, shown as ">= ..." in amber.
+$10k..$5M, per asset and family:
+    inverse = coin-margined -USD-PERP
+    linear  = -USDT-PERP and -USDC-PERP, USDT/USDC treated as USD
+Venues, assets and symbols come from config/ (feeds.yaml, exchanges/*.yaml) through
+perps_dash_lib: the perps of every exchange whose base coin is listed by two exchanges and not
+tagged away from the `perps` dashboard. A venue without data shows as a grey NO DATA row and
+lights up when rows arrive. Coverage matters: a venue's published book reaches only so far from
+mid (the exchange files say how far), so wider buckets are lower bounds, shown as ">= ..." in amber.
 
 Usage:
     exec(open('/data/storage/notebooks/perps_dashboard.py').read())
@@ -25,7 +26,7 @@ Data flow: QuestDB does the compute, Deephaven only holds small state tables.
       rolling windows     perps_trades_10s + the newest 3 buckets of raw trades (1/5/15m)  ~18 rows, 1 s
       spot reference      last trade per spot venue (trades LATEST ON)  ~6 rows, 2 s
       10 s series         closed buckets of perps_trades_10s, 15 min ~1k rows, 5 s
-                          (+ Coinbase spot closes, SAMPLE BY 10s on trades)
+                          (+ spot reference closes, SAMPLE BY 10s on trades)
       liquidity history   closed minutes of perps_liquidity_1m, 1 h ~600 rows, 10 s
     Feeds are kept on the qdb_feed module, so re-running the notebook reuses them instead of
     starting more polling threads. Derived tables live in `pd_scope`, released on re-run.
@@ -40,6 +41,7 @@ import time
 import deephaven.plot.express as dx
 import deephaven.plot.tradingview_lightweight as tvl
 import deephaven.ui as ui
+import feeds_config
 import perps_dash_lib
 import qdb_feed
 from deephaven import agg, new_table, time_table
@@ -63,36 +65,61 @@ pd_scope = LivenessScope()
 
 PD_WINDOWS = {"1m": 1, "5m": 5, "15m": 15}  # rolling volume windows, minutes
 PD_SERIES_MINUTES = 15  # 10 s price / volume series kept for the charts
-PD_STALE_SECONDS = 15.0  # default; per-venue values come from perps_dash_lib.VENUES
+PD_STALE_SECONDS = (
+    15.0  # default; per-venue values come from the exchange files (perps_dash_lib.venues)
+)
 PD_LIQ_HISTORY_MIN = 60
 # Cadence of the snapshot-style plotly charts. Every plotly redraw rebuilds its SVG (hundreds
 # of DOM nodes, 50-150 ms of main thread), so these charts refresh slowly; the matrices above
 # them carry the live numbers.
 PD_CHART_REFRESH = "PT30S"
-PD_REF_EXCHANGE = "DERIBIT"  # the venue every other venue is compared against
-PD_FAMILIES = [(a, c) for a in pd_lib.ASSETS for c in pd_lib.CONTRACT_TYPES]
+# Preferences: used when configured, else the first configured one (config/feeds.yaml)
+PD_REF_DEFAULT = "DERIBIT"  # the perps venue every other venue is compared against
+PD_SPOT_REF_DEFAULT = "COINBASE"  # the spot venue of the reference price and the spot lines
+PD_DEFAULT_ASSET = "BTC"
+PD_DEFAULT_CONTRACT = "linear"
+
+pd_cfg = feeds_config.load()
+pd_venues = pd_lib.venues(pd_cfg)
+pd_assets = pd_lib.assets(pd_cfg)
+PD_REF_EXCHANGE = next(
+    (v.exchange for v in pd_venues if v.exchange == PD_REF_DEFAULT),
+    pd_venues[0].exchange if pd_venues else PD_REF_DEFAULT,
+)
+PD_REF_LABEL = pd_cfg.label(PD_REF_EXCHANGE)
+_pd_spot_exchanges = pd_lib.spot_reference_exchanges(pd_cfg)
+PD_SPOT_REF = (
+    PD_SPOT_REF_DEFAULT
+    if PD_SPOT_REF_DEFAULT in _pd_spot_exchanges
+    else (_pd_spot_exchanges[0] if _pd_spot_exchanges else PD_SPOT_REF_DEFAULT)
+)
+PD_SPOT_REF_LABEL = pd_cfg.label(PD_SPOT_REF)
+# stored spot symbol of each shown asset on the reference spot venue ('BTC' -> 'BTC-USD')
+PD_SPOT_SYMBOL = {
+    i.base: i.symbol
+    for i in pd_cfg.instruments("spot", "perps")
+    if i.exchange == PD_SPOT_REF and i.base in pd_assets
+}
+PD_OTHERS_TEXT = " · ".join(v.label for v in pd_venues if v.exchange != PD_REF_EXCHANGE)
+PD_COVERAGE_TEXT = " ".join(v.coverage_note for v in pd_venues if v.coverage_note)
+PD_FAMILIES = [(a, c) for a in pd_assets for c in pd_lib.CONTRACT_TYPES]
 
 # Colours: Deephaven theme tokens for text (follow light / dark), fixed hex per venue in charts
 PD_UP, PD_DOWN, PD_WARN, PD_MUTED = "positive", "negative", "notice", "gray-600"
-PD_VENUE_COLORS = {
-    "Deribit": ("#4f9cf9", "#4f9cf9"),
-    "OKX": ("#c084fc", "#e9d5ff"),
-    "Hyperliquid": ("#34d399", "#34d399"),
-    "Binance": ("#f0b90b", "#f8dc7a"),
-    "Bybit": ("#fb923c", "#fdba74"),
-}
-PD_SPOT_COLOR = "#8a8f98"
+PD_VENUE_COLORS = pd_lib.venue_colors(pd_cfg)  # label -> (colour, colour of the USDC series)
+_pd_spot_cfg = pd_cfg.exchange(PD_SPOT_REF)
+PD_SPOT_COLOR = _pd_spot_cfg.color if _pd_spot_cfg else "#8a8f98"
 PD_REF_BG = "rgba(79, 156, 249, 0.13)"
 PD_CMP_BG = "rgba(128, 128, 128, 0.10)"
 PD_LB = "≥ "  # lower-bound prefix
 
-_pd_rows_ref = pd_lib.instrument_rows()
+_pd_rows_ref = pd_lib.instrument_rows(pd_cfg)
 pd_series_colors = {
-    r["Series"]: PD_VENUE_COLORS.get(r["Venue"], ("#888888", "#bbbbbb"))[r["Quote"] == "USDC"]
+    r["Series"]: PD_VENUE_COLORS.get(r["Venue"], ("#888888", "#bbbbbb"))[bool(r["Alt"])]
     for r in _pd_rows_ref
 }
-_PD_SPOT_SYMBOLS = "'BTC-USD', 'ETH-USD'"
-_PD_SPOT_VENUES = ", ".join(f"'{e}'" for e in pd_lib.SPOT_REFERENCE_EXCHANGES)
+_PD_SPOT_SYMBOLS = ", ".join(f"'{s}'" for s in PD_SPOT_SYMBOL.values()) or "''"
+_PD_SPOT_VENUES = ", ".join(f"'{e}'" for e in _pd_spot_exchanges) or "''"
 
 
 def _pd_family_filter(asset, ctype):
@@ -167,7 +194,7 @@ pd_series = pd_feed(
 pd_spot_series = pd_feed(
     "pd_spot_series",
     f"""SELECT timestamp, symbol, last(price) AS close FROM trades
-        WHERE contract_type = 'spot' AND exchange = 'COINBASE'
+        WHERE contract_type = 'spot' AND exchange = '{PD_SPOT_REF}'
             AND symbol IN ({_PD_SPOT_SYMBOLS})
             AND timestamp >= dateadd('m', -{PD_SERIES_MINUTES}, timestamp_floor('10s', now()))
             AND timestamp < timestamp_floor('10s', now())
@@ -214,7 +241,7 @@ with pd_scope.open():
         for a, c in PD_FAMILIES
     }
 
-    pd_spot_ref = pd_spot.update_view(["Asset = symbol.substring(0, 3)"]).agg_by(
+    pd_spot_ref = pd_spot.update_view(["Asset = symbol.substring(0, symbol.indexOf('-'))"]).agg_by(
         [agg.median("SpotRef = close")], by=["Asset"]
     )
 
@@ -406,7 +433,7 @@ def _pd_family_series(asset, ctype):
 
 
 def pd_price_chart(asset, ctype):
-    """10 s closes per venue plus the Coinbase spot close (TradingView, canvas based).
+    """10 s closes per venue plus the spot reference close (TradingView, canvas based).
 
     One line per registry series so each venue keeps its dashboard colour (a `by=` line would
     get automatic colours); a series without data is simply an empty line."""
@@ -422,13 +449,13 @@ def pd_price_chart(asset, ctype):
         )
         for r in pd_lib.family_rows(asset, ctype)
     ]
-    spot = pd_spot_series.where(f"symbol == `{asset}-USD`").sort(["timestamp"])
+    spot = pd_spot_series.where(f"symbol == `{PD_SPOT_SYMBOL.get(asset, '')}`").sort(["timestamp"])
     lines.append(
         tvl.line(
             spot,
             timestamp="timestamp",
             value="close",
-            title="Coinbase spot",
+            title=f"{PD_SPOT_REF_LABEL} spot",
             color=PD_SPOT_COLOR,
             line_width=1,
         )
@@ -437,8 +464,10 @@ def pd_price_chart(asset, ctype):
 
 
 def pd_premium_chart(asset, ctype):
-    """10 s close of each perp vs the Coinbase spot close of the same bucket, in bp."""
-    spot = pd_spot_series.where(f"symbol == `{asset}-USD`").view(["timestamp", "SpotPx = close"])
+    """10 s close of each perp vs the spot reference close of the same bucket, in bp."""
+    spot = pd_spot_series.where(f"symbol == `{PD_SPOT_SYMBOL.get(asset, '')}`").view(
+        ["timestamp", "SpotPx = close"]
+    )
     prem = (
         _pd_family_series(asset, ctype)
         .natural_join(spot, on=["timestamp"])
@@ -452,7 +481,7 @@ def pd_premium_chart(asset, ctype):
         y="PremBps",
         by="Series",
         color_discrete_map=pd_series_colors,
-        title="Perp premium vs Coinbase spot (bp, 10 s closes)",
+        title=f"Perp premium vs {PD_SPOT_REF_LABEL} spot (bp, 10 s closes)",
         labels={"timestamp": "time", "PremBps": "premium (bp)", "Series": "venue"},
     )
 
@@ -785,8 +814,8 @@ def pd_depth_matrix_rows(rows, now_ns, side, buckets):
             ref = vals
         elif not is_ref:
             others.append(vals)
-    # Deribit's multiple of the deepest other venue, with the inequality the lower bounds allow
-    cmp_cells = [("Deribit ÷ deepest other", None, True, None), _PD_BLANK, _PD_BLANK]
+    # the reference venue's multiple of the deepest other venue, with the inequality the lower bounds allow
+    cmp_cells = [(f"{PD_REF_LABEL} ÷ deepest other", None, True, None), _PD_BLANK, _PD_BLANK]
     for b in buckets:
         d = ref.get(b) if ref else None
         cand = [o[b] for o in others if o.get(b) and o[b][0] is not None]
@@ -836,7 +865,7 @@ def pd_slippage_matrix_rows(rows, now_ns):
                 others[direction].append(vals)
     for direction in ("buy", "sell"):
         cells = [
-            ("Deribit − cheapest other", None, True, None),
+            (f"{PD_REF_LABEL} − cheapest other", None, True, None),
             (direction.capitalize(), PD_MUTED, False, None),
         ]
         for k in keys:
@@ -845,9 +874,9 @@ def pd_slippage_matrix_rows(rows, now_ns):
             if d is None and not cand:
                 cells.append(("-", PD_MUTED, False, None))
             elif d is None:
-                cells.append(("Deribit > book", PD_DOWN, False, None))
+                cells.append((f"{PD_REF_LABEL} > book", PD_DOWN, False, None))
             elif not cand:
-                text = "only Deribit fills" if others[direction] else "-"
+                text = f"only {PD_REF_LABEL} fills" if others[direction] else "-"
                 cells.append((text, PD_UP, False, None))
             else:
                 diff = d - min(cand)
@@ -926,28 +955,28 @@ def pd_strip(asset, ctype, window):
 
     return ui.flex(
         pd_stat(
-            "Deribit spread",
+            f"{PD_REF_LABEL} spread",
             pd_lib.fmt_bps(d_sp, decimals=3),
             f"best other {pd_lib.fmt_bps(o_sp, decimals=3)} ({o_sp_s or '-'})",
             vs(d_sp, o_sp, True),
             key="s1",
         ),
         pd_stat(
-            "Deribit depth ±10 bp",
+            f"{PD_REF_LABEL} depth ±10 bp",
             (PD_LB if d_lb else "") + pd_lib.fmt_usd(d_dp),
             f"{ratio} deepest other ({o_dp_s or '-'})",
             vs(d_dp, o_dp, False),
             key="s2",
         ),
         pd_stat(
-            "Deribit $1M buy cost",
+            f"{PD_REF_LABEL} $1M buy cost",
             pd_lib.fmt_bps(d_buy) if d_buy is not None else "> book",
             f"cheapest other {o_buy_text} ({o_buy_s or '-'})",
             vs(d_buy, o_buy, True),
             key="s3",
         ),
         pd_stat(
-            f"Deribit share of volume ({window})",
+            f"{PD_REF_LABEL} share of volume ({window})",
             f"{ref_usd / total:.0%}" if total > 0 else "-",
             f"of {pd_lib.fmt_usd(total)} across live venues",
             None,
@@ -1049,11 +1078,10 @@ def pd_compare_tab(asset, ctype):
         depth_block,
         ui.text(
             "≥ amber = lower bound: the bucket is wider than the venue's published book "
-            "(Deribit publishes the whole book, Bybit 1000 levels per side, OKX 400, Binance and "
-            "Hyperliquid 20; Hyperliquid's farther depth is aggregated). 'Common "
+            f"({PD_COVERAGE_TEXT}). 'Common "
             "coverage' keeps only the buckets every live venue covers completely, for an "
-            "apples-to-apples comparison. Bottom row: Deribit's multiple of the deepest other "
-            "venue (≤ / ≥ when one side is a lower bound).",
+            f"apples-to-apples comparison. Bottom row: {PD_REF_LABEL}'s multiple of the deepest "
+            "other venue (≤ / ≥ when one side is a lower bound).",
             color=PD_MUTED,
             UNSAFE_style=_PD_NOTE_STYLE,
         ),
@@ -1062,8 +1090,8 @@ def pd_compare_tab(asset, ctype):
         ui.text(
             "Cost = average fill price vs mid in bp, positive = paid; it includes half the "
             "spread. '> book' = the published book cannot fill that size (not infinite). "
-            "Bottom rows: Deribit minus the cheapest other venue (negative / green = Deribit "
-            "cheaper).",
+            f"Bottom rows: {PD_REF_LABEL} minus the cheapest other venue (negative / green = "
+            f"{PD_REF_LABEL} cheaper).",
             color=PD_MUTED,
             UNSAFE_style=_PD_NOTE_STYLE,
         ),
@@ -1114,8 +1142,9 @@ def pd_price_card(series, symbol, status, is_ref, note, values):
                 "vs spot",
                 prem,
                 prem_color,
-                "Mid (or last trade) vs the median of the latest Coinbase / Kraken / Bitstamp "
-                "spot trades. Linear perps settle in USDT/USDC, so their premium also contains "
+                "Mid (or last trade) vs the median of the latest "
+                + " / ".join(pd_cfg.label(e) for e in _pd_spot_exchanges)
+                + " spot trades. Linear perps settle in USDT/USDC, so their premium also contains "
                 "the stablecoin's own USD basis.",
             ),
             pd_kv("vs venues", vs, vs_color, "Mid vs the median mid of the family's live venues."),
@@ -1263,8 +1292,7 @@ def pd_header(asset, ctype, set_asset, set_ctype):
     return ui.flex(
         ui.flex(
             ui.heading(
-                "Perps liquidity — Deribit vs OKX · Hyperliquid · Binance · "
-                f"Bybit: {asset} {family}",
+                f"Perps liquidity — {PD_REF_LABEL} vs {PD_OTHERS_TEXT}: {asset} {family}",
                 level=2,
                 margin="size-0",
             ),
@@ -1277,7 +1305,7 @@ def pd_header(asset, ctype, set_asset, set_ctype):
             gap="size-50",
         ),
         ui.flex(
-            pd_segmented("Asset", tuple(pd_lib.ASSETS), asset, set_asset),
+            pd_segmented("Asset", tuple(pd_assets), asset, set_asset),
             pd_segmented("Contract", tuple(pd_lib.CONTRACT_TYPES), ctype, set_ctype),
             gap="size-300",
         ),
@@ -1288,13 +1316,19 @@ def pd_header(asset, ctype, set_asset, set_ctype):
     )
 
 
-_PD_TABS = {"compare": "Deribit vs others", "prices": "Prices & basis", "volume": "Volume & flow"}
+_PD_TABS = {
+    "compare": f"{PD_REF_LABEL} vs others",
+    "prices": "Prices & basis",
+    "volume": "Volume & flow",
+}
 
 
 @ui.component
 def pd_app():
-    asset, set_asset = ui.use_state("BTC")
-    ctype, set_ctype = ui.use_state("linear")
+    asset, set_asset = ui.use_state(
+        PD_DEFAULT_ASSET if PD_DEFAULT_ASSET in pd_assets else (pd_assets[0] if pd_assets else "")
+    )
+    ctype, set_ctype = ui.use_state(PD_DEFAULT_CONTRACT)
     window, set_window = ui.use_state("5m")
     tab, set_tab = ui.use_state("compare")
 

@@ -1,6 +1,6 @@
 # Weekly update PRs, grouped per ecosystem to keep the noise down. Digest-pinned base images
 # (tag@sha256) are bumped together with their tag. Pins that must move together with code are
-# ignored here and bumped by hand (CLAUDE.md "Upgrading QuestDB or Deephaven"): cryptofeed
+# ignored here and bumped by hand (docs/operations.md "Upgrading QuestDB or Deephaven"): cryptofeed
 # (src/coinbase.py is ported to one release), pydeephaven (equals the Deephaven server version).
 version: 2
 updates:

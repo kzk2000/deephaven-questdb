@@ -25,92 +25,124 @@ import math
 from collections import deque
 from dataclasses import dataclass, field
 
-# =============================================================================
-# Venues and fees
-# =============================================================================
+import feeds_config
 
-# exchange column value -> display label
-VENUES = {
-    "COINBASE": "Coinbase",
-    "BITSTAMP": "Bitstamp",
-    "KRAKEN": "Kraken",
-    "DERIBIT": "Deribit",
-    "OKX": "OKX",
-    "BINANCE_FUTURES": "Binance",
-    "BYBIT": "Bybit",
-    "HYPERLIQUID": "Hyperliquid",
-}
+# =============================================================================
+# Venues and fees (config/feeds.yaml + config/exchanges/*.yaml through feeds_config)
+# =============================================================================
+#
+# Selection rule: the comparison covers one linear perpetual per exchange and base coin: the
+# first linear symbol rule of the exchange file names its quote (Deribit and Hyperliquid: USDC,
+# OKX, Binance and Bybit: USDT). Inverse contracts (different size / PnL units) and the other
+# quotes of an exchange (Bybit's USDC perps) are left out. A base coin is compared when at least
+# MIN_VENUES exchanges list it. USDC-vs-USDT pairs contain the USDT/USDC basis, which is not
+# FX-adjusted. A venue that updates slowly (Hyperliquid) shows STALE cells when its quote is
+# older than the guard.
 
-# Taker fees in bps per venue. Public headline schedules differ by tier and by product, so these
-# are presets, not facts: the dashboard lets you edit every number.
-#   retail: entry-tier taker schedule (rounded)
-#   pro:    high-volume tier, roughly 1-2 bps
-#   zero:   no fees, shows the raw (gross) edge
-FEE_PRESETS = {
-    "Retail": {
-        "Coinbase": 5.0,
-        "Bitstamp": 4.0,
-        "Kraken": 4.0,
-        "Deribit": 5.0,
-        "Deribit (USDC)": 5.0,
-        "OKX (USDT)": 5.0,
-        "Binance (USDT)": 4.5,
-        "Bybit (USDT)": 5.5,
-        "Hyperliquid (USDC)": 4.5,
-    },
-    "Pro": {
-        "Coinbase": 2.0,
-        "Bitstamp": 2.0,
-        "Kraken": 2.0,
-        "Deribit": 1.5,
-        "Deribit (USDC)": 1.5,
-        "OKX (USDT)": 2.0,
-        "Binance (USDT)": 1.7,
-        "Bybit (USDT)": 2.0,
-        "Hyperliquid (USDC)": 2.5,
-    },
-    "Zero": {},
-}
+DASHBOARD = "crossarb"  # the `dashboards` tag of a symbol
+MIN_VENUES = 2
+# Taker fee presets of the dashboard: label -> key of `fees_bps` in the exchange files. They are
+# presets, not facts: the dashboard lets you edit every number.
+#   retail: entry-tier taker schedule (rounded); pro: high-volume tier, roughly 1-2 bps;
+#   zero: no fees, shows the raw (gross) edge
+FEE_PRESET_KEYS = {"Retail": "retail", "Pro": "pro"}
+ZERO_PRESET = "Zero"
 DEFAULT_PRESET = "Pro"
-FALLBACK_FEE_BPS = 2.0  # a venue that is not in the table
+FALLBACK_FEE_BPS = feeds_config.FALLBACK_FEE_BPS  # a venue that is not in the table
 
 
-# Linear perpetuals on five venues, compared per underlying. Each venue lists one linear
-# contract per underlying: Deribit's and Hyperliquid's are USDC-quoted, the others USDT-quoted. Inverse (-USD-PERP)
-# contracts are excluded everywhere (different size/PnL units), and so are the venues' other quote
-# currencies (Bybit's USDC perps). Deribit and Hyperliquid are USDC-quoted, the rest USDT, so
-# USDC-vs-USDT pairs also contain the USDT/USDC basis; it is not FX-adjusted. A venue that
-# updates slowly (Hyperliquid) simply shows STALE cells when its quote is older than the guard.
-UNDERLYINGS = ("BTC", "ETH", "SOL")
-# exchange column value -> (quote currency, display label)
-LINEAR_PERP_VENUES = {
-    "DERIBIT": ("USDC", "Deribit (USDC)"),
-    "OKX": ("USDT", "OKX (USDT)"),
-    "BINANCE_FUTURES": ("USDT", "Binance (USDT)"),
-    "BYBIT": ("USDT", "Bybit (USDT)"),
-    "HYPERLIQUID": ("USDC", "Hyperliquid (USDC)"),
-}
-PERP_LABELS = tuple(label for _, label in LINEAR_PERP_VENUES.values())
-PERP_NOTE = (
-    "USDC venues (Deribit, Hyperliquid) vs USDT venues include the USDT/USDC price basis"
-    " (not FX-adjusted): most of their edge is that basis, not an arb"
-)
-_LABEL_QUOTE = {label: quote for quote, label in LINEAR_PERP_VENUES.values()}
+class Universe:
+    """Everything derived from one configuration: labels, compared contracts, fees."""
+
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.venue_labels = {ex.name: ex.display_name for ex in (v.exchange for v in cfg.venues)}
+        picked = cfg.linear_perp_per_exchange(DASHBOARD)
+        exchanges_of: dict = {}
+        for inst in picked:
+            exchanges_of.setdefault(inst.base, set()).add(inst.exchange)
+        self.underlyings = tuple(b for b, ex in exchanges_of.items() if len(ex) >= MIN_VENUES)
+        self.instruments = [i for i in picked if i.base in self.underlyings]
+        # exchange column value -> (quote currency, display label)
+        self.linear_venues: dict = {}
+        for inst in self.instruments:
+            label = f"{self.venue_labels[inst.exchange]} ({inst.quote})"
+            self.linear_venues[inst.exchange] = (inst.quote, label)
+        self.perp_labels = tuple(label for _, label in self.linear_venues.values())
+        self.label_quote = {label: quote for quote, label in self.linear_venues.values()}
+        self.fees = {name: {} for name in (*FEE_PRESET_KEYS, ZERO_PRESET)}
+        for ex in (v.exchange for v in cfg.venues):
+            labels = [ex.display_name]
+            if ex.name in self.linear_venues:
+                labels.append(self.linear_venues[ex.name][1])
+            for name, key in FEE_PRESET_KEYS.items():
+                if key in ex.fees_bps:
+                    for label in labels:
+                        self.fees[name][label] = ex.fees_bps[key]
 
 
-def is_cross_quote(buy_label: str, sell_label: str) -> bool:
+_universe: dict = {}
+
+
+def universe(cfg=None) -> Universe:
+    """The Universe of `cfg` (default: feeds_config.load()), built once per configuration."""
+    cfg = cfg if cfg is not None else feeds_config.load()
+    hit = _universe.get(id(cfg))
+    if hit is None or hit.cfg is not cfg:
+        _universe.clear()
+        hit = _universe[id(cfg)] = Universe(cfg)
+    return hit
+
+
+def underlyings(cfg=None) -> tuple:
+    return universe(cfg).underlyings
+
+
+def perp_labels(cfg=None) -> tuple:
+    """Display labels of the compared perps in display order ('Deribit (USDC)', ...)."""
+    return universe(cfg).perp_labels
+
+
+def fee_presets(cfg=None) -> dict:
+    """{preset name: {venue label: taker bps}}; 'Zero' is empty (every fee 0)."""
+    return universe(cfg).fees
+
+
+def basis_label(cfg=None) -> str:
+    """'USDC/USDT': the quotes of the compared contracts, when there is more than one."""
+    quotes = sorted(set(universe(cfg).label_quote.values()))
+    return "/".join(quotes) if len(quotes) > 1 else ""
+
+
+def perp_note(cfg=None) -> str:
+    """Why cross-quote pairs are dashed; empty when every compared contract has one quote."""
+    u = universe(cfg)
+    quotes = sorted(set(u.label_quote.values()))
+    if len(quotes) < 2:
+        return ""
+    first = [u.venue_labels[ex] for ex, (q, _) in u.linear_venues.items() if q == quotes[0]]
+    return (
+        f"{quotes[0]} venues ({', '.join(first)}) vs {' / '.join(quotes[1:])} venues include the "
+        f"{'/'.join(reversed(quotes))} price basis (not FX-adjusted): most of their edge is that "
+        "basis, not an arb"
+    )
+
+
+def is_cross_quote(buy_label: str, sell_label: str, cfg=None) -> bool:
     """True when the two venue labels are quoted in different stablecoins (USDC vs USDT), so
     their edge contains the USDT/USDC basis. Unknown labels are never cross-quote."""
-    qb, qs = _LABEL_QUOTE.get(buy_label), _LABEL_QUOTE.get(sell_label)
+    lq = universe(cfg).label_quote
+    qb, qs = lq.get(buy_label), lq.get(sell_label)
     return qb is not None and qs is not None and qb != qs
 
 
-def cross_quote_expr(buy_col: str, sell_col: str) -> str:
+def cross_quote_expr(buy_col: str, sell_col: str, cfg=None) -> str:
     """Deephaven boolean formula, `is_cross_quote` of two venue-label columns."""
+    label_quote = universe(cfg).label_quote
 
     def quote(col):
         expr = "``"
-        for label, q in reversed(list(_LABEL_QUOTE.items())):
+        for label, q in reversed(list(label_quote.items())):
             expr = f"{col} == `{label}` ? `{q}` : ({expr})"
         return f"({expr})"
 
@@ -118,73 +150,63 @@ def cross_quote_expr(buy_col: str, sell_col: str) -> str:
     return f"!{qb}.isEmpty() && !{qs}.isEmpty() && !{qb}.equals({qs})"
 
 
-def perp_membership(exchange: str, symbol: str):
-    """(underlying, venue label) of a stored quote, or None when it is not compared.
-
-    Only the linear contract of each venue for BTC / ETH / SOL: `X-USDC-PERP` on DERIBIT and
-    HYPERLIQUID, `X-USDT-PERP` on OKX, BINANCE_FUTURES and BYBIT.
-    """
-    spec = LINEAR_PERP_VENUES.get(exchange)
-    if spec is None:
-        return None
-    quote, label = spec
-    for base in UNDERLYINGS:
-        if symbol == f"{base}-{quote}-PERP":
-            return base, label
+def perp_membership(exchange: str, symbol: str, cfg=None):
+    """(underlying, venue label) of a stored quote, or None when it is not compared: only the
+    selected linear contract of each exchange (see the selection rule above)."""
+    for inst in universe(cfg).instruments:
+        if inst.exchange == exchange and inst.symbol == symbol:
+            return inst.base, universe(cfg).linear_venues[exchange][1]
     return None
 
 
-def membership_rows() -> list:
+def membership_rows(cfg=None) -> list:
     """Every valid (exchange display name, stored symbol, underlying, venue label): the join table
     the notebook uses to apply `perp_membership` to the live quotes."""
-    rows = []
-    for ex, (quote, label) in LINEAR_PERP_VENUES.items():
-        for base in UNDERLYINGS:
-            sym = f"{base}-{quote}-PERP"
-            assert perp_membership(ex, sym) == (base, label)
-            rows.append((venue_label(ex), sym, base, label))
-    return rows
+    u = universe(cfg)
+    return [
+        (u.venue_labels[i.exchange], i.symbol, i.base, u.linear_venues[i.exchange][1])
+        for i in u.instruments
+    ]
 
 
-def bbo_symbols() -> list:
-    """Stored symbols of the compared perps (`X-USDT-PERP` / `X-USDC-PERP`), for the server-side
-    filter of the `bbo` subscription: that table also holds spot top of book (`BTC-USD` of
-    Coinbase / Kraken), which must never reach the board. `perp_membership` (exchange + exact
-    symbol) is the second guard."""
-    return sorted({sym for _, sym, _, _ in membership_rows()})
+def bbo_symbols(cfg=None) -> list:
+    """Stored symbols of the compared perps, for the server-side filter of the `bbo`
+    subscription: that table also holds spot top of book (`BTC-USD` of Coinbase / Kraken), which
+    must never reach the board. `perp_membership` (exchange + exact symbol) is the second guard."""
+    return sorted({sym for _, sym, _, _ in membership_rows(cfg)})
 
 
-def book_symbols() -> list:
-    """Same symbols for the `orderbooks` subscription (Hyperliquid is stored as `-USDC-PERP` in
-    both tables): the table also holds every spot book and the other perps."""
-    return bbo_symbols()
+def book_symbols(cfg=None) -> list:
+    """Same symbols for the `orderbooks` subscription: the table also holds every spot book
+    and the other perps."""
+    return bbo_symbols(cfg)
 
 
-def venue_order(labels) -> list:
-    """Display order: Deribit, OKX, Binance, Bybit, Hyperliquid (then anything else alphabetically)."""
-    order = {lab: i for i, lab in enumerate(PERP_LABELS)}
+def venue_order(labels, cfg=None) -> list:
+    """Display order of the file (Deribit, OKX, Binance, Bybit, Hyperliquid), then anything else
+    alphabetically."""
+    order = {lab: i for i, lab in enumerate(perp_labels(cfg))}
     return sorted(labels, key=lambda v: (order.get(v, len(order)), v))
 
 
-def venue_label(exchange: str) -> str:
+def venue_label(exchange: str, cfg=None) -> str:
     """Display name of an `exchange` column value (unknown venues: Title Case)."""
-    if exchange in VENUES:
-        return VENUES[exchange]
-    return str(exchange).replace("_", " ").title()
+    cfg = cfg if cfg is not None else feeds_config.load()
+    return cfg.label(exchange)
 
 
-def preset_fees(preset: str, labels) -> dict:
+def preset_fees(preset: str, labels, cfg=None) -> dict:
     """Fee (bps) per venue label for a preset; every label present."""
-    table = FEE_PRESETS.get(preset, {})
-    if preset == "Zero":
+    if preset == ZERO_PRESET:
         return {lab: 0.0 for lab in labels}
+    table = fee_presets(cfg).get(preset, {})
     return {lab: float(table.get(lab, FALLBACK_FEE_BPS)) for lab in labels}
 
 
-def label_expr(column: str = "exchange") -> str:
+def label_expr(column: str = "exchange", cfg=None) -> str:
     """Deephaven formula mapping the exchange column to its display label."""
     expr = f"{column}.replace(`_`, ` `)"  # fallback for unknown venues
-    for ex, label in reversed(list(VENUES.items())):
+    for ex, label in reversed(list(universe(cfg).venue_labels.items())):
         expr = f"{column} == `{ex}` ? `{label}` : ({expr})"
     return expr
 
@@ -643,7 +665,7 @@ def kpi_tiles(rows, max_rows, stats_rows, threshold) -> tuple:
     best, net, mx_row, mx_net = k["best"], k["net"], k["mx_row"], k["mx_net"]
     n_in_money, n_basis, n_ep = k["n_in_money"], k["n_basis"], k["n_episodes"]
     if best:
-        best_sub = best["Pair"] + ("  (USDC/USDT basis)" if k["best_basis"] else "")
+        best_sub = best["Pair"] + (f"  ({basis_label()} basis)" if k["best_basis"] else "")
     else:
         best_sub = "every pair is stale" if rows else "waiting for quotes"
     return (

@@ -2,7 +2,9 @@
 
 QuestDB push subscriptions (the `qdb.pubsub` QuestDB plugin, see
 [../../questdb/plugin/README.md](../../questdb/plugin/README.md)) as Deephaven tables, ingested in Java.
-This is the Deephaven extension, three jars by function (below): `qdb-deephaven-push.jar` is the push-table part (it replaces polling with a push, and no Python is on the data path) and `qdb-deephaven-tds.jar` the Java TableDataService (a whole table of any size, history paged from QuestDB, new rows pushed).
+Three jars by function ([layout](#layout-one-jar-per-function)): `qdb-deephaven-push.jar` makes push tables (no polling,
+no Python on the data path) and `qdb-deephaven-tds.jar` is the Java TableDataService (a whole table of any size,
+history paged from QuestDB, new rows pushed).
 
 ```
 QuestDB applies a txn -> qdb.pubsub pushes a QWP RESULT_BATCH -> QuestDbSubscription (Java thread)
@@ -40,7 +42,7 @@ sees the table through Barrage, whose minimum update interval is 100 ms in compo
   already delivered (row hashes), so the table is exact across reconnects.
 - **Schema check on every (re)subscribe.** The first batch of each connection (with or without rows) is
   matched against the table's definition by column name and type: an added column is ignored and the rest
-  resumes exactly (a column added by ALTER used to shift the column indexes and misread the batch); a
+  resumes exactly; a
   dropped or retyped column fails with `schema of <t> changed (a column was dropped or retyped); recreate the
   table` in `lastProblem` and the log. The subscription then closes: `QuestDb.isLive(table)` /
   `qdb_live.push_live(table)` turns False and the next `push_table` call subscribes again (the crossarb
@@ -107,28 +109,12 @@ Run Deephaven with `EXTRA_CLASSPATH` listing the three jars plus `questdb-client
    only logs removal deprecation warnings, JDK 25 still allows it.)
 3. Re-run the latency/exactness harness in `test/` (`fresh.sh`, `measure.sh`, `verify.py`).
 
-## Measured
+## Measured and tested
 
-Historical setup (the first table; 2026-10): Deephaven 42.6 (server-jetty, JDK 25) and QuestDB 10.0.1 + qdb.pubsub in Docker, 2 vCPU.
-Latency is the age of each row (now minus its timestamp) when a Deephaven listener sees it;
-the timestamp is set when the row is created. The table has 300 rows/s, trades schema,
-DEDUP keys, and 1 % exact re-sends.
-
-| Deephaven refresh | client flush | arrival from QuestDB p50 / p99 | seen in Deephaven p50 / p99 |
-|---|---|---|---|
-| requestRefresh on push | 2 ms | 2.9 / 46 ms | 3.2 / 50 ms |
-| requestRefresh on push | 10 ms | 6.3 / 36 ms | 6.8 / 62 ms |
-| requestRefresh on push | 100 ms | 55 / 107 ms | 59 / 133 ms |
-| cycle-paced, 250 ms | 100 ms | 55 / 104 ms | 182 / 335 ms |
-| cycle-paced, 100 ms | 100 ms | 54 / 105 ms | 111 / 190 ms |
-
-On 43.1 (2026-12-05, QuestDB 10.1.0, a later run on the same harness, 300 rows/s, p50 / p99 seen in Deephaven, 43.1 vs 42.7 side by side): 58 / 108 ms vs 59 / 109 ms at a 100 ms flush, 10.4 / 31 ms vs 10.7 / 32 ms at a 10 ms flush.
-
-Deephaven adds about 0.3–3 ms on top of the push.
-
-Exactness (`test/verify.py` diffs Deephaven against QuestDB): every run matched exactly, with
-the same keys, no duplicates and the same values. That includes 100k rows at 5k rows/s, and a
-QuestDB restart mid-stream (4 resubscribes; 1,501 re-sent rows dropped; 0 lost).
+Deephaven adds about 0.3-3 ms on top of the push; with `requestRefresh` a 2 ms producer flush is seen in Deephaven
+at p50 3.2 ms, where a cycle-paced table would wait for the next 250 ms tick. `test/verify.py` diffs Deephaven
+against QuestDB: exact in every run, including 100k rows at 5k rows/s and a QuestDB restart mid-stream. All
+numbers: [docs/performance.md](../../../docs/performance.md#end-to-end-latency).
 
 `test/`: `run_dh.sh`, an app-mode Groovy script (`app.d/`), `trades_ingest.py`,
 `fresh.sh` (recreate the table and restart Deephaven), `measure.sh`, `matrix.sh`, `verify.py` and
@@ -144,8 +130,8 @@ directory as `-Dqdb.work`, run `trades_ingest.py` with `QDB_HTTP` set, then `QDB
 
 ## Java TableDataService (`qdb-deephaven-tds.jar`)
 
-`qdb_live.tds_table(table, history_seconds=600, settle_ms=None, symbols=None, ...)` is the default live
-table for a whole QuestDB table. Plan and status: [docs/plans/java-tds.md](../../../docs/plans/java-tds.md).
+`qdb_live.tds_table(table, history_seconds=600, settle_ms=0, symbols=None, ...)` is the default live
+table for a whole QuestDB table.
 
 ```python
 from qdb_live import tds_table
@@ -158,7 +144,7 @@ table (a notebook re-run), another option starts another one, kept until `tds_cl
 safe release point). A failure no retry fixes (table dropped or recreated, schema change, more than
 `max_late_rows` late rows) fails the Deephaven table, stops the stream (no resubscribing), the fold timer and the
 pool, and removes the instance: the next `tds_table` call starts a working one. Outages (QuestDB restart, network)
-are retried as before. Run `test/tds_lifecycle.py` for this against a disposable stack.
+are retried. Check: `test/tds_lifecycle.py` against a disposable stack.
 
 **What it serves.** Deephaven's TableDataService addresses rows by position, fetches each column lazily at
 different moments, re-reads pages it dropped and ignores a size that shrinks. So the table is a sequence of
@@ -177,14 +163,13 @@ always in RAM.
   whatever `history_seconds` is: formulas over object / array columns must be null-safe, e.g.
   `best_bid = bids == null ? NULL_DOUBLE : bids[0][0]` (an unguarded `bids[0][0]` throws a
   NullPointerException and the grid cannot open the table). Regression check: `test/tds/ttl_drop.py`; a clean
-  head (one location per partition, removed with it) is an open item in `docs/plans/java-tds.md`.
+  head (one location per partition, removed with it) is on the [roadmap](../../../docs/ROADMAP.md).
 - **Watermark and settle.** Rows below the watermark W are published, W = min(`now - settle`, newest pushed
   timestamp + 1) (`LiveIndex.Config.streamWatermark`, on by default). The second term matters: the shared writer
   stamps `trades`, `orderbooks`, `bbo` and `perps_liquidity` from one clock in commit order, so a later commit never
   holds an older stamp, but W = `now` alone ran ahead of the rows the writer had stamped since its last flush and
-  made them late in the next commit (2026-12-13, e2e, same stream side by side: 1,785 / 356 / 331 late rows on
-  trades / orderbooks / bbo in 6 min with W = `now`, settle raised to 100-160 ms; 0 / 0 / 0 with the stream
-  watermark, settle stays 0). `qdb_live.tds_table` defaults to `settle_ms=0` for every table. A table stamped by
+  made them late in the next commit ([measured](../../../docs/performance.md#java-tds-qdb_livetds_table)).
+  `qdb_live.tds_table` defaults to `settle_ms=0` for every table. A table stamped by
   something else (several client clocks, an exchange clock) needs a settle of at least its lateness.
 - **Late rows** (a row arriving below the watermark) are appended at the end, kept in RAM, never evicted, and
   bounded by `max_late_rows` (default 1,000,000); past it the table fails with an error that names the settle
@@ -220,10 +205,7 @@ side mirrors `PythonTableDataService` (`PartitionAwareSourceTable` + `AbstractTa
 
 ## Which Deephaven read path
 
-| Path | Use it for | Latency |
-|---|---|---|
-| `qdb_live.push_table` (push jar) | recent rows of one table, ticking tables, filtered symbols | a few ms to tens of ms (table above) |
-| `qdb_live.tds_table` (tds jar) | the whole table of any size, paged from QuestDB, exact, new rows pushed | the same as a push table: receipt -> listener p50 42-46 / p99 ~110 ms on trades, orderbooks, bbo (2026-12-13, e2e; [docs/performance.md](../../../docs/performance.md)) |
-| `qdb_feed.feed_query` / `feed_table` | views, `LATEST ON`, aggregates, dashboards (small state tables) | ~0.25 s, polls |
-
-Push needs the `qdb.pubsub` port (9010) and cannot read materialized views (they rewrite rows).
+Push table, TDS table, polled feed or static read: see the table in
+[docs/notebooks.md](../../../docs/notebooks.md#which-read-path). Push and TDS tables need the `qdb.pubsub` port
+(9010) and cannot read materialized views (they rewrite rows); their latency is the same (receipt → listener p50
+42-46 ms, p99 ~110 ms on trades, orderbooks and bbo).

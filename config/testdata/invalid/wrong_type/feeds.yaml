@@ -1,0 +1,7 @@
+defaults:
+  books: {depth: 20, interval_ms: 50}
+  health: {max_age_s: {trades: 120, orderbooks: 30, bbo: 30, perps_liquidity: 30}}
+venues:
+  - exchange: COINBASE
+    symbols: [BTC-USD]
+    trades: "yes"

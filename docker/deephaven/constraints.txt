@@ -2,4 +2,5 @@
 # tag pins everything else). Applied with `pip install -c`.
 # Regenerate deliberately with `make lock-deephaven`, then rebuild and run the tests.
 deephaven-plugin-tradingview-lightweight==0.1.0
+PyYAML==6.0.5
 questdb==6.1.0

@@ -3,6 +3,10 @@
 //! Dependencies point one way: `venues` -> `events` -> `book` / `derive` -> `rows` -> `writer`.
 //! Venue code knows nothing about QuestDB, and the writer knows nothing about venues.
 
+pub mod book;
+pub mod decimal;
+pub mod derive;
+pub mod events;
 pub mod instrument;
 pub mod rows;
 pub mod schema;

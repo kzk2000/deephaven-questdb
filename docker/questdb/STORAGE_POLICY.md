@@ -1,8 +1,8 @@
 # Storage policies: old partitions move to Parquet by themselves
 
 The QuestDB in this image is built from source with `questdb-patches/0001-storage-policies.patch`
-(currently rebased onto QuestDB 10.3.0). This repository implements storage-policy syntax
-in its custom build; this is not the upstream Enterprise implementation. Set
+(rebased onto QuestDB 10.3.0). It implements the storage-policy syntax in this repository's build; it is not
+the upstream Enterprise implementation. Set
 a policy once, and a background job keeps converting partitions to Parquet as they age. Queries,
 late (O3) rows, DEDUP and the pub/sub plugin keep working on converted partitions. With cold
 storage turned on, the same policy also moves partitions to an object store and drops them there
@@ -58,28 +58,15 @@ SHOW CREATE TABLE trades;                    -- includes STORAGE POLICY(...)
   `storage.policy.check.interval` (default 5 min; `QDB_STORAGE_POLICY_CHECK_INTERVAL=60000` is set only
   in `docker-compose.cold.yml`, for 1 min) and right after a `SET` / `CREATE` / `ENABLE`. Failed tables are
   retried after `storage.policy.retry.interval` (10 s). `storage.policy.worker.count=0` turns it off.
-- WAL tables (since 10.2.0): the job hands each aged partition to QuestDB's own partition
+- WAL tables: the job hands each aged partition to QuestDB's own partition
   compaction job (`PartitionCompactionRequestQueue.tryRequestParquetConversion`, the hook the
   Enterprise policy uses). That job encodes the logical partition off a reader snapshot (split and
   composite folders folded into one file) and has the writer swap it in only if no source folder
   changed meanwhile; otherwise the next pass asks again. WAL apply never waits for the encode.
   `storage_policies().converted_partitions` counts a WAL partition on the pass after its swap (up
-  to one retry interval later). Up to 10.1.0 the patch ran its own three-step encode (prepare,
-  mark ready, switch), whose `TableWriter` methods 10.2.0 removed. Non-WAL tables convert under
-  the writer, as before.
+  to one retry interval later). Non-WAL tables convert under the writer.
 - The policy is a small `_storage_policy` file in the table's directory: it follows `RENAME TABLE`
   and goes with `DROP TABLE`.
-
-## Tested (2026-10-18; QuestDB 10.0.1 + this patch, outside Docker)
-
-31 functional checks (syntax and errors, WAL and non-WAL conversion, ageing, late rows into Parquet
-partitions, ENABLE/DISABLE/DROP, CTAS, RENAME, DROP TABLE, SHOW CREATE TABLE, mat views); data
-identical before and after conversion for every column type (checksums, incl. decimal, arrays,
-binary, uuid, long256); 40 s of ILP ingest at ~9k rows/s with 20 % O3 rows into the partitions being
-converted: 356,500 rows sent = stored, no duplicates, no WAL apply stall; `kill -9` during an encode
-recovers on restart; the pub/sub plugin starts and runs alongside. The Docker build itself (Maven
-inside `docker compose build`) was not run in that session (no Maven Central access); the image
-has been built since, see "Current validation".
 
 ## Limits
 
@@ -90,9 +77,15 @@ has been built since, see "Current validation".
 - The plugin's `HISTOGRAM` (used by the Java TDS to count history) reads native partitions only, so
   Parquet history is counted over SQL there; push subscriptions are unaffected (they read the WAL).
 
-## Current validation
+## Tests
 
-10.2.0 (2026-12-05): all 31 checks of `questdb-patches/test/storage_policy.sh` pass on the
-`questdb-pubsub:10.2.0-test` image (the "status counts conversions" check now polls, see the
-lag above). The October 26 review passed all 31 functional checks on the 10.1.0 custom image.
-The script exits nonzero when a check fails. The older results above remain historical (the review report is retired, see `docs/history/README.md`).
+`questdb-patches/test/storage_policy.sh` runs the functional checks against a QuestDB started with short check /
+retry intervals (see its header; it exits nonzero when a check fails): syntax and errors, WAL and non-WAL
+conversion, ageing, late rows into Parquet partitions, ENABLE / DISABLE / DROP, CTAS, RENAME, DROP TABLE,
+`SHOW CREATE TABLE`, materialized views, 5 MINUTES partitions. It passed on every QuestDB version the patch was
+rebased onto, last on 10.3.0 (2026-12-14).
+
+Checked once by hand on the first version of the patch (2026-10, QuestDB 10.0.1): data identical before and after
+conversion for every column type (checksums, incl. decimal, arrays, binary, uuid, long256); 40 s of ILP ingest at
+~9k rows/s with 20 % O3 rows into the partitions being converted: 356,500 rows sent = stored, no duplicates, no WAL
+apply stall; `kill -9` during an encode recovers on restart.

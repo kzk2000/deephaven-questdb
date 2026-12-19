@@ -22,10 +22,6 @@ import oauth
 ORIGIN = "https://dh.example.com"
 
 
-def hdrs(**kw):
-    return {k.replace("_", "-"): v for k, v in kw.items()}
-
-
 class Headers(dict):
     def get(self, k, d=None):
         for key, v in self.items():
@@ -330,6 +326,7 @@ class PidsLimitTest(unittest.TestCase):
         c = SimpleNamespace(
             image="i",
             shared_notebooks=None,
+            config_dir="/repo/config",
             questdb_host="q",
             network="n",
             routing="subdomain",
@@ -346,6 +343,13 @@ class PidsLimitTest(unittest.TestCase):
             c, name="dh-a", user="a", mem=1 << 30, cpus=1, labels={}, binds=[], env=[]
         )
         self.assertEqual(body["HostConfig"]["PidsLimit"], 777)
+        # the ingest configuration is mounted read-only in every user server and app container
+        self.assertIn("/repo/config:/config:ro", body["HostConfig"]["Binds"])
+        c.config_dir = None
+        body, _ = containers.container_body(
+            c, name="dh-a", user="a", mem=1 << 30, cpus=1, labels={}, binds=[], env=[]
+        )
+        self.assertFalse([b for b in body["HostConfig"]["Binds"] if b.endswith(":/config:ro")])
         self.assertNotIn("PORTAL_PIDS_LIMIT_ABSENT", os.environ)
         del cfg
 

@@ -234,18 +234,18 @@ def test_membership_rows_cover_five_venues_three_underlyings():
     rows = lib.membership_rows()
     assert len(rows) == 15
     assert {r[2] for r in rows} == {"BTC", "ETH", "SOL"}
-    assert {r[3] for r in rows} == set(lib.PERP_LABELS)
+    assert {r[3] for r in rows} == set(lib.perp_labels())
     assert ("Binance", "ETH-USDT-PERP", "ETH", "Binance (USDT)") in rows
     assert ("Deribit", "SOL-USDC-PERP", "SOL", "Deribit (USDC)") in rows
 
 
 def test_perp_fees_and_order():
     for preset in ("Retail", "Pro"):
-        for label in lib.PERP_LABELS:
-            assert label in lib.FEE_PRESETS[preset]
+        for label in lib.perp_labels():
+            assert label in lib.fee_presets()[preset]
     assert lib.preset_fees("Pro", ["Bybit (USDT)"])["Bybit (USDT)"] == 2.0
-    assert lib.venue_order(list(reversed(lib.PERP_LABELS))) == list(lib.PERP_LABELS)
-    assert lib.PERP_LABELS[-1] == "Hyperliquid (USDC)"
+    assert lib.venue_order(list(reversed(lib.perp_labels()))) == list(lib.perp_labels())
+    assert lib.perp_labels()[-1] == "Hyperliquid (USDC)"
 
 
 # --- presentation logic ---------------------------------------------------------------------
@@ -363,3 +363,41 @@ def test_live_model_text_and_change_detection():
     assert t[2][1:3] == ("-", "fresh quotes only") and t[3][1] == "0"
     empty = lib.live_model([], 0.5)
     assert empty[0][0][1:3] == ("-", "waiting for quotes") and empty[1] == () and empty[2] == ()
+
+
+# --- the config drives the compared universe ----------------------------------------------------
+
+import feeds_config  # noqa: E402
+
+_CONFIG = Path(__file__).resolve().parents[4] / "config"
+
+
+def _cfg(case):
+    return feeds_config.load(_CONFIG / "testdata" / "valid" / case, _CONFIG / "exchanges")
+
+
+def test_universe_of_the_shipped_config():
+    assert lib.underlyings() == ("BTC", "ETH", "SOL")
+    assert lib.basis_label() == "USDC/USDT"
+    assert lib.perp_note().startswith("USDC venues (Deribit, Hyperliquid) vs USDT venues")
+    assert lib.label_expr("exchange").count("?") == 8
+    assert lib.preset_fees("Retail", ["Coinbase", "Deribit (USDC)"]) == {
+        "Coinbase": 5.0,
+        "Deribit (USDC)": 5.0,
+    }
+
+
+def test_a_new_ticker_joins_the_board_and_a_removed_exchange_leaves_it():
+    extra = _cfg("extra_ticker")
+    assert lib.underlyings(extra) == ("BTC", "ETH", "SOL", "DOGE")
+    assert ("OKX", "DOGE-USDT-PERP") not in {(r[0], r[1]) for r in lib.membership_rows(extra)}
+    assert ("Binance", "DOGE-USDT-PERP", "DOGE", "Binance (USDT)") in lib.membership_rows(extra)
+    fewer = _cfg("fewer_exchanges")
+    assert "OKX (USDT)" not in lib.perp_labels(fewer)
+    assert lib.perp_membership("OKX", "BTC-USDT-PERP", fewer) is None
+    assert lib.perp_labels(fewer) == (
+        "Deribit (USDC)",
+        "Binance (USDT)",
+        "Bybit (USDT)",
+        "Hyperliquid (USDC)",
+    )

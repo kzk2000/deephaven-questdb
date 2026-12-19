@@ -1,0 +1,22 @@
+# Bitstamp spot, WebSocket v2.
+exchange: BITSTAMP
+display_name: Bitstamp
+color: "#8a8f98"
+docs: https://www.bitstamp.net/websocket/v2/   # UNCONFIRMED: the page returned no text when fetched 2026-12-19
+channels: [trades, books]               # no ticker channel is used
+connection:
+  endpoints:
+    public: wss://ws.bitstamp.net               # from the docs link above as recorded in fixtures/bitstamp
+  # UNCONFIRMED: subscription limits are not in the text we could read; 100 is our choice.
+  max_symbols_per_connection: 100
+  # UNCONFIRMED: no ping rule found. The server may send bts:request_reconnect; handle it.
+  silence_timeout_s: 60           # our choice
+symbols:
+  # channels are live_trades_btcusd, order_book_btcusd: lower case
+  - {match: "{base}-{quote}", native: "{base}{quote}", native_case: lower, quote: USD, contract: spot, unit: BASE}
+books:
+  levels: 100                     # order_book: 100 per side in the snapshots recorded 2026-12-19
+  whole_book: false
+  note: "Bitstamp's order_book channel publishes the top 100 levels per side."
+health: {}
+fees_bps: {retail: 4.0, pro: 2.0}

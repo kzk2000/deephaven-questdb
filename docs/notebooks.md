@@ -1,7 +1,7 @@
 # Notebooks and the Python libraries
 
 Directory: `data/deephaven/notebooks/` (in the base stack `/data/storage/notebooks`, on PYTHONPATH; in a personal
-server `notebooks/shared`, read-only). Short list: [notebooks README](../data/deephaven/notebooks/README.txt).
+server `notebooks/shared`, read-only).
 
 ## Which read path
 
@@ -40,24 +40,36 @@ cannot read materialized views (views rewrite buckets).
   default; `capacity=None` opts into unbounded append-only; rows appear within ~0.25 s and late rows are appended,
   not left out); `feed_query(sql, key_columns, poll_seconds=1.0, ...)` for the current result of any SQL (a view,
   `LATEST ON`, a rolling aggregate), publishing only rows whose values changed and keeping one row per key.
-  Materialized views can rewrite buckets (and the period views lag the open one), so they are read through
-  `feed_query`. Compute belongs in QuestDB views (`perps_trades_10s`, `perps_liquidity`, `perps_liquidity_1m`, TTL
-  2-3 days); Deephaven should only hold small state tables.
+  Materialized views rewrite buckets, so they are read through `feed_query`. Compute belongs in QuestDB views
+  (`perps_trades_10s`, `perps_liquidity_1m`); Deephaven should only hold small state tables.
 - `qdb_auth.py`: `conf(...)` (adds the bearer token when `QDB_TOKEN_FILE` / `QDB_TOKEN` is set) and `host()`
   (`QDB_HOST`, default `questdb`; the portal sets it in user and app containers).
 - `qdb_apps.py`: `published(app, table)` consumes a published app's table after portal authorization.
+- `feeds_config.py`: the one reader of `config/feeds.yaml` and `config/exchanges/*.yaml` (folder: env
+  `FEEDS_CONFIG_DIR`, default `/config`; typed, cached per file mtime, errors name file and key; needs PyYAML only,
+  Python >= 3.12). Selection rules: `spot_symbols()` / `spot_exchanges()` (spot chart), `perp_assets(dashboard,
+  min_venues)`, `linear_perp_per_exchange(dashboard)` (arbitrage board: one linear contract per exchange and base
+  coin, the quote of the exchange's first linear symbol rule). A symbol's `dashboards: [...]` tag limits it.
+  Display names, colours, fees, coverage notes and freshness limits live in the exchange files. A notebook started
+  without a configured ticker shows an empty table; preferences (`PD_REF_DEFAULT`, `PREFERRED_SYMBOL`) fall back to
+  the first configured one. `tests/unit/test_no_hardcoded_venues.py` fails when an exchange name or ticker literal
+  comes back into the notebooks, libs or `scripts/health_check.py`.
 - `crossarb_lib.py`, `perps_dash_lib.py`: dashboard logic (unit tested in `docker/cryptofeed/tests/unit/`).
 
 ## Notebooks
 
-Top level: `trades_live_push.py` (Java push), `orderbooks_live.py` (Java TDS: binds `orderbooks`,
-`history_seconds=900`, adds `latency_seconds` from `receipt_timestamp`), `ingest_dashboard.py` (worker health from
-`ingest_health`), `trades_chart_live.py` (TradingView candles + volume, tick lines; `tds_table("trades",
-history_seconds=600)`; the `tvl` plugin (0.1.0 pinned; 0.0.1 had no `tvl.legend`); candles are binned with `agg_by` because the
-plugin's `auto_bin` produced a 0-based price axis), `perps_dashboard.py`, `crossarb_dashboard.py`.
-`examples/`: `trades_static.py` binds `trades_static`, `orderbooks_static.py` binds `orderbooks_static`,
-`trades_chart_simple.py`, `trades_live_paged_history.py` (Java TDS), `portal_publish_demo.py`. Live notebooks bind
-`trades` / `orderbooks`.
+The list of scripts, with one line each, is the [notebooks README](../data/deephaven/notebooks/README.txt) (it is
+also what a user sees in the File Explorer). Notes beyond it:
+
+- `orderbooks_live.py` binds `orderbooks` with `history_seconds=900` and adds `latency_seconds` from
+  `receipt_timestamp`.
+- `trades_chart_live.py` uses `tds_table("trades", history_seconds=600)` and the `tvl` plugin
+  (`deephaven-plugin-tradingview-lightweight` 0.1.0, pinned); candles are binned with `agg_by` because the plugin's
+  `auto_bin` produced a 0-based price axis.
+- `ingest_dashboard.py` reads worker health from `ingest_health`.
+
+Notebooks that need the config run with `/config` mounted (base compose, tenants, portal servers and published
+apps: `PORTAL_CONFIG_DIR`); outside a container set `FEEDS_CONFIG_DIR=<repo>/config`.
 
 ### Perps dashboard
 
@@ -67,13 +79,10 @@ plugin's `auto_bin` produced a 0-based price axis), `perps_dashboard.py`, `cross
 QuestDB views, polled by `qdb_feed.feed_query` (~2k rows in Deephaven, no raw ticks).
 
 deephaven.ui quirks: memoized components with event handlers stop responding to clicks; `use_table_data` keeps its
-first table, so key components by selection. That keying has a cosmetic cost: when a keyed component unmounts (coin
-switch, fee preset on the crossarb dashboard; any `use_table_data` component), a table update already handed to the
-thread pool still calls the dead context's `use_state` setter, so deephaven-plugin-ui 0.44.1 logs
-`KeyError: 'Key 0 not initialized'` / `'Key 1 ...'` (the two `use_state`s inside `use_table_data`;
-`RenderContext.set_state` via `ElementMessageStream._process_callable_queue`). Measured 4 tracebacks for one coin
-switch + one preset click, 0 per minute while idle; nothing breaks. It is upstream (no issue found in
-deephaven/deephaven-plugins); the only code-side fix would be not re-keying, which `use_table_data` does not allow.
+first table, so components are keyed by selection. The keying has a cosmetic cost: when a keyed component unmounts
+(coin switch, fee preset on the crossarb dashboard), an update already handed to the thread pool calls the dead
+context's state setter and deephaven-plugin-ui 0.44.1 logs `KeyError: 'Key 0 not initialized'`. Nothing breaks; it
+is an upstream behaviour.
 
 ### Cross-exchange arbitrage board
 
@@ -95,20 +104,14 @@ per-venue latest quote is `agg sorted_last` on it (merging the `orderbooks` and 
   `crossarb_lib`); episode changes go through a table publisher into a `ring_table` of 20,000 rows; the log and
   stats read the newest 5,000 episodes snapshotted on the 0.2 s pair-sample trigger (same cycle as the samples),
   cut to the same window; the `time_table` triggers are blink tables; both push subscriptions carry `symbols=`.
-- Browser path of the KPI tiles and the matrix: one "board" table per underlying (its pairs + the 6-minute max +
+- Browser path of the KPI tiles and the matrix: one "board" table per underlying (its pairs, the 6-minute max and
   the episode statistics joined on as columns) and one table listener per underlying (`CaLive`, shared by every
   browser tab) that runs in the update cycle, builds the displayed text (`crossarb_lib.live_model`) and sets the
-  components' state only when that text changed: one render and one document patch per visible change. They used
-  `ui.use_table_data` on four tables: each update copied its table to pandas on deephaven.ui's single executor
-  thread (`deephaven.server.executors`: "serial" and "concurrent" share ONE server thread for every widget and
-  tab), after waiting for the update graph's shared lock, and re-rendered once per table, so a sample cost several
-  renders and whole-document patches per tab (the browser rebuilds the whole element tree per patch). Measured
-  before (e2e, loaded host): KPI sample -> tile in the browser p50 1061 / p90 1742 ms. Measure with
-  `docker/e2e/crossarb_tile_latency.py --url <deephaven>` (read-only, Playwright + Chrome). The history chart
-  then dominated: at 2 Hz with plotly's WebGL lines (the default above a row count) the browser's main thread was
-  busy (long tasks p90 250-320 ms) and each patch waited for it. Now 1 Hz (`CA_HIST_SAMPLE`, ring 18,000 rows =
-  6 min) and `render_mode="svg"`: receipt -> tile p50 / p90 0.78-1.15 / 1.04-1.65 s -> 0.34 / 0.50 s, long tasks
-  p90 86 ms (e2e, Deephaven capped at 2 CPUs, 120 s each, final release check 2026-12-14).
+  components' state only when that text changed. Do not go back to `ui.use_table_data` here: each update copies
+  its table to pandas on deephaven.ui's single executor thread and re-renders once per table. The history chart is
+  sampled at 1 Hz (`CA_HIST_SAMPLE`, ring of 18,000 rows = 6 min) with `render_mode="svg"`: plotly's WebGL lines at
+  2 Hz kept the browser's main thread busy. Numbers: [performance.md](performance.md#reads); measure with
+  `docker/e2e/crossarb_tile_latency.py --url <deephaven>` (read-only, Playwright + Chrome).
 - `ca_hist_raw` is `ring_table(blink tick view .join(pairs, on=[]))`: `snapshot_when(blink_trigger, history=True)`
   throws `AssertionFailure updateToSend.removed.empty()` (removals reach the append-only result), and a
   `ring_table` of an append-only parent never frees it.
@@ -117,9 +120,13 @@ per-venue latest quote is `agg sorted_last` on it (merging the `orderbooks` and 
 
 ## Java TDS in notebooks
 
-`history_seconds` bounds how far back a table starts; keep it below the table's TTL (`orderbooks` keeps 1-2 h, the
-notebook uses 900 s). A table keeps every row since it started, so once QuestDB's TTL drops a partition under
-published rows (orderbooks: about an hour after start) those rows read as null rows (`missing_rows`, one WARN):
-keep formulas over array / object columns null-safe (`orderbooks_live.py`: `bids == null ? NULL_DOUBLE : bids[0][0]`). Counters: `table.stats()` (late_rows, missing_rows, settle_ms, lag_ms, ...). A refused
-`SUBSCRIBE ... PROGRESS` or `HISTOGRAM ... WHERE` fails `tds_table` at start ("the QuestDB pub/sub plugin (qdb.pubsub) is too old"): the QuestDB image
-must carry the current plugin. A DH editor closing a notebook writes its buffer back to the file (see CLAUDE.md).
+`history_seconds` bounds how far back a table starts; keep it below the table's TTL (`orderbooks` keeps about an
+hour, the notebook uses 900 s). A table keeps every row since it started, so once QuestDB's TTL drops a partition
+under published rows (orderbooks: about an hour after start) those rows read as null rows (`missing_rows`, one
+WARN): keep formulas over array / object columns null-safe (`orderbooks_live.py`:
+`bids == null ? NULL_DOUBLE : bids[0][0]`). Counters: `table.stats()`. If `tds_table` fails at start with "the
+QuestDB pub/sub plugin (qdb.pubsub) is too old", rebuild the QuestDB image. Design and options:
+[Deephaven plugin](../docker/deephaven/plugin/README.md#java-tabledataservice-qdb-deephaven-tdsjar).
+
+Closing a notebook in the Deephaven editor writes its buffer back to the file: close it there before editing the
+file from outside.

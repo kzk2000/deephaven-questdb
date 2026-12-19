@@ -98,14 +98,6 @@ def test_walk_book_truncated_when_order_exceeds_book():
     assert slip == pytest.approx((ASK_PX.mean() / 100 - 1) * 1e4)
 
 
-def test_parse_symbol():
-    assert lib.parse_symbol("BTC-USD-PERP") == ("BTC", "USD", "inverse")
-    assert lib.parse_symbol("ETH-USDT-PERP") == ("ETH", "USDT", "linear")
-    assert lib.parse_symbol("BTC-USDC-PERP") == ("BTC", "USDC", "linear")
-    with pytest.raises(ValueError):
-        lib.parse_symbol("BTC-USD")
-
-
 def test_family_rows_cover_all_venues():
     btc_inverse = {r["exchange"] for r in lib.family_rows("BTC", "inverse")}
     assert btc_inverse == {"DERIBIT", "OKX", "BYBIT"}
@@ -185,7 +177,7 @@ def test_labels_and_ratio():
 
 
 def test_every_venue_explains_its_book_coverage():
-    for venue in lib.VENUES:
+    for venue in lib.venues():
         assert venue.coverage_note, venue.exchange
         assert lib.coverage_note(venue.exchange) == venue.coverage_note
     assert "20 levels" in lib.coverage_note("BINANCE_FUTURES")
@@ -267,3 +259,45 @@ def test_fmt_reach_and_signed_color():
     assert lib.signed_color(1.0, 0.0, "up", "down", "muted") == "up"
     assert lib.signed_color(-1.0, 0.0, "up", "down", "muted") == "down"
     assert lib.signed_color(0.05, 0.1, "up", "down", "muted") is None
+
+
+# --- the config drives the venue registry -------------------------------------------------------
+
+import feeds_config  # noqa: E402
+
+_CONFIG = Path(__file__).resolve().parents[4] / "config"
+
+
+def _cfg(case):
+    return feeds_config.load(_CONFIG / "testdata" / "valid" / case, _CONFIG / "exchanges")
+
+
+def test_registry_of_the_shipped_config():
+    assert lib.assets() == ("BTC", "ETH")  # SOL is tagged for crossarb only
+    assert [v.exchange for v in lib.venues()] == [
+        "DERIBIT",
+        "OKX",
+        "BINANCE_FUTURES",
+        "BYBIT",
+        "HYPERLIQUID",
+    ]
+    rows = lib.instrument_rows()
+    assert len(rows) == 18 and {r["Asset"] for r in rows} == {"BTC", "ETH"}
+    bybit_usdc = next(
+        r for r in rows if r["symbol"] == "BTC-USDC-PERP" and r["exchange"] == "BYBIT"
+    )
+    assert bybit_usdc["Alt"] and bybit_usdc["Series"] == "Bybit USDC"
+    assert not next(r for r in rows if r["symbol"] == "BTC-USDT-PERP")["Alt"]
+    assert lib.spot_reference_exchanges() == ("COINBASE", "BITSTAMP", "KRAKEN")
+    assert lib.venue_colors()["Deribit"] == ("#4f9cf9", "#4f9cf9")
+
+
+def test_a_new_ticker_shows_up_and_a_removed_exchange_disappears():
+    extra = _cfg("extra_ticker")
+    assert "DOGE" in lib.assets(extra)
+    assert {r["symbol"] for r in lib.instrument_rows(extra) if r["Asset"] == "DOGE"} == {
+        "DOGE-USDT-PERP"
+    }
+    fewer = _cfg("fewer_exchanges")
+    assert "OKX" not in {v.exchange for v in lib.venues(fewer)}
+    assert lib.spot_reference_exchanges(fewer) == ("COINBASE", "BITSTAMP")

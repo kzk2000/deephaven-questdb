@@ -15,6 +15,10 @@ import pytest
 # Deephaven IDE shows, so cached bytecode there would appear in its file explorer.
 sys.dont_write_bytecode = True
 
+# The notebook libs read config/ through lib/feeds_config.py (default folder /config, as in the
+# containers): point it at the repository's copy.
+os.environ.setdefault("FEEDS_CONFIG_DIR", str(Path(__file__).resolve().parents[3] / "config"))
+
 # Add src directory to path
 src_path = Path(__file__).parent.parent / "src"
 sys.path.insert(0, str(src_path))
