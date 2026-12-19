@@ -11,6 +11,10 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 set -a; . ./.env; set +a
 PREFIX=${PORTAL_GROUP_PREFIX:-qdb-}
+# POST to the portal's loopback-only admin endpoint; prints its answer, fails when it cannot be reached
+portal_post() {
+  docker exec portal python3 -c "import sys,urllib.parse,urllib.request;print(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8080/internal/'+sys.argv[1]+'?user='+urllib.parse.quote(sys.argv[2]),method='POST'),timeout=60).read().decode(),end='')" "$1" "$2"
+}
 kc() { docker exec -i keycloak /opt/keycloak/bin/kcadm.sh "$@"; }
 kc config credentials --server http://localhost:8080 --realm master --user admin \
   --password "$KEYCLOAK_ADMIN_PASSWORD" >/dev/null
@@ -44,6 +48,8 @@ case "${1:-}" in
       kc update "users/$ID/groups/$GID" -r qdb -s realm=qdb -s userId="$ID" -s groupId="$GID" -n
     done
     echo "$U: groups $G"
+    # an earlier `disable` leaves a marker in the portal that refuses the user's old sessions
+    portal_post reenable "$U" || echo "warning: portal not reached; if $U was disabled before, run: docker exec portal python3 -c \"import urllib.request;urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8080/internal/reenable?user=$U',method='POST'))\"" >&2
     ;;
   disable)
     U=${2:?usage: sso-user.sh disable <user>}
@@ -51,10 +57,16 @@ case "${1:-}" in
     ID=$(uid "$U"); [ -n "$ID" ] || { echo "no such user"; exit 1; }
     kc update "users/$ID" -r qdb -s enabled=false
     kc create "users/$ID/logout" -r qdb -s realm=qdb >/dev/null 2>&1 || true   # end their sessions
-    # revoke Claude connectors/tokens and stop their server (falls back to docker stop)
-    docker exec portal python3 -c "import sys,urllib.parse,urllib.request;print(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8080/internal/offboard?user='+urllib.parse.quote(sys.argv[1]),method='POST')).read().decode(),end='')" "$U" 2>/dev/null \
-      || docker stop "dh-$U" >/dev/null 2>&1 || true
-    echo "$U disabled, server stopped"
+    # revoke Claude connectors/tokens, mark the user offboarded, stop their server
+    if portal_post offboard "$U" 2>/dev/null; then
+      echo "$U disabled, server stopped"
+    else
+      docker stop "dh-$U" >/dev/null 2>&1 || true
+      echo "$U is disabled in Keycloak, but the portal offboard FAILED: Claude grants, app keys and the" >&2
+      echo "portal marker are not updated (grants and tokens stay valid up to 7 days). Fix the portal," >&2
+      echo "then run this command again." >&2
+      exit 1
+    fi
     ;;
   list)
     kc get users -r qdb --fields username,enabled --format csv --noquotes

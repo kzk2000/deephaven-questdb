@@ -128,9 +128,17 @@ class ProxyUsers:
         st["last_seen"] = time.time()
         return old != groups, old
 
+    def offboarded(self, name):
+        """True from an offboarding until an administrator re-enables the user (`reenable`): their
+        old session must not bring back groups, apps or tokens."""
+        return bool((self.state.get(name) or {}).get("offboarded_at"))
+
+    def reenable(self, name):
+        return (self.state.get(name) or {}).pop("offboarded_at", None) is not None
+
     def get(self, name):
         st = self.state.get(name)
-        if not st or not st.get("groups"):
+        if not st or not st.get("groups") or st.get("offboarded_at"):
             return None
         mem, cpus = limits_for(self.cfg, st["groups"])
         return User(name, None, st["groups"], mem, cpus)

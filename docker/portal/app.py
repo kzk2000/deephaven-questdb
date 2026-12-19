@@ -56,8 +56,13 @@ class App:
         if not old:
             u = self.users.get(user)
             old = list(u.groups) if u is not None else []
-        if st is not None and self.cfg.auth == "proxy":
+        if self.cfg.auth == "proxy":
+            # tombstone: the leaver's old session (oauth2-proxy accepts it for minutes) must not
+            # restore anything; `reenable` clears it (sso-user.sh add / POST /internal/reenable)
+            st = self.servers.state.setdefault(user, {})
             st["groups"] = []
+            st["offboarded_at"] = time.time()
+            self.servers._save_state()
         try:
             self.executor.reset(user)
         except Exception:
@@ -71,6 +76,13 @@ class App:
         finally:
             self.servers.stop(user)
         return n, napps, failures
+
+    def reenable(self, user):
+        """An administrator lets an offboarded user back in. True when there was a tombstone."""
+        had = self.cfg.auth == "proxy" and self.users.reenable(user)
+        if had:
+            self.servers._save_state()
+        return had
 
     def mcp_user_ok(self, user):
         """MCP calls act with the groups seen at the user's last portal sign-in; refuse when that is old

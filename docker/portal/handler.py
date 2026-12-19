@@ -6,6 +6,7 @@ routes in `routes_apps`; both are mixed into `Handler`.
 
 import hmac
 import json
+import re
 import sys
 import urllib.parse
 from http.cookies import SimpleCookie
@@ -94,6 +95,11 @@ class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
                 None,
                 f"The user name {name!r} cannot be used here (lower case letters, digits, _ . -).",
             )
+        if self.app.users.offboarded(name):
+            return None, (
+                f"{name} was offboarded. Ask an administrator to let you back in "
+                "(sso-user.sh add, which also clears the offboarding)."
+            )
         groups = self.app.users.map_groups(
             (self.headers.get("X-Auth-Request-Groups") or "").split(",")
         )
@@ -132,7 +138,8 @@ class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
         return self.reply(403, b"not your server", "text/plain")
 
     def log_message(self, fmt, *args):
-        sys.stdout.write("%s %s\n" % (self.address_string(), fmt % args))
+        line = re.sub(r"psk=[^&\s\"]*", "psk=...", fmt % args)  # the server key never reaches the log
+        sys.stdout.write("%s %s\n" % (self.address_string(), line))
 
     # -- routes
     def do_GET(self):
@@ -197,6 +204,8 @@ class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path == "/internal/offboard":  # loopback only, no cookie
             return self._offboard()
+        if path == "/internal/reenable":
+            return self._reenable()
         if not self._same_origin():
             return self.reply(403, b"cross-site request refused", "text/plain")
         if self.app.cfg.auth == "proxy":
@@ -305,6 +314,18 @@ class Handler(ClaudeRoutes, AppsRoutes, BaseHTTPRequestHandler):
                 + "\n"
             )
         return self.reply(200, msg.encode(), "text/plain")
+
+    def _reenable(self):
+        """POST /internal/reenable?user=x from inside the portal container (sso-user.sh add): clear the
+        offboarding of a user an administrator lets back in; the next sign-in restores their groups."""
+        if self.client_address[0] not in ("127.0.0.1", "::1"):
+            return self.reply(403, b"forbidden", "text/plain")
+        user = self._query().get("user", "")
+        if not NAME_RE.match(user):
+            return self.reply(400, b"bad user", "text/plain")
+        had = self.app.reenable(user)
+        msg = "re-enabled" if had else "was not offboarded"
+        return self.reply(200, f"{user}: {msg}\n".encode(), "text/plain")
 
     def _home(self, user):
         app = self.app
