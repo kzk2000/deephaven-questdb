@@ -1,6 +1,6 @@
 //! Perps liquidity (table `perps_liquidity`): spread, USD depth within N bps of mid and slippage of
-//! market orders, from the whole book. Port of `docker/cryptofeed/src/liquidity.py` and
-//! `liquidity_callback` in `perps_feeds.py`; the golden values in `tests/golden/` come from that code.
+//! market orders, from the whole book. Port of `tests/reference/liquidity.py`;
+//! the golden values in `tests/golden/` come from that code.
 //!
 //! * At most one row per interval (1 s) per instrument, triggered by a book update, taken from the
 //!   whole book in base coin. A crossed or empty book gives no row; a NULL slippage means the visible

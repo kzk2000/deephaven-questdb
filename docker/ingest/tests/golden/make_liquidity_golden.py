@@ -1,11 +1,10 @@
-"""Writes liquidity.json: books and the perps_liquidity metrics the Python code
-(docker/cryptofeed/src/liquidity.py + liquidity_callback in perps_feeds.py) computes for them.
+"""Writes liquidity.json: books and the perps_liquidity metrics the reference code (tests/reference/liquidity.py
+and the size conversion in tests/reference/perps.py) computes for them.
 The Rust port in src/derive/liquidity.rs must reproduce them (tests/liquidity_golden.rs).
 
-Run from the repo root, numpy needed (the cryptofeed image has it):
-  docker run --rm --network none -u $(id -u):$(id -g) \
-    -v "$PWD/docker/cryptofeed/src:/src:ro" -v "$PWD/docker/ingest/tests/golden:/golden" \
-    deephaven-questdb-cryptofeed:latest python -I /golden/make_liquidity_golden.py /src /golden/liquidity.json
+Run from the repo root, Python >= 3.12 with numpy (no container):
+  uv run --no-project --with numpy==2.5.5 python -I docker/ingest/tests/golden/make_liquidity_golden.py \
+      tests/reference docker/ingest/tests/golden/liquidity.json
 """
 
 import json
@@ -30,11 +29,24 @@ def fmt(x, decimals):
 def make_book(mid, tick, levels, size_scale, decimals_p, decimals_s, gap=1):
     bids, asks = [], []
     for i in range(levels):
-        bids.append((mid - (gap + i * rng.choice([1, 1, 1, 2, 3])) * tick, rng.uniform(0.2, 1.8) * size_scale))
-        asks.append((mid + (gap + i * rng.choice([1, 1, 1, 2, 3])) * tick, rng.uniform(0.2, 1.8) * size_scale))
+        bids.append(
+            (
+                mid - (gap + i * rng.choice([1, 1, 1, 2, 3])) * tick,
+                rng.uniform(0.2, 1.8) * size_scale,
+            )
+        )
+        asks.append(
+            (
+                mid + (gap + i * rng.choice([1, 1, 1, 2, 3])) * tick,
+                rng.uniform(0.2, 1.8) * size_scale,
+            )
+        )
     bids = sorted({round(p, decimals_p): s for p, s in bids}.items(), reverse=True)
     asks = sorted({round(p, decimals_p): s for p, s in asks}.items())
-    to_text = lambda side: [[fmt(p, decimals_p), fmt(s, decimals_s)] for p, s in side]
+
+    def to_text(side):
+        return [[fmt(p, decimals_p), fmt(s, decimals_s)] for p, s in side]
+
     return to_text(bids), to_text(asks)
 
 
@@ -59,7 +71,10 @@ def aggregate(deep_bids, deep_asks, step, decimals_p):
         a[round(label, decimals_p)] = a.get(round(label, decimals_p), 0.0) + float(s)
     bids = sorted(b.items(), reverse=True)[:20]
     asks = sorted(a.items())[:20]
-    return ([[fmt(p, decimals_p), fmt(s, 4)] for p, s in bids], [[fmt(p, decimals_p), fmt(s, 4)] for p, s in asks])
+    return (
+        [[fmt(p, decimals_p), fmt(s, 4)] for p, s in bids],
+        [[fmt(p, decimals_p), fmt(s, 4)] for p, s in asks],
+    )
 
 
 def metrics_for(spec, bids, asks, aggregated):
@@ -104,7 +119,9 @@ def add(name, spec, bids, asks, aggregated=None):
             "multiplier": spec.multiplier,
             "bids": bids,
             "asks": asks,
-            "aggregated": {str(n): {"bids": b, "asks": a} for n, (b, a) in (aggregated or {}).items()},
+            "aggregated": {
+                str(n): {"bids": b, "asks": a} for n, (b, a) in (aggregated or {}).items()
+            },
             "expected": metrics,
         }
     )
@@ -153,6 +170,9 @@ for i in range(4):
 
 with open(out_path, "w") as f:
     json.dump(
-        {"columns": list(liquidity.LIQUIDITY_DOUBLE_COLUMNS), "cases": cases}, f, indent=0, sort_keys=False
+        {"columns": list(liquidity.LIQUIDITY_DOUBLE_COLUMNS), "cases": cases},
+        f,
+        indent=0,
+        sort_keys=False,
     )
 print(len(cases), "cases")

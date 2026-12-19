@@ -1,4 +1,4 @@
-//! Top-of-book rows (table `bbo`), port of `BboHandler` in `docker/cryptofeed/src/ingest/handlers.py`.
+//! Top-of-book rows (table `bbo`), port of the former Python `BboHandler` (removed at the switch; semantics pinned by the tests of this module).
 //!
 //! An unchanged quote and a 0 / 0 quote are skipped. With a conflation interval at most one row per
 //! interval is written and the newest held quote is written when due.

@@ -128,7 +128,7 @@ def _ca_quote_view(push, bid, bid_sz, ask, ask_sz):
     return (
         push.view(
             [
-                # receipt_timestamp (cryptofeed's clock) is the quote time: `timestamp` is the server's
+                # receipt_timestamp (the ingest's clock) is the quote time: `timestamp` is the server's
                 # arrival time, shared by every row of a frame and fresh even for a spool replay
                 "Ts = isNull(receipt_timestamp) ? timestamp : receipt_timestamp",
                 "Exchange = exchange",

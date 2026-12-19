@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Receipt -> row readable in QuestDB, per table, on the host clock (the cryptofeed container, QuestDB and Deephaven
+"""Receipt -> row readable in QuestDB, per table, on the host clock (the ingest container, QuestDB and Deephaven
 share it). One thread per table polls `select receipt_timestamp, timestamp from <t> where timestamp > <last>` over REST
-and stamps every new row with the time the response arrived. `timestamp` is the shared writer's commit-order stamp, so
+and stamps every new row with the time the response arrived. `timestamp` is the ingest writer's commit-order stamp, so
 `> last` loses no row. The first-seen time is late by the query time plus a uniform 0..interval wait: the report states
 the poll interval and the median query time so the bias (~interval/2 + query/2) can be subtracted by the reader.
 

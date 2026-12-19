@@ -9,7 +9,7 @@ the Dockerfiles, compose files and `constraints.txt` files are the authoritative
 |---|---|---|
 | QuestDB | `questdb-pubsub:10.3.0` (`docker/questdb`) | Built from source with the storage-policy patch, plus the `qdb.pubsub` / `qdb.acl` / `qdb.tier` plugin jar |
 | Deephaven | `deephaven-qdb:43.1` (`docker/deephaven`) | `ghcr.io/deephaven/server-ui:43.1` plus the `qdb-deephaven-{common,push,tds}` jars, the QuestDB Java client 1.3.13 and the notebooks' Python packages |
-| Ingest | cryptofeed 3.0.1 on Python 3.13 (`docker/cryptofeed`) | Supervised market-data workers and one shared writer; QuestDB Python SDK 6.1.0 |
+| Ingest | `questdb-ingest:latest` (`docker/ingest`, Rust 1.95) | Exchange feeds, order books, the one writer (questdb-rs 7.3.0, QWP over WebSocket), schema, spool |
 | Portal (tenant mode) | `qdb-portal` (`docker/portal`), pydeephaven 43.1.0 | Per-user Deephaven containers, notebook tools, published apps, Claude chat / MCP |
 | Traefik, oauth2-proxy, Keycloak + PostgreSQL (tenant mode) | `traefik:v3.6`, `v7.12.0`, 26.4, 17 | Routing, OIDC browser sessions, optional bundled identity provider |
 | rclone (cold tier) | 1.71.1 | Local S3-compatible stand-in for development |
@@ -21,17 +21,16 @@ change also means rebasing `docker/questdb/questdb-patches/0001-storage-policies
 ## Data flow
 
 ```
-exchanges --WebSocket--> cryptofeed workers --Unix socket--> shared writer --QWP :9000--> QuestDB WAL tables
+exchanges --WebSocket--> ingest (feeds -> books -> ONE writer) --QWP :9000--> QuestDB WAL tables
 QuestDB --QWP queries :9000 (static reads, polled views)--------------------------------> Deephaven
 QuestDB --qdb.pubsub :9010 (applied WAL rows, pushed)--> qdb-deephaven-push / -tds jars --> Deephaven tables
 Deephaven --Barrage--> browser
 ```
 
-- **Ingest** ([INGEST.md](../docker/cryptofeed/INGEST.md), [perps.md](perps.md)): the supervisor creates the tables
-  and views, builds a shard plan from `docker/cryptofeed/feeds.yaml` and starts the spot workers (Coinbase, Kraken,
-  Bitstamp), the perps process (Deribit, OKX, Hyperliquid, Bybit, Binance USDT-M) and the shared writer. The writer
-  is the only process that sends `trades`, `orderbooks`, `bbo` and `perps_liquidity`; it flushes every 50 ms and
-  keeps unacknowledged rows in a spool volume.
+- **Ingest** ([README](../docker/ingest/README.md), [perps.md](perps.md)): one service creates the tables and views,
+  reads `config/` (spot: Coinbase, Kraken, Bitstamp; perps: Deribit, OKX, Hyperliquid, Bybit, Binance USD-M) and
+  runs one connection task per venue chunk. Its one writer is the only sender of `trades`, `orderbooks`, `bbo` and
+  `perps_liquidity`; it flushes at most every 10 ms and keeps unacknowledged rows in a spool volume.
 - **Storage**: WAL tables and materialized views (below). The `qdb.pubsub` plugin tails applied WAL transactions and
   pushes each row once ([QuestDB plugin](../docker/questdb/plugin/README.md)).
 - **Deephaven**: push tables for recent rows, the Java TableDataService for whole tables, polled state tables for
@@ -39,7 +38,7 @@ Deephaven --Barrage--> browser
 
 ## Data model
 
-Created by `docker/cryptofeed/src/init_questdb_tables.py`. Every table is WAL with a nanosecond designated
+Created by the ingest at every start (`docker/ingest/src/schema/`). Every table is WAL with a nanosecond designated
 `timestamp`. An existing table can differ from these creation defaults: check `SHOW CREATE TABLE` and
 `table_partitions()` before changing retention or schema.
 
@@ -59,13 +58,13 @@ Created by `docker/cryptofeed/src/init_questdb_tables.py`. Every table is WAL wi
 
 | Column | Meaning | Use it for |
 |---|---|---|
-| `timestamp` | The shared writer's stamp `max(now_ns, previous + 1)`: strictly increasing, commit order | Freshness, ordering, "newest row" |
-| `receipt_timestamp` | When cryptofeed received the information | As-of joins, latency, a "latest" that does not depend on replays |
+| `timestamp` | The writer's stamp `max(now_ns, previous + 1)`: strictly increasing, commit order | Freshness, ordering, "newest row" |
+| `receipt_timestamp` | When the ingest received the information | As-of joins, latency, a "latest" that does not depend on replays |
 | `exchange_timestamp` | The venue's own clock | Venue time |
 
-Details and the delivery guarantees: [INGEST.md](../docker/cryptofeed/INGEST.md#timestamps).
+Details, joins and the delivery guarantees: [ingest README](../docker/ingest/README.md#timestamps).
 
-The period views write closed buckets only: a reader that needs the open bucket takes it from the base table. Init
+The period views write closed buckets only: a reader that needs the open bucket takes it from the base table. The ingest
 ALTERs a live table only when its state differs, because every ALTER ends the push subscriptions on that table.
 Partition size is fixed at CREATE (`QUESTDB_PARTITIONS`, e.g. `bbo=15 MINUTES`); only `orderbooks` uses minute
 partitions, so its 1 hour TTL keeps about 1 h 05 and drops 5 minutes at a time
@@ -73,7 +72,7 @@ partitions, so its 1 hour TTL keeps about 1 h 05 and drops 5 minutes at a time
 
 ## Base and tenant modes
 
-`make up` starts the base stack: QuestDB, cryptofeed and one anonymous Deephaven server. `make tenants-up` starts
+`make up` starts the base stack: QuestDB, the ingest and one anonymous Deephaven server. `make tenants-up` starts
 the tenant stack instead: portal, Traefik, oauth2-proxy and (profile `keycloak`) the bundled identity provider;
 personal `dh-<user>` containers are created through the Docker API and the shared Deephaven server runs only with
 the `shared-dh` profile. The two cannot run together (same subnet and host ports). `make cold-up` adds the
@@ -107,7 +106,7 @@ QWP and the push port. Limits to know (details: [portal README](../docker/portal
 |---|---|
 | QuestDB database | bind mount `./data/questdb` (gitignored) |
 | Base Deephaven notebooks and files | bind mount `./data/deephaven` (`/data/storage`) |
-| Ingest spool (rows QuestDB has not acknowledged) | named volume `cryptofeed-spool` |
+| Ingest spool (rows QuestDB has not acknowledged) | named volume `ingest-spool` |
 | Personal notebooks and files | named volume `dhdata-<user>`; the repository notebooks are mounted read-only at `notebooks/shared` |
 | Portal state, app versions, OAuth state; app grants | volumes `portal-state` (`/var/lib/portal`), `portal-acl` |
 | Keycloak database | its PostgreSQL named volume |
@@ -125,8 +124,9 @@ stages (`TO REMOTE`, `DROP REMOTE`) need the cold tier, `make cold-up`. Guides:
 
 ## What is and is not verified
 
-CI ([operations.md](operations.md#ci)) builds every image and runs the unit suites, the integration and simulation
-suites and the plugin checks against a real QuestDB. The disposable end-to-end stack
+CI ([operations.md](operations.md#ci)) builds every image, runs the Python and Rust unit suites, the plugin checks and
+the ingest's table creation against a real QuestDB; the ingest's kill / restart scenarios
+(`docker/ingest/tests/integration.py`) run in the disposable stack. The disposable end-to-end stack
 ([docker/e2e](../docker/e2e/README.md)) covers live ingest, notebooks, exactness of the Deephaven tables, kills and
 restarts, backup and restore; it is run by hand before a release. The tenant stack (SSO, access matrix), the cold
 tier and the storage-policy checks have their own manual harnesses, named in their guides. Known gaps are listed in

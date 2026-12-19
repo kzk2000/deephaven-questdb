@@ -1,8 +1,10 @@
 # Disposable end-to-end stack, a SEPARATE compose project (`-p e2e`): other names, image tags, network,
 # ports (127.0.0.1 only), data dirs and CPU / memory caps than the live stack. Use it only through
-# docker/e2e/run.sh; the live containers (questdb, deephaven, cryptofeed) are never referenced.
+# docker/e2e/run.sh; the live containers (questdb, deephaven, ingest) are never referenced.
 #   docker compose -p e2e -f docker-compose.yml -f docker/e2e/docker-compose.e2e.yml ...
-# Needs Compose >= 2.24 (!override). E2E_DIR (default /tmp/e2e) holds data/, feeds.e2e.yaml.
+# Needs Compose >= 2.24 (!override). E2E_DIR (default /tmp/e2e) holds data/.
+# The ingest image is NOT built here (`build: !reset null`): a build would use the base file's live tag.
+# Build rust-ingest:dev yourself (docker build -t rust-ingest:dev docker/ingest) or name another with E2E_INGEST_IMAGE.
 services:
   questdb:
     container_name: e2e-questdb
@@ -41,18 +43,17 @@ services:
       - ${E2E_DIR:-/tmp/e2e}/data/deephaven:/data/storage
       - ./docker/deephaven/app.d:/app.d:ro
       - ${E2E_CONFIG:-./config}:/config:ro   # tickers / exchange facts (lib/feeds_config.py)
-  cryptofeed:
-    container_name: e2e-cryptofeed
-    image: e2e-cryptofeed:final
+  ingest:
+    container_name: e2e-ingest
+    image: ${E2E_INGEST_IMAGE:-rust-ingest:dev}
+    build: !reset null
     cpus: 1.5
-    mem_limit: 3g
+    mem_limit: 1g
     environment:
-      QUESTDB_AUTO_FLUSH_MS: 50
       INGEST_ORDERBOOKS: ${INGEST_ORDERBOOKS:-1}   # the e2e stack runs with orderbooks ON
-      QUESTDB_SF_DIR: ${E2E_SF_DIR-/var/spool/qdb}   # E2E_SF_DIR= (empty) = no spool
     volumes: !override
-      - ${E2E_DIR:-/tmp/e2e}/feeds.e2e.yaml:/cryptofeed/feeds.yaml:ro   # workers: 2 (cpus cap, not host cores)
-      - cryptofeed-spool:/var/spool/qdb
+      - ${E2E_CONFIG:-./config}:/config:ro   # the same tickers as the live stack, unless E2E_CONFIG says otherwise
+      - ingest-spool:/var/spool/qdb
 networks:
   quest_ntw:
     ipam: !override
