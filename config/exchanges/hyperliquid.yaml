@@ -15,6 +15,8 @@ connection:
   messages_per_minute: 2000
   ping_interval_s: 30             # our choice, works (recorded 2026-12-19): {"method":"ping"}, reply channel `pong` (fixtures/hyperliquid)
   silence_timeout_s: 60           # our choice
+  # Probed 2026-12-19: an unknown coin or an nSigFigs outside 2..5 is not answered, the server closes the connection
+  # (every symbol of that connection reconnects in a loop): check tickers before adding them.
 symbols:
   - {match: "{base}-{quote}-PERP", native: "{base}", quote: USDC, contract: linear, unit: BASE}
 books:

@@ -32,6 +32,7 @@
 pub mod binance_futures;
 pub mod bitstamp;
 pub mod coinbase;
+pub mod hyperliquid;
 pub mod iso;
 pub mod kraken;
 pub mod testkit;
@@ -318,6 +319,7 @@ impl Registry {
             .with(&binance_futures::BINANCE_FUTURES)
             .with(&bitstamp::BITSTAMP)
             .with(&coinbase::Coinbase)
+            .with(&hyperliquid::HYPERLIQUID)
             .with(&kraken::KRAKEN)
     }
 

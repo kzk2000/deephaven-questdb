@@ -63,3 +63,7 @@ harness = false
 [[bench]]
 name = "venue_binance_futures"
 harness = false
+
+[[bench]]
+name = "venue_hyperliquid"
+harness = false
