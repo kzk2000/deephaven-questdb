@@ -164,3 +164,23 @@ def test_subscribe_asks_for_level2_batch(feed):
         {"type": "subscribe", "product_ids": ["BTC-USD"], "channels": ["level2_batch"]},
         {"type": "subscribe", "product_ids": ["BTC-USD"], "channels": ["matches"]},
     ]
+
+
+def test_setup_needs_no_rest_call_for_symbols(coinbase_module):
+    """GET /products answers 503 in Coinbase maintenance: the feed must still resolve symbols."""
+    cb = coinbase_module.Coinbase
+    f = cb(symbols=["BTC-USD", "ETH-USD"], channels=["trades", "l2_book"])
+    g = cb(symbols=["SOL-USD"], channels=["ticker"])  # another shard of the venue, same process
+
+    async def no_http(*_a, **_k):
+        raise AssertionError("REST must not be used")
+
+    f.http_conn.read = no_http
+    asyncio.run(f._setup())
+    assert f.subscription == {"matches": ["BTC-USD", "ETH-USD"], "level2": ["BTC-USD", "ETH-USD"]}
+    assert f.exchange_symbol_to_std_symbol("ETH-USD") == "ETH-USD"
+    # the second feed resolves its own symbols, the first keeps its own
+    asyncio.run(g._setup())
+    assert g.subscription == {"ticker": ["SOL-USD"]}
+    assert g.exchange_symbol_to_std_symbol("SOL-USD") == "SOL-USD"
+    assert f.exchange_symbol_to_std_symbol("BTC-USD") == "BTC-USD"

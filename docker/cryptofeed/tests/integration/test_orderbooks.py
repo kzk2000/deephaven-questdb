@@ -1,7 +1,7 @@
 """
 Integration tests for orderbook writing to QuestDB
 
-Requires QuestDB to be running on localhost:9000
+Needs a disposable QuestDB (QUESTDB_TEST_PORT, see tests/README.md)
 """
 
 import sys

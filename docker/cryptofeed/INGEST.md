@@ -240,3 +240,9 @@ duplicate ids), quote changes 8,320 = 8,320, books 618 = 618, stats and health r
 to a `quotes` table and a `quotes_1s` view, since removed: they go to `bbo` now). Workers survived a QuestDB restart. A Deephaven subscription filtered to
 3 of 320 symbols stayed equal to QuestDB (210 = 210) across that restart. Unit tests:
 `tests/unit/test_ingest.py`. Not run in that session (historical): cryptofeed against live venues; the live stack has run it against Coinbase, Kraken, Bitstamp and the perps venues since.
+
+## Licence and attribution
+
+cryptofeed 3.0.1 is AGPL-3.0-or-later and requires every work derived from it to display: "This
+product includes software developed by Bryant Moscon (https://github.com/bmoscon/cryptofeed)".
+Several files here derive from it; see [NOTICE](NOTICE).

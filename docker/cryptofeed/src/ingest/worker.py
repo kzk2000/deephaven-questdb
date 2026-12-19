@@ -70,6 +70,37 @@ def build_feeds(shards, writer, stats):
     return feeds, tickers
 
 
+FEED_RETRY_MIN, FEED_RETRY_MAX = 5.0, 60.0
+
+
+def retrying_feed_handler(base):
+    """`base` (cryptofeed's FeedHandler) with one change: a feed that raises (typically its
+    start-up REST call for symbols answering 5xx) is retried after a growing pause instead of
+    ending the whole run, which would take the other feeds of this worker down with it."""
+    import logging
+
+    log = logging.getLogger("ingest.worker")
+
+    class RetryingFeedHandler(base):
+        async def _run_feed(self, feed):
+            delay = FEED_RETRY_MIN
+            while not self._stop_event.is_set():
+                started = asyncio.get_running_loop().time()
+                try:
+                    return await feed.run(self._stop_event)
+                except Exception as e:
+                    if asyncio.get_running_loop().time() - started > 120:
+                        delay = FEED_RETRY_MIN  # it ran for a while: a fresh failure
+                    log.error("feed %s failed (%r); retrying in %.0fs", feed.id, e, delay)
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), delay)
+                except TimeoutError:
+                    pass
+                delay = min(FEED_RETRY_MAX, delay * 2)
+
+    return RetryingFeedHandler
+
+
 async def amain(plan, index):
     from cryptofeed import FeedHandler
 
@@ -86,7 +117,9 @@ async def amain(plan, index):
     nsym = sum(len(s.symbols) for s in shards)
     stats = Stats(name, venues, nsym, writer, interval=plan.settings.get("stats_seconds", 10))
     feeds, tickers = build_feeds(shards, writer, stats)
-    fh = FeedHandler(config={"uvloop": True, "log": {"filename": "", "level": "WARNING"}})
+    fh = retrying_feed_handler(FeedHandler)(
+        config={"uvloop": True, "log": {"filename": "", "level": "WARNING"}}
+    )
     for f in feeds:
         fh.add_feed(f)
     print(f"[{name}] {len(feeds)} connections, {nsym} symbol subscriptions: {venues}", flush=True)

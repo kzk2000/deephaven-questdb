@@ -258,6 +258,13 @@ public final class Grants {
                     if (perm.equals("insert") && obj.contains("(")) {
                         throw new IllegalArgumentException("line " + ln + ": insert grants are per table");
                     }
+                    // select <table>(<col>, ...): one pair of parentheses, closed, after a table name
+                    int open = obj.indexOf('(');
+                    if (open != obj.lastIndexOf('(') || obj.indexOf(')') != obj.lastIndexOf(')')
+                            || (open < 0 ? obj.indexOf(')') >= 0
+                            : open == 0 || obj.indexOf(')') != obj.length() - 1)) {
+                        throw new IllegalArgumentException("line " + ln + ": expected select <table> or select <table>(<column>, ...)");
+                    }
                 }
                 default -> throw new IllegalArgumentException("line " + ln + ": unknown permission " + perm);
             }

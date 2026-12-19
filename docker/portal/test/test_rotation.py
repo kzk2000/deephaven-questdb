@@ -133,7 +133,9 @@ class RotationTest(unittest.TestCase):
         )
         self.assertEqual(len(failures), 3)
 
-        servers = SimpleNamespace(state={"bob": {"groups": ["quant"]}}, stop=Mock())
+        servers = SimpleNamespace(
+            state={"bob": {"groups": ["quant"]}}, stop=Mock(), _save_state=Mock()
+        )
         fake = SimpleNamespace(
             oauth=SimpleNamespace(revoke_user=lambda u: 2),
             servers=servers,

@@ -227,6 +227,11 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
         close();
     }
 
+    /** the symbol filter this subscription was started with ("" = none), as {@code QuestDb.close(table, where)} matches it */
+    public String filter() {
+        return where.startsWith(" WHERE ") ? where.substring(7) : where;
+    }
+
     public String tableName() {
         return table;
     }

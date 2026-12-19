@@ -18,6 +18,8 @@ public final class PubSubConfig {
     public final int histogramThreads = (int) Math.max(1, num("pubsub.histogram.threads", 1));
     /** cap on rows one filtered HISTOGRAM may read; over it the query fails (0 = no cap) */
     public final long histogramMaxRows = num("pubsub.histogram.max.rows", 50_000_000);
+    /** cap on the (non-empty) buckets one HISTOGRAM may return; over it the query fails */
+    public final long histogramMaxBuckets = num("pubsub.histogram.max.buckets", 1_000_000);
     /** per-connection send buffer; one RESULT_BATCH frame must fit */
     public final int sendBufferBytes = (int) num("pubsub.send.buffer.bytes", 4L << 20);
     /** max rows per RESULT_BATCH frame (client may ask for fewer) */
@@ -71,6 +73,7 @@ public final class PubSubConfig {
                 + ", maxSnapshotRows=" + maxSnapshotRows
                 + ", histogramThreads=" + histogramThreads
                 + ", histogramMaxRows=" + histogramMaxRows
+                + ", histogramMaxBuckets=" + histogramMaxBuckets
                 + ", sendBufferBytes=" + sendBufferBytes
                 + ", maxBatchRows=" + maxBatchRows
                 + ", progressIdleMillis=" + progressIdleMillis

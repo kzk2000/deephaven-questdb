@@ -16,6 +16,7 @@ from containers import (
     write_token,
 )
 from dockerapi import LABEL, DockerError
+from httputil import load_json
 
 
 class Servers:
@@ -28,11 +29,8 @@ class Servers:
 
     # state: last login and token expiry per user (survives portal restarts)
     def _load_state(self):
-        try:
-            with open(self.cfg.state_file) as f:
-                return json.load(f)
-        except (OSError, ValueError):
-            return {}
+        d = load_json(self.cfg.state_file, {})
+        return d if isinstance(d, dict) else {}
 
     def _save_state(self):
         try:
@@ -99,9 +97,11 @@ class Servers:
                 (image_id is not None and c["Image"] != image_id)
                 or c["Config"]["Labels"].get(f"{LABEL}.route") != self._route_key(user)
             )
+            if c is not None and not stale and not c["State"].get("Running"):
+                stale = True  # a restart gets a new server key (README), so replace the container
             if stale:
-                # image rebuilt or routing changed: replace the container (notebooks live in the volume)
-                self.docker.remove(name)
+                # image rebuilt, routing changed or restart: replace the container (notebooks live in the volume)
+                self.docker.remove_managed(name)
                 c = None
             if c is None:
                 self._create(u)

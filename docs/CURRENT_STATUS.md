@@ -45,7 +45,7 @@ Schema creation lives in `docker/cryptofeed/src/init_questdb_tables.py`:
 |---|---|---|
 | `trades` | Spot/perps trades, normalized size and notional | HOUR, WAL; 3 DAYS (`QUESTDB_RETENTION`); dedup on timestamp/exchange/symbol/trade_id |
 | `bbo` | Top of book (spot Coinbase/Kraken, Hyperliquid perps): bid/ask prices and sizes; writer `timestamp` + `receipt_timestamp` + `exchange_timestamp` | HOUR, WAL; 1 DAYS (`QUESTDB_BBO_TTL`) |
-| `orderbooks` | `bids` and `asks` as `DOUBLE[][]` | HOUR, WAL; 1 HOURS |
+| `orderbooks` | `bids` and `asks` as `DOUBLE[][]` | 5 MINUTES, WAL; 1 HOURS |
 | `perps_liquidity` | Spread, depth, slippage and book coverage | HOUR, WAL; 3 DAYS |
 | `ingest_stats` | Worker/channel counters and lag | DAY, WAL; 30 DAYS |
 | `orderbooks_1s` | One-second book snapshots (closed 5 s periods only) | HOUR materialized view, `REFRESH IMMEDIATE PERIOD` (5 s, ~6 s behind); 3 DAYS |
@@ -108,12 +108,12 @@ Deephaven service is placed behind the optional `shared-dh` profile.
 
 | Endpoint | Base default | Tenant default |
 |---|---|---|
-| Deephaven IDE | `http://localhost:10000` | `http://<user>.dh.localhost:8000/ide/` |
+| Deephaven IDE | `http://localhost:10000` (bound to `BIND_ADDRESS`, default `127.0.0.1`) | `http://<user>.dh.localhost:8000/ide/` |
 | Portal | Not started | `http://dh.localhost:8000/` |
-| QuestDB HTTP/QWP | Host port 9000 | Loopback port 9000, authenticated |
-| QuestDB PG wire | Host port 8812 | Loopback port 8812, authenticated |
-| QuestDB pubsub | Host port 9010 | Loopback port 9010, authenticated |
-| TCP ILP | Host port 9009 | Disabled |
+| QuestDB HTTP/QWP | Host port 9000 (`BIND_ADDRESS`, default `127.0.0.1`) | Loopback port 9000, authenticated |
+| QuestDB PG wire | Host port 8812 (all addresses, on purpose) | Loopback port 8812, authenticated |
+| QuestDB pubsub | Host port 9010 (`BIND_ADDRESS`) | Loopback port 9010, authenticated |
+| TCP ILP | Host port 9009 (`BIND_ADDRESS`) | Disabled |
 | Keycloak | Not started | `http://keycloak.dh.localhost:8000/` when bundled |
 | MCP | Not started | `http://mcp.dh.localhost:8000/mcp` when enabled |
 
@@ -229,7 +229,7 @@ disposable data. These harnesses are not read-only production health checks.
 
 Open issues include snapshot/live overlap under repeated concurrent apply,
 dedup-index seeding races, and timestamp-based reconnect windows that cannot
-recover arbitrarily late rows. Worker failure isolation, initializer error
+recover arbitrarily late rows. Worker failure isolation (partly: a failing spot feed is retried alone since 2026-12-19), initializer error
 propagation, portal origin/metadata-fetch hardening and hostname collisions need
 further review. App key rotation and external Claude/MCP need fuller runtime
 coverage. Live venue data was observed, but every venue/instrument was not audited.
@@ -259,7 +259,7 @@ The published v4 server is healthy. Browser inspection verified two charts, each
 with three 120-point series; Alice can view the shared app, Alice receives 403
 for Ops's IDE, and an administrator opening Alice's IDE cannot publish from it.
 
-## 2026-12-14: QuestDB 10.3.0 (validated on the e2e stack, not yet deployed)
+## 2026-12-14: QuestDB 10.3.0 (validated on the e2e stack, then deployed live)
 
 Branch `upgrade/questdb-10.3.0-v2`: `QUESTDB_VERSION` 10.3.0, questdb-client 1.3.13, storage-policy patch
 rebased, `AclSecurityContext` overrides the new `authorizeAutoCreateOwner()`, partition sizes configurable
@@ -273,8 +273,8 @@ config: notebooks 12/12, Java TDS exact on trades / orderbooks / bbo / perps_liq
 `verify.py` EXACT, crossarb renders, writer / QuestDB / cryptofeed kills without duplicates or lost acknowledged
 rows, ingest switch, health, backup + restore drill. Known (also before 10.3.0): a principal holding any insert
 grant can auto-create an empty table of any name (plugin README "Limits"). 10.3.0 answers only single-label Host
-names without credentials (all clients here use `questdb` / `localhost`). The live stack is to be wiped and
-started on 10.3.0 (no data migration).
+names without credentials (all clients here use `questdb` / `localhost`). The live stack was wiped and
+started on 10.3.0 (`questdb-pubsub:10.3.0`, no data migration).
 
 ## 2026-12-05: QuestDB 10.2.0 / Deephaven 43.1
 
