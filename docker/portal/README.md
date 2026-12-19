@@ -254,7 +254,7 @@ The other `PORTAL_*` variables are described where they are used (setup, apps, C
 | Cross-site POST (a published app page on `app-x.<domain>` posting to `/apps/<n>/delete`, `/admin/stop`, ...) | 403: every portal POST needs `Sec-Fetch-Site: same-origin`, else `Origin` / `Referer` equal to `PORTAL_PUBLIC_URL`; a request with none of them is refused (scripts need `Origin:`). `/internal/offboard` (loopback) is exempt; MCP/OAuth on port 8081 are bearer-token APIs, no cookie |
 | Negative / oversized Content-Length | 413 before any read: portal forms 64 KiB, JSON 1 MiB, MCP 4 MiB (`httputil`); sockets time out (portal 120 s, MCP 30 s) |
 | Fork bombs | user and app containers have `PidsLimit` (`PORTAL_PIDS_LIMIT`, 1024) |
-| `/oauth/register` flooding | 10 registrations per source address per hour (429; address = last `X-Forwarded-For` entry), unused registrations expire after 1 h (was 24 h) |
+| `/oauth/register` flooding | 10 registrations per source address per hour (429; address = last `X-Forwarded-For` entry), unused registrations expire after 1 h |
 | `sso-user.sh` user name | validated (`^[a-z][a-z0-9_.-]{0,31}$`) and passed to Python as argv |
 
 Not changed, accepted: tenant containers share `quest_ntw` with QuestDB, Keycloak and the portal (a user's code can reach
