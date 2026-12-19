@@ -26,7 +26,7 @@ jobs:
       # Paths that are clean today. Not covered: docker/questdb/plugin/test/tier/* (pre-existing
       # ruff errors) and the plugin test scripts under docker/{questdb,deephaven}/plugin/test.
       - run: |
-          paths=(docker/portal data/deephaven/notebooks docker/deephaven/app.d scripts tests)
+          paths=(docker/portal data/deephaven/notebooks docker/deephaven/app.d scripts tests docker/ingest/tests)
           uvx ruff@0.17.0 format --check "${paths[@]}"
           uvx ruff@0.17.0 check "${paths[@]}"
 

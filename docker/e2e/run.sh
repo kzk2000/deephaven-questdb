@@ -43,7 +43,7 @@ plugin() {  # every plugin / script test, against the e2e QuestDB (QDB_HTTP / QD
   run acl_checks env QDB_IMAGE="${QDB_IMAGE:-e2e-questdb:final}" bash docker/e2e/acl.sh
   run tier_e2e bash -c 'cd docker/questdb/plugin/test/tier && ./build-runtime.sh && python3 e2e.py'
   run tds_core bash docker/deephaven/plugin/tds/test.sh           # integration branch / after java-tds merge only
-  run unit_misc bash -c 'python3 -m unittest discover -s tests/ops; python3 -m unittest discover -s docker/portal/test'
+  run unit_misc bash -c 'make pytest && python3 -m unittest discover -s docker/portal/test'
 }
 notebooks() { run notebooks "${PYDH[@]}" docker/e2e/run_notebooks.py --port 39100; }
 exact() {  # Java TDS + push tables vs QuestDB over a closed window (probe tables in the e2e Deephaven)
