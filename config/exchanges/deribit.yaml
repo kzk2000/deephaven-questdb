@@ -8,13 +8,16 @@ channels: [trades, books, liquidity]
 connection:
   endpoints:
     public: wss://www.deribit.com/ws/api/v2   # docs: https://docs.deribit.com/ (test: wss://test.deribit.com/ws/api/v2)
-  # UNCONFIRMED: channels per subscribe / per connection are not stated in the rate-limit article.
+  # UNCONFIRMED: channels per connection are not stated in the rate-limit article (the adapter sends one
+  # public/subscribe per instrument with its two channels).
   max_symbols_per_connection: 100
   # Docs (https://docs.deribit.com/articles/rate-limits): public/subscribe costs 3000 credits,
   # pool 30000, refill about 3.3 requests/s, burst 10.
   messages_per_second: 3.3
   heartbeat_interval_s: 30        # public/set_heartbeat; answer the server's test_request with public/test
-  # UNCONFIRMED: the minimum set_heartbeat interval (10 s) could not be fetched.
+  # Docs https://docs.deribit.com/api-reference/session-management/public-set_heartbeat.md: the interval is an
+  # integer from 10 to 300 s; a test_request must be answered with public/test; 2 x interval + 0.5 s of silence
+  # from the client ends the connection.
   silence_timeout_s: 90           # our choice: three heartbeat intervals
 symbols:
   # inverse: amounts are USD notional (1 USD contracts); USDC perpetuals are quoted in base coin

@@ -166,6 +166,32 @@ fn the_shipped_configuration_is_accepted_by_every_adapter() {
         "{:?}",
         built.disabled
     );
+    let deribit = built
+        .connections
+        .iter()
+        .find(|c| c.connection.exchange == "DERIBIT")
+        .expect("DERIBIT");
+    let natives: Vec<_> = deribit
+        .connection
+        .members
+        .iter()
+        .map(|m| m.native.as_str())
+        .collect();
+    assert_eq!(
+        natives,
+        [
+            "BTC-PERPETUAL",
+            "BTC_USDC-PERPETUAL",
+            "ETH-PERPETUAL",
+            "ETH_USDC-PERPETUAL",
+            "SOL_USDC-PERPETUAL"
+        ]
+    );
+    assert_eq!(
+        deribit.connection.limits.heartbeat_interval,
+        Some(std::time::Duration::from_secs(30)),
+        "connection.heartbeat_interval_s reaches the adapter"
+    );
     let kraken = built
         .connections
         .iter()
