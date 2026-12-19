@@ -22,10 +22,6 @@ import oauth
 ORIGIN = "https://dh.example.com"
 
 
-def hdrs(**kw):
-    return {k.replace("_", "-"): v for k, v in kw.items()}
-
-
 class Headers(dict):
     def get(self, k, d=None):
         for key, v in self.items():

@@ -9,7 +9,7 @@ The same bundle also renders the IDE's publishing dialog (`/publish`, `src/Publi
 
 ## Build and run
 
-Use Node 24 and npm:
+Use Node 24 or newer and npm (CI builds with Node 24, the portal image with Node 26):
 
 ```sh
 cd docker/portal/frontend
@@ -46,9 +46,7 @@ tab; it can explicitly start an absent/stopped workspace. Merely reading the
 preview API does not start a personal workspace. Chat and Connections appear only
 when enabled. Apps management and Administration link to existing portal screens.
 
-A combined embedded/separate-tab workspace and a quick assistant that expands
-into a full assistant workspace remain planned for later screens. This first
-release does not embed either service or replace the chat/app management pages.
+This preview does not embed the workspace or the assistant and does not replace the chat / app management pages.
 
 Deephaven Enterprise informed the distinction between published computation and
 its views, and the app catalog's owner/status organization:
@@ -83,17 +81,3 @@ Browser tests use explicit response fixtures to cover interactions, loading
 failures, user preference isolation, disabled services, themes, and responsive
 layout. They do not replace live SSO/backend checks. Screenshots under
 `test-results/` are fixtures for visual review, not claims of live app availability.
-
-### Initial implementation verification (historical, 2026-10)
-
-- TypeScript checking and the Vite production build passed; the portal Docker
-  image also built successfully with the compiled frontend.
-- 18 Python tests passed at that time (existing suite plus 6 preview HTTP contract tests); the portal suite now has 37 (`python -m unittest discover -s docker/portal/test`).
-- 6 Chromium browser tests passed, with desktop light/dark and mobile captures.
-- The local tenant review deployment was started and checked through real
-  Keycloak sign-in as Alice. `/api/preview/overview` returned 200; starting her
-  absent workspace from the preview reached Ready. No browser JavaScript errors
-  or mobile horizontal overflow were observed.
-- That live account had no visible apps, and chat was disabled. Populated app
-  interaction coverage uses browser fixtures; a live published-app lifecycle and
-  live assistant session were not exercised for this UI change.

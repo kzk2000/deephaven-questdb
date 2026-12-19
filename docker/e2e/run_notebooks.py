@@ -43,7 +43,7 @@ def logs(since):
         for line in text.splitlines()
         if ("ERROR" in line or "Traceback" in line or "AssertionFailure" in line)
         and "KeyError: 'Key" not in line
-    ]  # known upstream plugin-ui noise on unmount (CLAUDE.md)
+    ]  # known upstream plugin-ui noise on unmount (docs/notebooks.md)
 
 
 def main():

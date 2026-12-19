@@ -1,5 +1,5 @@
 #!/bin/bash
-# Crossarb speed test on the e2e stack (orderbooks ON, all 5 perp venues), see PLAN.md "crossarb speed".
+# Crossarb speed test on the e2e stack (orderbooks ON, all 5 perp venues), see README.md "Crossarb speed".
 # One config (the running e2e ingest). The probe (docker/e2e/probe/server_probe.py) is exec()d in the
 # E2E Deephaven only (port 39100; refuses anything else), writes /data/storage/probe/*.csv (= $E2E_DIR/data/deephaven/probe),
 # browser.py kpi watches the "Best live net edge" tile, analyze.py prints the hop table.

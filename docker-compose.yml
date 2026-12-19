@@ -55,7 +55,7 @@ services:
       QDB_CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED: "false"
       # Worker pools default to one thread per core (12) in each of the network, write and query
       # pools; at ~300 rows/s they spin on the constant trickle of small commits and held ~6.6
-      # cores. Sized for this load instead (measured: see CLAUDE.md "QuestDB CPU").
+      # cores. Sized for this load instead (measured: docs/performance.md "QuestDB CPU and disk").
       QDB_SHARED_NETWORK_WORKER_COUNT: 2
       QDB_SHARED_WRITE_WORKER_COUNT: 4
       QDB_SHARED_QUERY_WORKER_COUNT: 4
