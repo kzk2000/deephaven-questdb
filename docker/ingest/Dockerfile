@@ -8,9 +8,12 @@ COPY src ./src
 COPY benches ./benches
 # --locked: the build never changes Cargo.lock. The cache mounts keep the registry and the target directory
 # between builds; the binary is copied out because the mount is not part of the image.
+# touch: cargo compares file dates, and COPY keeps the checkout's. Sources older than the last build in the cache
+# (another branch or checkout) would count as unchanged and the image would silently contain the old program.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked --bin ingest \
+    find src benches -name '*.rs' -exec touch {} + \
+    && cargo build --release --locked --bin ingest \
     && install -D target/release/ingest /out/ingest \
     && mkdir -p /out-spool/var/spool/qdb
 
