@@ -20,12 +20,16 @@ const SYMBOLS: [(&str, &str); 2] = [("BTC-USD", "BTC/USD"), ("ETH-USD", "ETH/USD
 
 fn connection(depth: usize) -> Connection {
     let mut c = spot_connection("KRAKEN", &SYMBOLS, Streams::of(&Stream::ALL));
+    c.book_facts = BookFacts {
+        depths: vec![10, 25, 100, 500, 1000],
+        ..BookFacts::default()
+    };
     for m in &mut c.members {
         let config = PipelineConfig {
             orderbook: Some((depth, 0)),
             ..PipelineConfig::default()
         };
-        m.pipeline = KRAKEN.tune(config, &BookFacts::default());
+        m.pipeline = KRAKEN.tune(config, &c.book_facts);
     }
     c
 }
@@ -414,6 +418,12 @@ fn depth_rule() {
     };
     let err = KRAKEN.connect(&c).err().unwrap();
     assert!(err.contains("20"), "{err}");
+    let mut c = connection(10);
+    c.book_facts = BookFacts::default();
+    assert!(
+        KRAKEN.connect(&c).is_err(),
+        "without books.depths no depth is known to be accepted"
+    );
     let mut c = connection(10);
     c.options.insert("depth".into(), 25.into());
     assert!(KRAKEN.connect(&c).err().unwrap().contains("unknown option"));

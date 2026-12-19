@@ -65,12 +65,16 @@ fn bench(c: &mut Criterion) {
         &[("BTC-USD", "BTC/USD"), ("ETH-USD", "ETH/USD")],
         Streams::of(&Stream::ALL),
     );
+    conn.book_facts = BookFacts {
+        depths: vec![10, 25, 100, 500, 1000],
+        ..BookFacts::default()
+    };
     for m in &mut conn.members {
         let cfg = PipelineConfig {
             orderbook: Some((10, 0)),
             ..PipelineConfig::default()
         };
-        m.pipeline = KRAKEN.tune(cfg, &BookFacts::default());
+        m.pipeline = KRAKEN.tune(cfg, &conn.book_facts);
     }
     let mut venue = KRAKEN.connect(&conn).unwrap();
     let mut ctx = Null::default();

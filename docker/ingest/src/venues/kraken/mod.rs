@@ -54,16 +54,8 @@ pub struct Kraken;
 
 pub static KRAKEN: Kraken = Kraken;
 
-/// The depths the `book` channel accepts. TEMPORARY: replaced by `BookFacts::depths` (the exchange file) as
-/// soon as rust/config-loader has the field.
-const FALLBACK_DEPTHS: [u32; 5] = [10, 25, 100, 500, 1000];
-
 /// Checksums cover 10 levels, so a book is never subscribed below it.
 const MIN_DEPTH: u32 = 10;
-
-fn accepted_depths(_facts: &BookFacts) -> &[u32] {
-    &FALLBACK_DEPTHS
-}
 
 /// Smallest accepted depth that covers `wanted` (and the 10 levels of the checksum); the largest if none does.
 pub fn subscribed_depth(accepted: &[u32], wanted: usize) -> u32 {
@@ -98,7 +90,7 @@ impl Adapter for Kraken {
     /// to exactly that depth (see the module docs).
     fn tune(&self, mut config: PipelineConfig, facts: &BookFacts) -> PipelineConfig {
         let wanted = config.orderbook.map_or(0, |(depth, _)| depth);
-        let depth = subscribed_depth(accepted_depths(facts), wanted);
+        let depth = subscribed_depth(&facts.depths, wanted);
         config.book.max_depth = Some(depth as usize);
         config
     }
@@ -107,7 +99,7 @@ impl Adapter for Kraken {
         if let Some(key) = c.options.keys().next() {
             return Err(format!("KRAKEN: unknown option {key:?}"));
         }
-        let accepted = accepted_depths(&c.book_facts);
+        let accepted = &c.book_facts.depths; // books.depths of the exchange file
         for m in c.members.iter().filter(|m| m.streams.has(Stream::Books)) {
             let depth = m.pipeline.book.max_depth.unwrap_or(0) as u32;
             if !accepted.contains(&depth) {
@@ -334,11 +326,9 @@ impl<'de> Elem<'de> for TradeElem<'_> {
     fn elem<D: Deserializer<'de>>(&mut self, d: D) -> Result<(), D::Error> {
         let t = RawTrade::deserialize(d)?;
         let Some(id) = self.natives.id(t.symbol) else {
-            {
-                self.ctx
-                    .malformed(&format!("kraken trade for unknown symbol {}", t.symbol));
-                return Ok(());
-            }
+            self.ctx
+                .malformed(&format!("kraken trade for unknown symbol {}", t.symbol));
+            return Ok(());
         };
         let side = match t.side {
             "buy" => Side::Buy,
@@ -349,11 +339,9 @@ impl<'de> Elem<'de> for TradeElem<'_> {
             }
         };
         let (Some(price), Some(size)) = (number(t.price), number(t.qty)) else {
-            {
-                self.ctx
-                    .malformed("kraken trade: price or qty is not a number");
-                return Ok(());
-            }
+            self.ctx
+                .malformed("kraken trade: price or qty is not a number");
+            return Ok(());
         };
         let trade_id = t.trade_id.map(|n| format_compact!("{n}"));
         self.ctx.trade(&TradeEvent {
@@ -378,11 +366,9 @@ impl<'de> Elem<'de> for TickerElem<'_> {
     fn elem<D: Deserializer<'de>>(&mut self, d: D) -> Result<(), D::Error> {
         let t = RawTicker::deserialize(d)?;
         let Some(id) = self.natives.id(t.symbol) else {
-            {
-                self.ctx
-                    .malformed(&format!("kraken ticker for unknown symbol {}", t.symbol));
-                return Ok(());
-            }
+            self.ctx
+                .malformed(&format!("kraken ticker for unknown symbol {}", t.symbol));
+            return Ok(());
         };
         let (Some(bid), Some(bid_size), Some(ask), Some(ask_size)) = (
             number(t.bid),
@@ -390,11 +376,9 @@ impl<'de> Elem<'de> for TickerElem<'_> {
             number(t.ask),
             number(t.ask_qty),
         ) else {
-            {
-                self.ctx
-                    .malformed("kraken ticker: a quote field is not a number");
-                return Ok(());
-            }
+            self.ctx
+                .malformed("kraken ticker: a quote field is not a number");
+            return Ok(());
         };
         self.ctx.quote(&QuoteEvent {
             instrument: id,
@@ -463,23 +447,17 @@ impl<'de> Visitor<'de> for BookMap<'_, '_> {
             }
         }
         let Some(symbol) = symbol else {
-            {
-                e.ctx.malformed("kraken book without symbol");
-                return Ok(());
-            }
+            e.ctx.malformed("kraken book without symbol");
+            return Ok(());
         };
         let Some(id) = e.natives.id(symbol) else {
-            {
-                e.ctx
-                    .malformed(&format!("kraken book for unknown symbol {symbol}"));
-                return Ok(());
-            }
+            e.ctx
+                .malformed(&format!("kraken book for unknown symbol {symbol}"));
+            return Ok(());
         };
         if bad {
-            {
-                e.ctx.unparsable(id);
-                return Ok(());
-            }
+            e.ctx.unparsable(id);
+            return Ok(());
         }
         let stamp = stamp(timestamp, e.receipt);
         let marks = Marks {

@@ -55,3 +55,7 @@ codegen-units = 1
 [[bench]]
 name = "venue_kraken"
 harness = false
+
+[[bench]]
+name = "venue_bitstamp"
+harness = false

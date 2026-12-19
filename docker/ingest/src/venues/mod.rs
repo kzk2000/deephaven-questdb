@@ -29,6 +29,7 @@
 //! 8. Test: feed the recorded frames with [`testkit::Replay`], assert counts, sequence continuity and a few literal
 //!    events (see `tests/venue_contract.rs` for a complete dummy venue).
 
+pub mod bitstamp;
 pub mod coinbase;
 pub mod iso;
 pub mod kraken;
@@ -309,7 +310,10 @@ impl Registry {
 
     /// Every adapter of the service: one line per exchange.
     pub fn builtin() -> Self {
-        Self::new().with(&coinbase::Coinbase).with(&kraken::KRAKEN)
+        Self::new()
+            .with(&bitstamp::BITSTAMP)
+            .with(&coinbase::Coinbase)
+            .with(&kraken::KRAKEN)
     }
 
     pub fn get(&self, exchange: &str) -> Option<&'static dyn Adapter> {
