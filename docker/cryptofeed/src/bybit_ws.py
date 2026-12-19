@@ -14,6 +14,13 @@ cryptofeed hard-codes.
 Written against cryptofeed 3.0.1 (`Bybit._parse_symbol_data`, `subscribe`, the name-mangled
 `__reset`); tests/unit/test_pins.py keeps the pin, and the class test below fails on a
 cryptofeed upgrade if those moved.
+
+This module is a derived work of cryptofeed (subclass and adapted code), Copyright (C) 2017-2026
+Bryant Moscon, AGPL-3.0-or-later with the section 7(b) attribution term:
+
+    "This product includes software developed by Bryant Moscon (https://github.com/bmoscon/cryptofeed)"
+
+See docker/cryptofeed/NOTICE.
 """
 
 import json
