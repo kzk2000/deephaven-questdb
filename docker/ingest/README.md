@@ -1,0 +1,202 @@
+# Ingest
+
+A standalone Rust service (crate `ingest`, one container, one process) that reads trades, top of book and order
+books from the exchange WebSockets and writes them to QuestDB over QWP (WebSocket, `:9000`). It creates and
+maintains the tables and views, stamps every row, and keeps rows that QuestDB has not yet acknowledged in a spool on
+disk. What is ingested is `config/feeds.yaml`; how each exchange works is `config/exchanges/<name>.yaml` (see
+[README "Configuration"](../../README.md#configuration-tickers-and-exchanges)).
+
+`TODO(verify)` marks what the text below says about code that is not on the branch yet (`main`, `app`, `transport`,
+`venues/*`, the Dockerfile): the owner of that code confirms it or corrects this file at the merge.
+
+## Data flow
+
+```text
+exchange WebSockets
+  -> one task per connection (transport): receipt time taken right after the frame is read, before parsing
+  -> venue adapter (parses one venue's frames into events)
+  -> book + derive (order books, top of book, liquidity metrics, size conversion: rows in base coin)
+  -> bounded queue
+  -> the writer (ONE thread, ONE QWP sender): stamp, replay guard, batch
+  -> spool (/var/spool/qdb) -> QuestDB WAL tables :9000
+  (side channel) ingest_stats rows over plain HTTP, so health stays visible when the QWP writer is stuck
+```
+
+Every row of the four market-data tables passes the one writer: each flush is one WAL commit per table, so one
+writer means few, large commits, and one stamp counter means rows reach the tables in commit order.
+
+## Modules (`docker/ingest/src`)
+
+| Module | What it does |
+|---|---|
+| `config` | reads `/config/feeds.yaml` and `/config/exchanges/*.yaml`, validates everything and reports all problems at once, builds the typed plan. `ingest check-config` prints it |
+| `instrument`, `rows` | the instrument (stored name, venue name, contract type, size unit and size) and one row type per market-data table; sizes are in base coin |
+| `decimal`, `events`, `book`, `derive` | exact decimals, normalised venue events, the order book with each venue's integrity rule (sequence, checksum, crossed book), and the rows derived from it: `orderbooks` (top levels, conflated, the last state is never lost), `bbo`, `perps_liquidity`, size conversion. No clock inside: every call gets the time |
+| `venues/<name>` | one adapter per exchange: its frames to events, its subscribe messages, its integrity rule. `TODO(verify)` not built yet |
+| `transport` | connections: connect timeout, backoff 1 s to 60 s with jitter (reset only by live data), watchdog from `silence_timeout_s`, subscribe pacing from the exchange file, `TCP_NODELAY`. A failing venue or refused symbol never stops another one. `TODO(verify)` not built yet |
+| `writer` | the only QWP sender: stamp, replay guard, batching, flush policy, spool, recovery after rejection or a dead connection, start sequence, bounded stop |
+| `schema` | creates what is missing, alters only what differs |
+| `stats`, `sql`, `time` | `ingest_stats` rows, the HTTP SQL client, the clock |
+| `app`, `main` | wiring, `run`, `check-config`, `healthcheck`, signals. `TODO(verify)` not built yet |
+
+Nothing outside `venues/` and the exchange files names an exchange (a test checks the string literals).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `ingest run` (the container default) | start: schema, writer, feeds; stop on SIGTERM |
+| `ingest check-config [dir]` | offline validation of the config folder and the resulting plan (connections, channels, symbols, venue names). `--online` also subscribes briefly and says per channel and symbol whether data or a refusal came back; a subscription that is accepted but delivers nothing shows as "subscribed, no data yet". Exit code 1 on any error. `make check-config [ARGS=--online]` runs it in the built image |
+| `ingest healthcheck` | the container's Docker healthcheck: exit 0 while the writer is live or reconnecting within its limits and the service loop is alive. A QuestDB outage alone does not make the container unhealthy for good |
+
+`TODO(verify)`: exact output and exit codes of `check-config` and `healthcheck`.
+
+## Start and stop
+
+Start (`Writer::start`), in this order; rows are accepted only after the last step:
+
+1. wait for QuestDB, create or update tables and views (`schema`: only an ALTER that is needed, because every ALTER
+   ends the push subscriptions on that table; a missing core table is created; a `timestamp` that is not
+   `TIMESTAMP_NS` is an error that stops the start, with the table named: fix or drop it);
+2. connect the sender; wait until QuestDB has confirmed every frame found in the spool (a killed predecessor's last
+   frames), then until the WAL of the four tables is applied and has held still for a few polls;
+3. seed the stamp above the newest `timestamp` of the four tables, so a host clock behind the last stored stamp cannot
+   put rows below `max(timestamp)`;
+4. seed the replay guard from the trades of the last 6 hours (at most 20,000 ids per instrument).
+
+Each wait is bounded (60 s); past the bound the service starts with a warning, and a resent trade may then be stored
+twice (a double fault: QuestDB down while the service restarts).
+
+Stop: SIGTERM; the feeds stop, the writer publishes what is queued and waits for QuestDB's last acknowledgements
+(5 s); the whole stop is bounded at 20 s, inside the container's `stop_grace_period: 30s`.
+
+## Timestamps
+
+The same on `trades`, `orderbooks`, `bbo` and `perps_liquidity`:
+
+| Column | Meaning | Use it for |
+|---|---|---|
+| `timestamp` (designated) | the writer's stamp `max(now_ns, previous + 1)`: one counter for the four tables, taken when the row is appended to the sender, so it is strictly increasing in commit order | freshness ("newest row"), ordering, Deephaven TDS (settle 0), QuestDB's native `ASOF JOIN` (the "as recorded" view) |
+| `receipt_timestamp` | host wall-clock time at which the service received the information, taken right after the frame was read. A conflated row carries the receipt of the NEWEST update in it; `perps_liquidity` the receipt of the newest book update the metric was computed from; the writer passes it through untouched | "what did we know when the trade arrived" (`aj(trades, books, on=[exchange, symbol, receipt_timestamp])`), latency, a "latest" that does not depend on replays |
+| `exchange_timestamp` | the venue's own clock, NULL if the message has none | venue latency, cross-venue event time (venue clocks differ) |
+
+`ingest_stats.timestamp` is the time the row was written (not a writer stamp).
+
+The designated-timestamp `ASOF JOIN` is the as-recorded view: a book is stamped when the writer appends it, up to one
+conflation interval (`books.interval_ms`) after its newest update was received, so it can be staler than what was known
+when the trade arrived. The receipt join has no look-ahead (book receipt <= trade receipt) but only sees stored books.
+In QuestDB re-key both sides before joining on receipt:
+`SELECT * FROM (SELECT ... ORDER BY receipt_timestamp) TIMESTAMP(receipt_timestamp)` (the outer `SELECT *` is
+required), then `ASOF JOIN ... ON (exchange, symbol)`.
+
+There is no server-stamp option. `timestamp` of `trades` and `perps_liquidity` was a different clock on stores written
+by older builds: do not compare it across a database that holds rows of both.
+
+## Delivery guarantees
+
+Rows reach QuestDB exactly once for every row that reached the spool or QuestDB.
+
+- **Spool.** The writer publishes each flush as one QWP frame into a store-and-forward spool (`QUESTDB_SF_DIR`, the
+  volume `ingest-spool`, at most 2 GiB). QuestDB acknowledges frames; a frame stays in the spool until then. A QuestDB
+  outage, a restart of QuestDB, and a restart or kill of the service therefore lose nothing that was published: the
+  next start replays the spool (see "Start and stop"). The spool is bound to the sender id `ingest`: another sender id
+  or a deleted volume does not replay it.
+- **Duplicates.** (1) The same frame sent twice (after a reconnect or a spool replay, which may repeat frames that were
+  committed but not yet recorded as acknowledged): same bytes, same stamps, so the tables' DEDUP collapses them
+  (`trades`: `timestamp, exchange, symbol, trade_id`; the others `timestamp, exchange, symbol, receipt_timestamp`).
+  (2) A venue resending trades on subscribe (Coinbase repeats `last_match`): the resend would get a new stamp, which
+  DEDUP cannot see, so the writer's replay guard drops a trade whose id it already holds (the newest ids per
+  instrument, seeded at start). Trades without a venue id get a unique `rx-...` id when received, so they are never
+  NULL and never guarded.
+- **A hard kill loses** the rows that had not yet been published to the spool: the batch being built and the queue,
+  in the order of one flush interval (`INGEST_FLUSH`, 10 ms) of rows plus what was queued behind it. It loses nothing
+  that was published. `TODO(verify)`: measure the rows lost per `kill -9` under the production load and put the number
+  here. The spool's durability is `sf_durability=memory`: frames survive the death of the process (the operating
+  system holds them) but a crash of the host can lose the frames not yet written out. `TODO(verify)` against the
+  client library's definition.
+- **Rejections.** A terminal rejection by QuestDB (schema mismatch, permission) replaces only the sender, with backoff
+  1 s to 60 s; the spool keeps the rejected frames and replays them once the cause is fixed. Meanwhile the feeds keep
+  running and rows wait in memory (100,000 rows), then in the queue (65,536 rows); beyond that new rows are dropped
+  and counted in `ingest_stats.discarded` of their channel. The same happens when the spool is full or QuestDB stays
+  away until it is.
+- **A dead connection** with frames outstanding and no acknowledgement for 30 s is replaced.
+- Measured with `tests/integration.py` against a disposable QuestDB (`kill -9` of the writer, QuestDB stopped and
+  killed, terminal rejection and recovery): every stored id 1..M, no hole, no duplicate, stamps strictly rising
+  ([WRITER.md](WRITER.md)).
+
+## Spool
+
+`QUESTDB_SF_DIR` (default `/var/spool/qdb`, volume `ingest-spool`) holds `sf-*` files for frames QuestDB has not
+acknowledged, plus lock files that always stay. An empty spool (no `sf-*` file) means everything published has been
+confirmed; `docs/operations.md` uses this to decide when it is safe to switch ingest builds or to delete the volume.
+`make rebuild` and `make clean` delete the volume. `TODO(verify)`: the directory name below `QUESTDB_SF_DIR`.
+
+## Data rules that must hold
+
+- `amount` of a venue is stored as `size`, in base coin (`size_native` keeps the venue's number in `size_unit`).
+- Hyperliquid is stored as `*-USDC-PERP`.
+- `trades.trade_id` is never NULL.
+- Binance and Bybit are WebSocket only (their REST endpoints are blocked from the host); Binance publishes 20 levels,
+  so deeper depth buckets are lower bounds.
+- Binance USD-M needs two routes (`/public` for bookTicker and depth, `/market` for aggTrade): the wrong route accepts
+  the subscription and stays silent.
+- Coinbase keeps sending book updates and heartbeats during maintenance without matches: no trades is not a dead feed.
+- A symbol the venue refuses or no longer lists disables only that symbol: it is logged, shows in `ingest_stats`
+  (`state`, `detail`) and in `ingest check-config --online`, and is retried slowly.
+
+## `ingest_stats`
+
+One row per worker and channel every `stats_seconds` (10 s, `feeds.yaml` defaults). Worker `ingest`, channel `writer`
+is the writer; every other worker is an exchange in lower case with one row per channel it runs (`trades`, `bbo`,
+`books`, `liquidity`). `msgs`, `rows`, `skipped`, `rejections`, `discarded`, `resent` are cumulative, the rates are per
+interval; `state` (`live`, `reconnecting`, `rejected`, ...), `last_live_age_s`, `reconnects`, `book_errors` and
+`detail` (free text, e.g. `disabled: BTC-USD refused by the venue`) say what is wrong. The view `ingest_health` is the
+newest row per worker and channel; `notebooks/ingest_dashboard.py` shows it, `scripts/health_check.py` evaluates it.
+The rows are written over HTTP, so they are lost while QuestDB is down.
+
+`TODO(verify)`: which columns each channel fills (`loop_lag_*` for a tokio task, `delay_*` receipt delay).
+
+## Environment variables
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `QUESTDB_HOST`, `QUESTDB_PORT` | `questdb`, `9000` | QuestDB (HTTP and QWP share the port) |
+| `QUESTDB_TOKEN` | unset | bearer token, tenant mode only (`.env` `INGEST_TOKEN`, admin: the service creates the tables) |
+| `QUESTDB_SF_DIR` | `/var/spool/qdb` | the spool |
+| `FEEDS_CONFIG_DIR` | `/config` | folder with `feeds.yaml` and `exchanges/` (compose mounts `./config` read-only) |
+| `INGEST_FLUSH` | `10ms` | `10ms` (any number of ms): the first row after a quiet interval goes out at once, later rows at most one flush per interval. `idle`: take everything queued, publish, repeat. Each flush is one WAL commit per table |
+| `INGEST_ORDERBOOKS` | `1` | `0` / `false` / `no` / `off`: no `books` channel (no `orderbooks` rows; `bbo` and the liquidity metrics stay). `make health` follows it. `TODO(verify)`: the accepted values |
+| `QUESTDB_PARTITIONS` | built-in | partition size per table at CREATE, e.g. `orderbooks=5 MINUTES,bbo=15 MINUTES` (HOUR, DAY, WEEK, MONTH, YEAR, or 5, 10, 15, 20, 30 MINUTES); an existing table keeps its own, a mismatch is a warning. Empty = unset |
+| `QUESTDB_RETENTION` | `3 DAYS` | TTL of `trades`, `perps_liquidity` and the views without their own; an existing table is altered once when it differs, and a TTL must be a whole number of partitions |
+| `QUESTDB_BBO_TTL` | `1 DAYS` | TTL of `bbo` |
+| `QUESTDB_SYMBOL_CAPACITY` | `16384` | symbol capacity of the `exchange` / `symbol` columns (raised on a live table when smaller) |
+| `RUST_LOG` | `info` | log level |
+
+Retired: `QUESTDB_AUTO_FLUSH_MS`, `QUESTDB_FLUSH_MODE`, `PERP_VENUES`. A start with one of them set to a non-empty
+value fails with a message naming the replacement (`INGEST_FLUSH`; `config/feeds.yaml`). `TODO(verify)`.
+
+Limits of the container (compose): 3 CPUs, 1 GB, `stop_grace_period: 30s`. Defaults of the writer that have no
+variable (queue 65,536 rows, pending 100,000, replay guard 20,000 ids per instrument, stall 30 s) are in
+`src/writer/config.rs`.
+
+## Tables the service creates
+
+All `timestamp` columns are `TIMESTAMP_NS`; all tables are WAL. The table list with partitions, TTLs and DEDUP keys
+is in [CLAUDE.md](../../CLAUDE.md#schema); per-table notes: [orderbooks](../../docs/orderbooks.md),
+[perps](../../docs/perps.md). The definitions are `src/schema/ddl.rs`, written statement for statement from the
+reference [tests/reference/init_questdb_tables.py](../../tests/reference/init_questdb_tables.py), which an integration
+scenario compares against a fresh start (`tests/integration.py`).
+
+## Troubleshooting
+
+| Symptom | Look at | Likely cause |
+|---|---|---|
+| The container restarts at once | `make logs-ingest` | the config does not validate (all errors are listed: `make check-config`); a retired variable is set; a table has a `timestamp` that is not `TIMESTAMP_NS` (drop it, `make build_with_drop`) |
+| Starts, then waits | logs: schema / spool / WAL steps | QuestDB not reachable; frames from the spool still being confirmed (bounded 60 s) |
+| `docker compose ps` says unhealthy | `ingest healthcheck`, logs | writer rejected or service loop dead; a QuestDB outage alone should not |
+| One venue has no rows | `ingest_health`, `make check-config ARGS=--online` | `state` / `detail` of that worker and channel; the subscription accepted but silent (Binance wrong route); a refused symbol |
+| `discarded` grows | `ingest_stats` channel `writer` | QuestDB down or rejecting for longer than the queue holds, or the spool is full |
+| `rejections` > 0 | logs of the writer | schema mismatch of a table; fix the table, the spool replays the frames |
+| A ticker or exchange does not show up | `docker compose restart ingest` | the config is read at start only |
+| Old workers in `ingest_health` | `ingest_stats` keeps 30 days | rows of a previous build's workers (`w0`, `<host>-writer`) age out; they are not live |
+| Rows from before a restart appear twice | `trades` DEDUP keys | only if a wait at start ran into its bound (see "Start and stop"): the log says so |
