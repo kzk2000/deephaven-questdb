@@ -2,7 +2,7 @@
 //! The depth frame is parsed after `closed()` (which forgets the last update id, so the frame is not "stale" in
 //! the second iteration; that call costs a few ns and is included).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use ingest::config::BookFacts;
 use ingest::derive::liquidity::Pair;
 use ingest::derive::pipeline::PipelineConfig;
@@ -11,6 +11,7 @@ use ingest::instrument::InstrumentId;
 use ingest::venues::binance_futures::BINANCE_FUTURES;
 use ingest::venues::testkit::spot_connection;
 use ingest::venues::{Adapter, Ctx, Stream, Streams};
+use std::hint::black_box;
 
 #[derive(Default)]
 struct Null(u64);

@@ -1,13 +1,14 @@
 //! ns per frame of the OKX adapter: a trade, a `books` update (a few levels) and a `books` snapshot of 400
 //! levels per side. Parse a recorded frame into events (the context does nothing).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use ingest::derive::liquidity::Pair;
 use ingest::derive::pipeline::PipelineConfig;
 use ingest::events::{BookDelta, BookSnapshot, QuoteEvent, Stamp, TradeEvent};
 use ingest::instrument::{ContractType, Instrument, InstrumentId, Instruments, SizeUnit};
 use ingest::venues::okx::OKX;
 use ingest::venues::{Adapter, Connection, Ctx, Limits, Member, Stream, Streams};
+use std::hint::black_box;
 use std::sync::Arc;
 
 #[derive(Default)]

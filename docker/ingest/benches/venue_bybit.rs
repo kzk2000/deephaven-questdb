@@ -1,7 +1,7 @@
 //! ns per frame of the Bybit adapter: a trade frame (one trade), an orderbook delta, and an orderbook snapshot of 1,000
 //! levels per side, parsed from recorded frames into events (the context does nothing).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use ingest::config::BookFacts;
 use ingest::derive::liquidity::Pair;
 use ingest::derive::pipeline::PipelineConfig;
@@ -10,6 +10,7 @@ use ingest::instrument::InstrumentId;
 use ingest::venues::bybit::BYBIT;
 use ingest::venues::testkit::spot_connection;
 use ingest::venues::{Adapter, Ctx, Stream, Streams};
+use std::hint::black_box;
 
 #[derive(Default)]
 struct Null(u64);
