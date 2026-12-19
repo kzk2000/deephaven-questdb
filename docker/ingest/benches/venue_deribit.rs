@@ -5,7 +5,7 @@
 use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use ingest::derive::liquidity::Pair;
 use ingest::derive::pipeline::PipelineConfig;
-use ingest::events::{BookDelta, BookSnapshot, QuoteEvent, TradeEvent};
+use ingest::events::{BookDelta, BookSnapshot, QuoteEvent, Stamp, TradeEvent};
 use ingest::instrument::{ContractType, Instrument, InstrumentId, Instruments, SizeUnit};
 use ingest::venues::deribit::DERIBIT;
 use ingest::venues::{Adapter, Connection, Ctx, Limits, Member, Stream, Streams};
@@ -28,7 +28,7 @@ impl Ctx for Null {
     fn delta(&mut self, e: &BookDelta<'_>) {
         self.0 += e.bids.len() as u64;
     }
-    fn aggregated(&mut self, _: InstrumentId, _: u8, _: &[Pair], _: &[Pair], _: i64) {}
+    fn aggregated(&mut self, _: InstrumentId, _: u8, _: &[Pair], _: &[Pair], _: Stamp) {}
     fn unparsable(&mut self, _: InstrumentId) {}
     fn malformed(&mut self, _: &str) {}
     fn subscribed(&mut self, _: InstrumentId, _: Stream) {}
