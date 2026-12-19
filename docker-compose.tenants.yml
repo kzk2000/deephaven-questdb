@@ -43,6 +43,10 @@ services:
       - ./docker/portal/conf:/etc/qdb-acl:ro
       - portal-acl:/etc/qdb-acl-apps:ro
 
+  ingest:
+    environment:
+      QUESTDB_TOKEN: ${INGEST_TOKEN:?run docker/portal/setup.sh}
+
   deephaven:
     profiles: ["shared-dh"]
 

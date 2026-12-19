@@ -91,6 +91,46 @@ services:
     networks:
       - quest_ntw
 
+  ingest:
+    <<: *service-defaults
+    cpus: 3
+    mem_limit: 1g
+    container_name: ingest
+    # SIGTERM drains the queue and waits for QuestDB's last acknowledgements; the whole stop is bounded at 20 s
+    stop_grace_period: 30s
+    build:
+      context: docker/ingest
+    image: rust-ingest:dev
+    environment:
+      QUESTDB_HOST: questdb
+      QUESTDB_PORT: 9000
+      # when buffered rows go to the spool (one WAL commit per table and flush): `10ms` or `idle`
+      INGEST_FLUSH: ${INGEST_FLUSH:-10ms}
+      # 0 = no orderbooks rows (books channels off; liquidity and bbo stay)
+      INGEST_ORDERBOOKS: ${INGEST_ORDERBOOKS:-1}
+      # partition size per table at CREATE, e.g. "orderbooks=5 MINUTES,bbo=15 MINUTES" (empty = built-in
+      # defaults); an existing table keeps its own
+      QUESTDB_PARTITIONS: ${QUESTDB_PARTITIONS:-}
+    healthcheck:
+      test: ["CMD", "ingest", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+    volumes:
+      # what is ingested: edit, then `docker compose restart ingest` (`make check-config` validates first)
+      - ./config:/config:ro
+      # QuestDB client spool (rows not yet acknowledged by QuestDB)
+      - ingest-spool:/var/spool/qdb
+    depends_on:
+      questdb:
+        condition: service_healthy
+    networks:
+      - quest_ntw
+
+volumes:
+  ingest-spool:
+
 networks:
   quest_ntw:
     driver: bridge
