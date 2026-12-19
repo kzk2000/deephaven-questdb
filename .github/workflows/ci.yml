@@ -55,10 +55,8 @@ jobs:
         working-directory: docker/ingest
     steps:
       - uses: actions/checkout@v7
-      - run: rustup component add rustfmt clippy
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      # tests/config.rs needs the full checkout (config/) and python3 + PyYAML; a SKIPPED test fails the job
+      - run: bash ../../scripts/ingest_checks.sh "$GITHUB_WORKSPACE"
 
   ingest-deny:
     # Licences of the dependency tree (only permissive ones, docker/ingest/deny.toml) block the build; advisories only

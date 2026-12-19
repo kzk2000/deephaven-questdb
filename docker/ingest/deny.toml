@@ -1,0 +1,32 @@
+# cargo-deny policy (CI job ingest-deny). The repository is MIT: only permissive licences are allowed, so a new
+# dependency under a copyleft licence (GPL, AGPL, LGPL, MPL ...) fails the build. Add an entry to `allow` only
+# for another permissive licence, and say which crate needs it.
+[graph]
+all-features = false
+
+[licenses]
+confidence-threshold = 0.9
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[advisories]
+unmaintained = "workspace"
+yanked = "warn"

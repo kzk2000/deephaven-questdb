@@ -231,14 +231,14 @@ pytest:
 	$(PYTEST) tests -q
 
 # Rust ingest (docker/ingest): format, clippy (warnings are errors) and tests, in a container capped at
-# 4 CPUs / 8 GB, with the same pinned toolchain image as CI. Needs no QuestDB. Dependencies and build
+# 4 CPUs / 8 GB, with the same pinned toolchain image as CI. Needs no QuestDB (scripts/ingest_checks.sh: the whole repository is mounted read-only because
+# tests/config.rs reads config/ and compares with the Python reader; a SKIPPED test fails). Dependencies and build
 # output live in the named volumes ingest-test-cargo / ingest-test-target (docker volume rm to reset).
 RUST_IMAGE ?= rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1
 test-ingest:
-	docker run --rm --cpus=4 --memory=8g -v "$(CURDIR)/docker/ingest:/work:ro" \
+	docker run --rm --cpus=4 --memory=8g -v "$(CURDIR):/repo:ro" \
 		-v ingest-test-cargo:/usr/local/cargo/registry -v ingest-test-target:/target \
-		-e CARGO_TARGET_DIR=/target -w /work "$(RUST_IMAGE)" \
-		sh -ec 'rustup component add rustfmt clippy && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked'
+		-e CARGO_TARGET_DIR=/target "$(RUST_IMAGE)" bash /repo/scripts/ingest_checks.sh
 
 # Validate config/feeds.yaml and config/exchanges/*.yaml with the built ingest image: every problem at
 # once, then the plan (connections, channels, symbols, native names). `make check-config ARGS=--online`

@@ -19,7 +19,7 @@ Open work only. Finished work is described in the guides ([index](README.md)); g
   recovered ([QuestDB plugin, Limits](../docker/questdb/plugin/README.md#limits)).
 - A principal with any insert grant can make ingestion auto-create an empty table of any name (same section).
 - A snapshot runs on the single pub/sub thread: a very large one delays other subscribers for the length of its scan.
-- Ingest failure isolation is partial: a failing spot feed is retried alone; the perps venues share one process.
+- Ingest: the venue adapters are not all written (see [the ingest README](../docker/ingest/README.md)); rows lost by a hard kill are not yet measured under production load.
 - Portal: app-key rotation, runtime revocation and an external Claude / MCP session have unit coverage only; an
   established data stream outlives browser logout.
 - Live venue data is checked by the health check per venue and table, not per instrument.

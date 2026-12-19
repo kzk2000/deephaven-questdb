@@ -6,8 +6,11 @@ maintains the tables and views, stamps every row, and keeps rows that QuestDB ha
 disk. What is ingested is `config/feeds.yaml`; how each exchange works is `config/exchanges/<name>.yaml` (see
 [README "Configuration"](../../README.md#configuration-tickers-and-exchanges)).
 
-`TODO(verify)` marks what the text below says about code that is not on the branch yet (`main`, `app`, `transport`,
-`venues/*`, the Dockerfile): the owner of that code confirms it or corrects this file at the merge.
+Venue adapters built so far: Coinbase, Kraken, Bitstamp (`src/venues/`). Deribit, OKX, Hyperliquid, Binance and Bybit
+are in `config/` but have no adapter yet: `TODO(verify)` what `ingest run` does with a configured exchange that has no
+adapter (it must refuse to start and name it; `make check-config` shows it). The live stack needs all eight before the
+switch ([operations.md](../../docs/operations.md#switching-from-the-python-ingest-to-the-rust-ingest)).
+`TODO(verify)` marks the remaining statements not confirmed against the code.
 
 ## Data flow
 
@@ -32,12 +35,12 @@ writer means few, large commits, and one stamp counter means rows reach the tabl
 | `config` | reads `/config/feeds.yaml` and `/config/exchanges/*.yaml`, validates everything and reports all problems at once, builds the typed plan. `ingest check-config` prints it |
 | `instrument`, `rows` | the instrument (stored name, venue name, contract type, size unit and size) and one row type per market-data table; sizes are in base coin |
 | `decimal`, `events`, `book`, `derive` | exact decimals, normalised venue events, the order book with each venue's integrity rule (sequence, checksum, crossed book), and the rows derived from it: `orderbooks` (top levels, conflated, the last state is never lost), `bbo`, `perps_liquidity`, size conversion. No clock inside: every call gets the time |
-| `venues/<name>` | one adapter per exchange: its frames to events, its subscribe messages, its integrity rule. `TODO(verify)` not built yet |
-| `transport` | connections: connect timeout, backoff 1 s to 60 s with jitter (reset only by live data), watchdog from `silence_timeout_s`, subscribe pacing from the exchange file, `TCP_NODELAY`. A failing venue or refused symbol never stops another one. `TODO(verify)` not built yet |
+| `venues/<name>` | one adapter per exchange: its frames to events, its subscribe messages, its integrity rule (`coinbase`, `kraken`, `bitstamp` exist) |
+| `transport` | connections: connect timeout, backoff 1 s to 60 s with jitter (reset only by live data), watchdog from `silence_timeout_s`, subscribe pacing from the exchange file, `TCP_NODELAY`. A failing venue or refused symbol never stops another one |
 | `writer` | the only QWP sender: stamp, replay guard, batching, flush policy, spool, recovery after rejection or a dead connection, start sequence, bounded stop |
 | `schema` | creates what is missing, alters only what differs |
 | `stats`, `sql`, `time` | `ingest_stats` rows, the HTTP SQL client, the clock |
-| `app`, `main` | wiring, `run`, `check-config`, `healthcheck`, signals. `TODO(verify)` not built yet |
+| `app`, `main` | wiring, `run`, `check-config`, `healthcheck`, signals, the health thread |
 
 Nothing outside `venues/` and the exchange files names an exchange (a test checks the string literals).
 
@@ -47,7 +50,7 @@ Nothing outside `venues/` and the exchange files names an exchange (a test check
 |---|---|
 | `ingest run` (the container default) | start: schema, writer, feeds; stop on SIGTERM |
 | `ingest check-config [dir]` | offline validation of the config folder and the resulting plan (connections, channels, symbols, venue names). `--online` also subscribes briefly and says per channel and symbol whether data or a refusal came back; a subscription that is accepted but delivers nothing shows as "subscribed, no data yet". Exit code 1 on any error. `make check-config [ARGS=--online]` runs it in the built image |
-| `ingest healthcheck` | the container's Docker healthcheck: exit 0 while the writer is live or reconnecting within its limits and the service loop is alive. A QuestDB outage alone does not make the container unhealthy for good |
+| `ingest healthcheck` | the image's Docker healthcheck (every 30 s, 120 s start period): reads `INGEST_HEALTH_FILE`, which a health thread rewrites every 5 s, and exits 0 when it is fresh (30 s) and says `ok`: the service loop is alive and the writer is not stuck. A QuestDB outage alone does not make the container unhealthy for good |
 
 `TODO(verify)`: exact output and exit codes of `check-config` and `healthcheck`.
 
@@ -68,7 +71,7 @@ Each wait is bounded (60 s); past the bound the service starts with a warning, a
 twice (a double fault: QuestDB down while the service restarts).
 
 Stop: SIGTERM; the feeds stop, the writer publishes what is queued and waits for QuestDB's last acknowledgements
-(5 s); the whole stop is bounded at 20 s, inside the container's `stop_grace_period: 30s`.
+(5 s); the whole stop is bounded at 20 s (a stop while QuestDB is down measured 20.4 s), inside the container's `stop_grace_period: 30s`.
 
 ## Timestamps
 
@@ -165,15 +168,16 @@ The rows are written over HTTP, so they are lost while QuestDB is down.
 | `QUESTDB_SF_DIR` | `/var/spool/qdb` | the spool |
 | `FEEDS_CONFIG_DIR` | `/config` | folder with `feeds.yaml` and `exchanges/` (compose mounts `./config` read-only) |
 | `INGEST_FLUSH` | `10ms` | `10ms` (any number of ms): the first row after a quiet interval goes out at once, later rows at most one flush per interval. `idle`: take everything queued, publish, repeat. Each flush is one WAL commit per table |
-| `INGEST_ORDERBOOKS` | `1` | `0` / `false` / `no` / `off`: no `books` channel (no `orderbooks` rows; `bbo` and the liquidity metrics stay). `make health` follows it. `TODO(verify)`: the accepted values |
+| `INGEST_ORDERBOOKS` | `1` | `0` / `false` / `no` / `off`: no `books` channel (no `orderbooks` rows; `bbo` and the liquidity metrics stay). `make health` follows it. Accepted: `1 true yes on` (or empty) and `0 false no off`; anything else stops the start |
 | `QUESTDB_PARTITIONS` | built-in | partition size per table at CREATE, e.g. `orderbooks=5 MINUTES,bbo=15 MINUTES` (HOUR, DAY, WEEK, MONTH, YEAR, or 5, 10, 15, 20, 30 MINUTES); an existing table keeps its own, a mismatch is a warning. Empty = unset |
 | `QUESTDB_RETENTION` | `3 DAYS` | TTL of `trades`, `perps_liquidity` and the views without their own; an existing table is altered once when it differs, and a TTL must be a whole number of partitions |
 | `QUESTDB_BBO_TTL` | `1 DAYS` | TTL of `bbo` |
 | `QUESTDB_SYMBOL_CAPACITY` | `16384` | symbol capacity of the `exchange` / `symbol` columns (raised on a live table when smaller) |
+| `INGEST_HEALTH_FILE` | `/tmp/ingest.health` | file the service refreshes every 5 s and `ingest healthcheck` reads |
 | `RUST_LOG` | `info` | log level |
 
 Retired: `QUESTDB_AUTO_FLUSH_MS`, `QUESTDB_FLUSH_MODE`, `PERP_VENUES`. A start with one of them set to a non-empty
-value fails with a message naming the replacement (`INGEST_FLUSH`; `config/feeds.yaml`). `TODO(verify)`.
+value fails with a message naming the replacement (`INGEST_FLUSH`; `config/feeds.yaml`).
 
 Limits of the container (compose): 3 CPUs, 1 GB, `stop_grace_period: 30s`. Defaults of the writer that have no
 variable (queue 65,536 rows, pending 100,000, replay guard 20,000 ids per instrument, stall 30 s) are in

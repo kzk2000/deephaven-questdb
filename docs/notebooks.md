@@ -29,7 +29,7 @@ cannot read materialized views (views rewrite buckets).
   hint (a zero-row QWP result cannot tell `DOUBLE[]` from `DOUBLE[][]`). `QwpReader(flatten_arrays=True)` gives
   JSON strings.
 - `qdb_live.py`: `push_table`, `push_close(table, symbols)`, `tds_table`, `tds_close(table)`, `stats()`, `close_all()`; a TDS table
-  has `.stats()`. `tds_table(settle_ms=0)`: settle 0 for every table (the shared writer stamps them all); pass
+  has `.stats()`. `tds_table(settle_ms=0)`: settle 0 for every table (the ingest's one writer stamps them all); pass
   `settle_ms=` for a table stamped by another clock. A re-run with the same arguments returns the same table; any
   option that differs starts another instance (kept until `tds_close(table)`). A TDS table that cannot continue
   (table dropped or recreated, too many late rows, schema change) fails in Deephaven and the next call starts a new
@@ -54,7 +54,7 @@ cannot read materialized views (views rewrite buckets).
   without a configured ticker shows an empty table; preferences (`PD_REF_DEFAULT`, `PREFERRED_SYMBOL`) fall back to
   the first configured one. `tests/notebooks/test_no_hardcoded_venues.py` fails when an exchange name or ticker literal
   comes back into the notebooks, libs or `scripts/health_check.py`.
-- `crossarb_lib.py`, `perps_dash_lib.py`: dashboard logic (unit tested in `docker/cryptofeed/tests/unit/`).
+- `crossarb_lib.py`, `perps_dash_lib.py`: dashboard logic (unit tested in `tests/notebooks/`).
 
 ## Notebooks
 

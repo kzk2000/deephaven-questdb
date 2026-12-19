@@ -111,12 +111,7 @@ services:
       # partition size per table at CREATE, e.g. "orderbooks=5 MINUTES,bbo=15 MINUTES" (empty = built-in
       # defaults); an existing table keeps its own
       QUESTDB_PARTITIONS: ${QUESTDB_PARTITIONS:-}
-    healthcheck:
-      test: ["CMD", "ingest", "healthcheck"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 90s
+    # the healthcheck is the image's: `ingest healthcheck` reads INGEST_HEALTH_FILE, refreshed every 5 s
     volumes:
       # what is ingested: edit, then `docker compose restart ingest` (`make check-config` validates first)
       - ./config:/config:ro
