@@ -24,7 +24,9 @@ services:
       # more (~500 lines/min); now only cycles of 1 s or more
       START_OPTS: -Xmx12g -XX:MaxDirectMemorySize=2g -Dio.deephaven.app.GcApplication.enabled=true -DAuthHandlers=io.deephaven.auth.AnonymousAuthenticationHandler -DPeriodicUpdateGraph.targetCycleDurationMillis=250 -Dbarrage.minUpdateInterval=100 -Ddeephaven.application.dir=/app.d -DUpdateGraph.minimumCycleDurationToLogMillis=1000
     ports:
-      - "10000:10000"
+      # this machine only; BIND_ADDRESS=<ip> (e.g. the Tailscale address) widens it on purpose, and the
+      # Deephaven IDE has no login (anonymous = arbitrary Python), QuestDB REST no auth
+      - "${BIND_ADDRESS:-127.0.0.1}:10000:10000"
     volumes:
       - ./data/deephaven:/data/storage
       - ./docker/deephaven/app.d:/app.d:ro  # Application Mode: starts the crossarb dashboard
@@ -68,10 +70,11 @@ services:
       QDB_LOG_SQL_QUERY_PROGRESS_EXE: "false"
       QDB_LOG_W_STDOUT_LEVEL: ERROR
     ports:
+      # 8812 (PG wire) stays open on all addresses on purpose; the rest follow BIND_ADDRESS
       - 8812:8812
-      - 9000:9000
-      - 9009:9009
-      - 9010:9010
+      - "${BIND_ADDRESS:-127.0.0.1}:9000:9000"
+      - "${BIND_ADDRESS:-127.0.0.1}:9009:9009"
+      - "${BIND_ADDRESS:-127.0.0.1}:9010:9010"
     volumes:
       - ./data/questdb:/var/lib/questdb
     ulimits:
