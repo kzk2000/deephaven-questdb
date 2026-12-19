@@ -49,6 +49,6 @@ public final class AclSecurityContextFactory implements SecurityContextFactory {
         if (perms.isAdmin()) {
             return AllowAllSecurityContext.INSTANCE.forPrincipal(principal);
         }
-        return new AclSecurityContext(principal, perms);
+        return new AclSecurityContext(principal, groups, grants, perms);
     }
 }

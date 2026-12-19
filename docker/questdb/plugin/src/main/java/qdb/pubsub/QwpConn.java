@@ -312,6 +312,11 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
             return;
         }
         rid = decoder.requestId;
+        String stale = server.auth.required ? recheckCredentials() : null;
+        if (stale != null) {
+            queueError(rid, QwpConstants.STATUS_SECURITY_ERROR, stale);
+            return;
+        }
         if ((decoder.queryFlags & QwpEgressMsgKind.QUERY_FLAG_RESET_DICT) != 0 && dict.size() > 0) {
             dict.clear();
             batch.clearConnKeyMaps();
@@ -336,6 +341,24 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
             streaming = false;
             queueError(rid, QwpConstants.STATUS_PARSE_ERROR, err);
         }
+    }
+
+    /**
+     * Every new query on an open connection is checked against the token's expiry and the principal's
+     * current grants (a live stream is rechecked by the server's timer instead), and runs with the
+     * fresh security context.
+     * @return an error message, or null when the connection may go on
+     */
+    private String recheckCredentials() {
+        if (GatewayAuth.expired(identity, System.currentTimeMillis())) {
+            return "token expired; reconnect with a fresh token";
+        }
+        io.questdb.cairo.SecurityContext sc = server.auth.reauthorize(identity);
+        if (sc == null) {
+            return "principal no longer authorized";
+        }
+        securityContext = sc;
+        return null;
     }
 
     /** The connection's side of a finite query result (see {@link HistogramQuery}). */
