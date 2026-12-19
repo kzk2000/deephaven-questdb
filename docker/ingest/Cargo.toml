@@ -1,0 +1,23 @@
+[package]
+name = "ingest"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+description = "Crypto market data from exchange WebSockets into QuestDB over QWP"
+
+[dependencies]
+compact_str = "0.9"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
