@@ -7,14 +7,14 @@ SHELL := /bin/bash
 # Deephaven IDE's file tree. The Deephaven image sets the same variable.
 export PYTHONDONTWRITEBYTECODE := 1
 
-.PHONY: help backup restore restore-drill build build_with_drop up down restart clean rebuild ps logs logs-dh logs-qdb test pytest health urls format lock-deephaven cold-up cold-down
+.PHONY: help backup restore restore-drill build build_with_drop up down restart clean rebuild ps logs logs-dh logs-qdb logs-ingest test pytest test-ingest check-config health urls format lock-deephaven cold-up cold-down
 
 help:
 	@echo "Deephaven-QuestDB Development Commands"
 	@echo ""
 	@echo "Setup:"
 	@echo "  make build            - Build all Docker images"
-	@echo "  make build_with_drop  - Drop QuestDB tables and build images"
+	@echo "  make build_with_drop  - Stop the ingest, drop QuestDB tables and build images (make up recreates them)"
 	@echo "  make up               - Start all services"
 	@echo "  make rebuild          - Clean build and start (recommended for first setup)"
 	@echo "  make cold-up          - Start with cold storage (S3 bucket, docker/questdb/COLD_STORAGE.md)"
@@ -32,24 +32,31 @@ help:
 	@echo "  make logs      - Show all logs"
 	@echo "  make logs-dh   - Show Deephaven logs"
 	@echo "  make logs-qdb  - Show QuestDB logs"
+	@echo "  make logs-ingest - Show the ingest service logs"
 	@echo ""
 	@echo "Testing:"
-	@echo "  make test      - Verify all services are healthy"
+	@echo "  make test      - Smoke test of the running stack (containers, tables, row counts)"
 	@echo "  make urls      - Show all service URLs"
 	@echo ""
 	@echo "Development:"
 	@echo "  make format    - Format Python code with ruff"
 	@echo "  make pytest    - Run the Python unit tests (pinned tool versions)"
+	@echo "  make test-ingest - Rust ingest: fmt, clippy, tests in a capped container"
+	@echo "  make check-config [ARGS=--online] - Validate config/ (and probe the venues) with the ingest image"
 	@echo "  make lock-deephaven - Regenerate the pinned dependency set of the Deephaven image"
 
 # Build all images
 build:
 	docker compose build
 
-# Build with drop tables (drops QuestDB tables before building)
+# Drop trades, orderbooks and the views over them, then build the images. The ingest is stopped first:
+# a running one would write into the dropped names and QuestDB would auto-create them with
+# MICROSECOND timestamps. `make up` starts it again; it creates the tables and views (TIMESTAMP_NS)
+# before it accepts rows. Other tables (bbo, perps_liquidity, ingest_stats) stay.
 build_with_drop:
-	@echo "Dropping QuestDB tables..."
-	@# views over trades / orderbooks first (the ingest recreates them at its next start)
+	@echo "Stopping the ingest, dropping QuestDB tables..."
+	@docker compose stop ingest
+	@# views over trades / orderbooks first
 	@for v in orderbooks_1s perps_trades_10s; do \
 		curl -s "http://localhost:9000/exec?query=DROP%20MATERIALIZED%20VIEW%20IF%20EXISTS%20$$v" >/dev/null 2>&1 || true; \
 	done
@@ -106,11 +113,12 @@ restart:
 	python3 -B scripts/stack_down.py
 	docker compose up -d
 
-# Clean everything: stop the stack and remove its compose volumes (`down -v`: the ingest
-# spool, i.e. rows not yet acknowledged by QuestDB). ./data/questdb is a bind mount and stays;
+# Clean everything: stop the stack and remove its compose volumes (`down -v`: `ingest-spool`,
+# i.e. rows the ingest published but QuestDB has not yet acknowledged; stop the ingest cleanly first
+# and check the spool is empty: docs/operations.md). ./data/questdb is a bind mount and stays;
 # `make restore` replaces it. Asks first; FORCE=1 skips the question.
 clean:
-	@echo "WARNING: this stops all services and removes the compose volumes (unsent ingest spool)."
+	@echo "WARNING: this stops all services and removes the compose volumes (the ingest spool: unacknowledged rows)."
 	@echo "         data/questdb is kept; run 'make backup' first if you want a copy."
 	@if [ "$(FORCE)" = "1" ]; then ok=1; else read -p "Type 'clean' to continue: " REPLY; [ "$$REPLY" = "clean" ] && ok=1; fi; \
 	if [ "$$ok" = "1" ]; then \
@@ -194,7 +202,12 @@ logs-dh:
 logs-qdb:
 	docker compose logs --tail=100 -f questdb
 
-# Test service health
+# Show the ingest service logs (RUST_LOG sets the level; docs/operations.md "Ingest")
+logs-ingest:
+	docker compose logs --tail=100 -f ingest
+
+# Smoke test of the RUNNING stack: containers, QuestDB and Deephaven answer, tables and views exist, row
+# counts. Not a test suite: `make pytest` (Python), `make test-ingest` (Rust), `make health` (thresholds).
 test:
 	@echo "Checking service health..."
 	@docker compose ps
@@ -216,6 +229,23 @@ test:
 PYTEST = uvx --with numpy==2.5.5 --with questdb==6.1.0 --with pyarrow==26.0.0 --with PyYAML==6.0.5 pytest@9.1.1
 pytest:
 	$(PYTEST) tests -q
+
+# Rust ingest (docker/ingest): format, clippy (warnings are errors) and tests, in a container capped at
+# 4 CPUs / 8 GB, with the same pinned toolchain image as CI. Needs no QuestDB. Dependencies and build
+# output live in the named volumes ingest-test-cargo / ingest-test-target (docker volume rm to reset).
+RUST_IMAGE ?= rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1
+test-ingest:
+	docker run --rm --cpus=4 --memory=8g -v "$(CURDIR)/docker/ingest:/work:ro" \
+		-v ingest-test-cargo:/usr/local/cargo/registry -v ingest-test-target:/target \
+		-e CARGO_TARGET_DIR=/target -w /work "$(RUST_IMAGE)" \
+		sh -ec 'rustup component add rustfmt clippy && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked'
+
+# Validate config/feeds.yaml and config/exchanges/*.yaml with the built ingest image: every problem at
+# once, then the plan (connections, channels, symbols, native names). `make check-config ARGS=--online`
+# also subscribes briefly and reports per symbol whether data or a refusal came back (needs internet).
+# Run it before `docker compose restart ingest`: a rejected file stops the service from starting.
+check-config:
+	docker compose run --rm --no-deps ingest check-config $(ARGS)
 
 # Health check of the running stack (exit 1 + one line per problem). Includes the :9010 push probe.
 # Thresholds: scripts/health_check.py --help; `make health ARGS="--json --set lag_p99_ms=80"`.
