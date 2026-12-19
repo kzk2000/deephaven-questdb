@@ -58,7 +58,7 @@ final class QdbClients {
         }
     }
 
-    /** closes the pooled connections (those borrowed right now close when their query ends and fails or is dropped) */
+    /** closes the pooled connections (those borrowed right now close when their query ends) */
     void close() {
         pool.close();
     }

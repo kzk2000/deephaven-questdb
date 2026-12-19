@@ -215,6 +215,10 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
                 throw new IllegalStateException(e.getMessage(), e);
             }
             REGISTRY.put(key, t);
+            if (t.closed) { // the stream failed for good at the very end of the start
+                t.close(); // again: the registry entry and the timer came after the first one
+                throw t.recreated != null ? t.recreated : new IllegalStateException("live table " + table + " closed while starting");
+            }
             return t;
         }
     }

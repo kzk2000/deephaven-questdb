@@ -16,6 +16,7 @@ final class ClientPool<C extends AutoCloseable> {
     private final AtomicInteger open = new AtomicInteger();
     private final int max;
     private final Supplier<C> factory;
+    private volatile boolean closed;
 
     ClientPool(int max, Supplier<C> factory) {
         this.max = max;
@@ -45,9 +46,12 @@ final class ClientPool<C extends AutoCloseable> {
         }
     }
 
-    /** a healthy client is kept for reuse */
+    /** a healthy client is kept for reuse, or closed when the pool was closed meanwhile */
     void release(C c) {
         idle.offer(c);
+        if (closed) {
+            drain();
+        }
     }
 
     /** a failed client is closed and its slot freed */
@@ -56,8 +60,13 @@ final class ClientPool<C extends AutoCloseable> {
         closeQuietly(c);
     }
 
-    /** closes the idle clients (borrowed ones are released or discarded by their user) */
+    /** closes the idle clients now and the borrowed ones when they come back */
     void close() {
+        closed = true;
+        drain();
+    }
+
+    private void drain() {
         C c;
         while ((c = idle.poll()) != null) {
             open.decrementAndGet();

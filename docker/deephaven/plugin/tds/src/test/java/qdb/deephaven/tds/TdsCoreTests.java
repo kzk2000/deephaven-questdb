@@ -1147,6 +1147,17 @@ public final class TdsCoreTests {
         eq(pool.open(), 1);
     }
 
+    static void client_pool_closes_a_client_returned_after_close() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger closed = new java.util.concurrent.atomic.AtomicInteger();
+        ClientPool<AutoCloseable> pool = new ClientPool<>(2, () -> closed::incrementAndGet);
+        AutoCloseable borrowed = pool.borrow();
+        pool.close();
+        eq(closed.get(), 0);
+        pool.release(borrowed);
+        eq(closed.get(), 1);
+        eq(pool.open(), 0);
+    }
+
     /** A9: the schema read sends the bearer token and gives up on a server that never answers */
     static void schema_read_sends_token_and_times_out() throws Exception {
         String[] auth = {null};
