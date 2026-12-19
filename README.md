@@ -19,7 +19,7 @@ patch. These are custom builds, not unmodified upstream images.
 
 ```mermaid
 flowchart LR
-    E[Exchange WebSockets] --> C[Cryptofeed workers]
+    E[Exchange WebSockets] --> C[Ingest service, Rust]
     C -->|QWP / HTTP :9000| Q[QuestDB WAL tables and views]
     Q -->|Push subscriptions :9010| D[Deephaven]
     Q -->|QWP queries :9000| D
@@ -30,9 +30,9 @@ flowchart LR
     P -->|Docker API| D
 ```
 
-- **Ingestion:** cryptofeed 3.0.1 workers for spot and perpetual futures. Venues, symbols and channels are set in
-  [feeds.yaml](docker/cryptofeed/feeds.yaml). One shared writer sends every row, stamps it in commit order and
-  keeps unacknowledged rows in a spool ([ingestion guide](docker/cryptofeed/INGEST.md)).
+- **Ingestion:** one Rust service for spot and perpetual futures. Venues, symbols and channels are set in
+  [config/](#configuration-tickers-and-exchanges). One writer sends every row, stamps it in commit order and
+  keeps unacknowledged rows in a spool ([ingestion guide](docker/ingest/README.md)).
 - **Storage:** WAL tables and materialized views. The `qdb.pubsub` plugin pushes applied rows to subscribers;
   `qdb.acl` enforces optional table / column grants.
 - **Analytics:** push tables for recent rows, a Java TableDataService for whole tables, polled state tables for
@@ -71,6 +71,39 @@ exec(open('/data/storage/notebooks/perps_dashboard.py').read())
 
 The resulting widget is named `perps_dashboard`. The first start takes a while (database, Java and Python
 initialization): check `make ps` and `make logs` rather than waiting a fixed time.
+
+## Configuration: tickers and exchanges
+
+`config/feeds.yaml` says what is ingested (exchanges, tickers, tables, depths, intervals);
+`config/exchanges/<name>.yaml` says how each exchange works (endpoints and limits with the docs
+link, symbol rules, display name, colour, fees). Both are mounted read-only at `/config` in
+Deephaven, the portal's servers and apps. The notebooks, dashboards and `make health` read them
+through `data/deephaven/notebooks/lib/feeds_config.py`; the ingest reads the same files. Applying a
+change: `make check-config` (validates every file and prints the plan; `ARGS=--online` also tries the venues),
+`docker compose restart ingest`, re-run the notebook.
+
+**Add a ticker**: one line under the exchange in `config/feeds.yaml`, e.g. `symbols: [BTC-USD,
+DOGE-USD]` (stored names; the exchange file's symbol rule gives the venue's name). It appears in
+the spot chart, and a perp appears in the perps and arbitrage dashboards when two exchanges list
+its base coin. `{symbol: SOL-USDT-PERP, dashboards: [crossarb]}` limits a symbol to some dashboards;
+`{symbol: NEW-USDT-PERP, native: NEWUSDT, contract_size: 1}` overrides the venue name or the contract size
+where the exchange's rule does not fit. Worked example: add `DOGE-USD` to COINBASE, run `make check-config`
+(it must list `DOGE-USD` -> `DOGE-USD` with its channels), `docker compose restart ingest`; after a minute
+`select count() from trades where symbol = 'DOGE-USD'` is above 0. Nothing else changes: no code, no dashboard,
+no health-check list. A symbol the venue refuses disables only itself (`ingest_health.detail`).
+
+**Add an exchange**: three things, and nothing else changes.
+1. `config/exchanges/<name>.yaml` (copy the closest one: `exchange`, `display_name`, `color`, `docs`, `channels`,
+   `connection` with endpoints and limits, `symbols` rules, `books`, `health`, `fees_bps`).
+2. The adapter: a folder `docker/ingest/src/venues/<name>/` that turns the venue's frames into events (parsing and
+   protocol only: endpoints, limits, ping and silence times come from the exchange file), its recorded frames in
+   `docker/ingest/tests/fixtures/<name>/` with a test that replays them, and one line in the venue registry.
+   The contract (traits `Adapter`, `Venue`, `Ctx`) is described in `docker/ingest/src/venues/mod.rs`.
+3. A block under `venues:` in `config/feeds.yaml` (exchange name, symbols, channels).
+
+Then `make check-config ARGS=--online` (does the venue deliver?) and `docker compose restart ingest`. Dashboards, health
+check and freshness limits read the same files and pick the exchange up; a test fails when an exchange name appears as
+a string literal anywhere else. Config cases: `config/testdata/` (`tests/notebooks/test_feeds_config.py`).
 
 ## Start the portal / personal servers
 
@@ -136,24 +169,17 @@ bbo = push_table('bbo', symbols=['BTC-USD'], capacity=200_000)
 | `make ps`, `make logs`, `make test` | Status, logs, a quick check that the services and tables answer |
 | `make health` | Health check: feed freshness per venue, ingest counters, WAL lag, views, disk, push probe |
 | `make pytest` | Python unit tests (no QuestDB) |
-| `make pytest-integration` | Integration and simulation tests; need a disposable QuestDB (`QUESTDB_TEST_PORT`), refuse the live ports |
+| `make test-ingest` | Rust ingest: format, clippy, tests in a capped container (no QuestDB) |
+| `make check-config` | Validate `config/` with the ingest image (`ARGS=--online` also tries the venues) |
+| `make logs-ingest` | Follow the ingest logs |
 | `make backup`, `make restore-drill`, `make restore` | Consistent copy of `data/questdb`, a test restore into a throwaway QuestDB, a real restore |
 | `make tenants-up`, `make cold-up` | Tenant stack; base stack with the cold-storage overlay |
 
 `make rebuild` and `make clean` run `docker compose down -v`, which deletes the named volumes, including the
-ingest spool; `make build_with_drop` drops market-data tables. None of them is a routine restart.
+ingest spool (`ingest-spool`); `make build_with_drop` stops the ingest and drops market-data tables. None of them is a routine restart.
 [Operations](docs/operations.md) has the details, backup and restore, CI and the upgrade runbook; the
 [documentation index](docs/README.md) lists every guide.
 
 ## License
 
-The repository's own code is MIT ([LICENSE](LICENSE)), with one exception: the ingest service in
-`docker/cryptofeed/` installs and builds on cryptofeed 3.0.1, which is licensed **AGPL-3.0-or-later**
-(with an additional attribution term), and its dependency order_book 1.2.1 is **GPL-3.0-or-later**.
-`src/coinbase.py` (which replaces cryptofeed's Coinbase module) and the Binance, Bybit, OKX and
-perps feed modules are derived from cryptofeed, so the MIT licence does not cover them as a
-combined work with it; whether and how the copyleft terms reach users of a deployment is not
-decided here (see [docker/cryptofeed/NOTICE](docker/cryptofeed/NOTICE)). The other components
-(Deephaven plugins, QuestDB plugin, portal, notebooks) do not use cryptofeed.
-
-> This product includes software developed by Bryant Moscon (https://github.com/bmoscon/cryptofeed)
+MIT ([LICENSE](LICENSE)).

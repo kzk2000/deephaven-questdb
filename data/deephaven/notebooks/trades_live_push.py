@@ -3,7 +3,7 @@
 # QuestDB applies a commit -> the qdb.pubsub plugin pushes it (QWP) -> the Java plugin writes it
 # straight into Deephaven chunks and requests an immediate update cycle. Measured end to end
 # (row created -> Deephaven listener): p50 ~3-7 ms with a 2-10 ms client flush; with a 100 ms
-# flush the flush itself dominates (p50 ~60 ms). cryptofeed flushes every 50 ms.
+# flush the flush itself dominates (p50 ~60 ms). The ingest flushes at most every 10 ms (INGEST_FLUSH).
 #
 #   exec(open('/data/storage/notebooks/trades_live_push.py').read())
 

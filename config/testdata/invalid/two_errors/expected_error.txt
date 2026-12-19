@@ -1,0 +1,3 @@
+venues[0].symbols[1]: duplicate symbol
+venues[0].trades: expected bool
+venues[1].bbo: OKX has no bbo channel

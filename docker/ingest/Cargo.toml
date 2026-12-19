@@ -1,0 +1,81 @@
+[package]
+name = "ingest"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+description = "Crypto market data from exchange WebSockets into QuestDB over QWP"
+
+[dependencies]
+compact_str = "0.9"
+crc32fast = "1"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+log = "0.4"
+questdb-rs = { version = "7.3.0", default-features = false, features = ["sync-sender-qwp-ws", "tls-webpki-certs", "ring-crypto"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0.230", features = ["derive"] }
+saphyr-parser = "0.0"
+serde_json = { version = "1", features = ["raw_value"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+webpki-roots = "1.0.12"
+env_logger = { version = "0.11.13", default-features = false, features = ["humantime"] }
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "hot_path"
+harness = false
+
+[[bench]]
+name = "decimal"
+harness = false
+
+[[bench]]
+name = "book"
+harness = false
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+[[bench]]
+name = "venue_kraken"
+harness = false
+
+[[bench]]
+name = "venue_bitstamp"
+harness = false
+
+[[bench]]
+name = "venue_binance_futures"
+harness = false
+
+[[bench]]
+name = "venue_hyperliquid"
+harness = false
+
+[[bench]]
+name = "venue_bybit"
+harness = false
+
+[[bench]]
+name = "venue_okx"
+harness = false
+
+[[bench]]
+name = "venue_deribit"
+harness = false

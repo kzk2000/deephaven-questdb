@@ -1,0 +1,32 @@
+# Deribit, JSON-RPC 2.0 over WebSocket (public channels need no login).
+exchange: DERIBIT
+display_name: Deribit
+color: "#4f9cf9"
+color_alt: "#4f9cf9"              # series of the USDC contract in charts
+docs: https://docs.deribit.com/
+channels: [trades, books, liquidity]
+connection:
+  endpoints:
+    public: wss://www.deribit.com/ws/api/v2   # docs: https://docs.deribit.com/ (test: wss://test.deribit.com/ws/api/v2)
+  # UNCONFIRMED: channels per connection are not stated in the rate-limit article (the adapter sends one
+  # public/subscribe per instrument with its two channels).
+  max_symbols_per_connection: 100
+  # Docs (https://docs.deribit.com/articles/rate-limits): public/subscribe costs 3000 credits,
+  # pool 30000, refill about 3.3 requests/s, burst 10.
+  messages_per_second: 3.3
+  heartbeat_interval_s: 30        # public/set_heartbeat; answer the server's test_request with public/test
+  # Docs https://docs.deribit.com/api-reference/session-management/public-set_heartbeat.md: the interval is an
+  # integer from 10 to 300 s; a test_request must be answered with public/test; 2 x interval + 0.5 s of silence
+  # from the client ends the connection.
+  silence_timeout_s: 90           # our choice: three heartbeat intervals
+symbols:
+  # inverse: amounts are USD notional (1 USD contracts); USDC perpetuals are quoted in base coin
+  - {match: "{base}-{quote}-PERP", native: "{base}-PERPETUAL", quote: USD, contract: inverse, unit: USD}
+  # names checked 2026-12-19 in public/get_instruments (BTC_USDC-PERPETUAL)
+  - {match: "{base}-{quote}-PERP", native: "{base}_{quote}-PERPETUAL", quote: USDC, contract: linear, unit: BASE}
+books:
+  whole_book: true                # book.<instrument>.100ms: full snapshot, then changes (prev_change_id)
+  note: "Deribit publishes its whole book."
+health:
+  max_age_s: {trades: 60}
+fees_bps: {retail: 5.0, pro: 1.5}

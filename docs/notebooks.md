@@ -29,7 +29,7 @@ cannot read materialized views (views rewrite buckets).
   hint (a zero-row QWP result cannot tell `DOUBLE[]` from `DOUBLE[][]`). `QwpReader(flatten_arrays=True)` gives
   JSON strings.
 - `qdb_live.py`: `push_table`, `push_close(table, symbols)`, `tds_table`, `tds_close(table)`, `stats()`, `close_all()`; a TDS table
-  has `.stats()`. `tds_table(settle_ms=0)`: settle 0 for every table (the shared writer stamps them all); pass
+  has `.stats()`. `tds_table(settle_ms=0)`: settle 0 for every table (the ingest's one writer stamps them all); pass
   `settle_ms=` for a table stamped by another clock. A re-run with the same arguments returns the same table; any
   option that differs starts another instance (kept until `tds_close(table)`). A TDS table that cannot continue
   (table dropped or recreated, too many late rows, schema change) fails in Deephaven and the next call starts a new
@@ -45,7 +45,16 @@ cannot read materialized views (views rewrite buckets).
 - `qdb_auth.py`: `conf(...)` (adds the bearer token when `QDB_TOKEN_FILE` / `QDB_TOKEN` is set) and `host()`
   (`QDB_HOST`, default `questdb`; the portal sets it in user and app containers).
 - `qdb_apps.py`: `published(app, table)` consumes a published app's table after portal authorization.
-- `crossarb_lib.py`, `perps_dash_lib.py`: dashboard logic (unit tested in `docker/cryptofeed/tests/unit/`).
+- `feeds_config.py`: the one reader of `config/feeds.yaml` and `config/exchanges/*.yaml` (folder: env
+  `FEEDS_CONFIG_DIR`, default `/config`; typed, cached per file mtime, errors name file and key; needs PyYAML only,
+  Python >= 3.12). Selection rules: `spot_symbols()` / `spot_exchanges()` (spot chart), `perp_assets(dashboard,
+  min_venues)`, `linear_perp_per_exchange(dashboard)` (arbitrage board: one linear contract per exchange and base
+  coin, the quote of the exchange's first linear symbol rule). A symbol's `dashboards: [...]` tag limits it.
+  Display names, colours, fees, coverage notes and freshness limits live in the exchange files. A notebook started
+  without a configured ticker shows an empty table; preferences (`PD_REF_DEFAULT`, `PREFERRED_SYMBOL`) fall back to
+  the first configured one. `tests/notebooks/test_no_hardcoded_venues.py` fails when an exchange name or ticker literal
+  comes back into the notebooks, libs or `scripts/health_check.py`.
+- `crossarb_lib.py`, `perps_dash_lib.py`: dashboard logic (unit tested in `tests/notebooks/`).
 
 ## Notebooks
 
@@ -58,6 +67,9 @@ also what a user sees in the File Explorer). Notes beyond it:
   (`deephaven-plugin-tradingview-lightweight` 0.1.0, pinned); candles are binned with `agg_by` because the plugin's
   `auto_bin` produced a 0-based price axis.
 - `ingest_dashboard.py` reads worker health from `ingest_health`.
+
+Notebooks that need the config run with `/config` mounted (base compose, tenants, portal servers and published
+apps: `PORTAL_CONFIG_DIR`); outside a container set `FEEDS_CONFIG_DIR=<repo>/config`.
 
 ### Perps dashboard
 
@@ -74,7 +86,7 @@ is an upstream behaviour.
 
 ### Cross-exchange arbitrage board
 
-`crossarb_dashboard.py` (+ `lib/crossarb_lib.py`, tests `docker/cryptofeed/tests/unit/test_crossarb_lib.py`): gross
+`crossarb_dashboard.py` (+ `lib/crossarb_lib.py`, tests `tests/notebooks/test_crossarb_lib.py`): gross
 and net edge per ordered venue pair for linear perps on the 5 venues for BTC/ETH/SOL, on the `orderbooks` + `bbo`
 push feeds (`qdb_live.push_table`, ms latency, not polled). STALE pairs are never counted; USDC venues (Deribit,
 Hyperliquid) vs USDT venues include the USDT/USDC basis (not FX-adjusted). Quote time = `receipt_timestamp`; the

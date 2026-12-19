@@ -12,7 +12,7 @@ Nothing is sent anywhere unless `--webhook URL` is given (a JSON POST, only when
 The :9010 probe needs the QuestDB SDK (QWP over WebSocket); without it the probe is skipped:
     uv run --no-project --with questdb==6.1.0 --with pyarrow==26.0.0 scripts/health_check.py --pubsub
 
-Checks: freshness per (table, venue) against `docker/cryptofeed/feeds.yaml` + the perps venues,
+Checks: freshness per (table, venue) against `config/feeds.yaml` (+ `config/exchanges/`),
 `ingest_stats` counters (rejections / discarded / resent grew, loop lag), QuestDB WAL lag,
 suspended tables, materialized view status, write amplification of the tables the shared
 writer's stamps / period refresh keep at ~1, free disk and size of `data/questdb`.
@@ -21,7 +21,6 @@ writer's stamps / period refresh keep at ~1, free disk and size of `data/questdb
 import argparse
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -33,23 +32,21 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-FEEDS_YAML = ROOT / "docker" / "cryptofeed" / "feeds.yaml"
 DATA_DIR = ROOT / "data" / "questdb"
 
-PERPS_VENUES = ["DERIBIT", "OKX", "BINANCE_FUTURES", "BYBIT", "HYPERLIQUID"]
-# Per (table, venue) = newest row at most this many seconds old. Venue level (a quiet symbol such
-# as AVAX-USD has gaps of minutes). Measured over an hour: no 15 s bucket without rows for any
-# venue/table except Hyperliquid (books ~15/min across 3 symbols, perps_liquidity), which gets 90 s.
-AGE_DEFAULT = {"trades": 120, "orderbooks": 30, "bbo": 30, "perps_liquidity": 30}
-AGE_OVERRIDE = {
-    ("trades", "DERIBIT"): 60,
-    ("trades", "OKX"): 60,
-    ("trades", "BINANCE_FUTURES"): 60,
-    ("trades", "BYBIT"): 60,
-    ("trades", "HYPERLIQUID"): 60,
-    ("orderbooks", "HYPERLIQUID"): 90,
-    ("perps_liquidity", "HYPERLIQUID"): 90,
-}
+# The venues, tables and freshness limits come from config/feeds.yaml and config/exchanges/*.yaml
+# (FEEDS_CONFIG_DIR overrides the folder), read by the same module as the notebooks. PyYAML is
+# needed: `make health` passes it to uv.
+sys.path.insert(0, str(ROOT / "data" / "deephaven" / "notebooks" / "lib"))
+import feeds_config  # noqa: E402
+
+
+def load_config(path=None, exchanges=None):
+    """The ingest configuration: `path`, else $FEEDS_CONFIG_DIR, else the repository's config/."""
+    path = path or os.environ.get(feeds_config.ENV_DIR) or ROOT / "config"
+    return feeds_config.load(path, exchanges)
+
+
 DEFAULTS = {
     "counter_window_min": 5,  # rejections / discarded / resent growth looked at over this window
     "lag_p99_ms": 50,  # mean of a worker's loop-lag p99 samples in the window
@@ -79,30 +76,12 @@ WRITE_AMP_TABLES = [
 # ---- configuration -------------------------------------------------------------------------
 
 
-def parse_feeds(text):
-    """The venues of feeds.yaml as [{exchange, trades, bbo, books}] (no YAML dependency)."""
-    venues, cur = [], None
-    for line in text.splitlines():
-        line = line.split("#", 1)[0].rstrip()
-        m = re.match(r"^\s*-\s*exchange:\s*(\w+)", line)
-        if m:
-            cur = {"exchange": m.group(1), "trades": False, "bbo": False, "books": False}
-            venues.append(cur)
-            continue
-        m = re.match(r"^\s+(trades|bbo|books):\s*(.*)$", line)
-        if m and cur is not None:
-            cur[m.group(1)] = m.group(2).strip().lower() not in ("false", "no", "off", "")
-        elif re.match(r"^\S", line):
-            cur = None  # a new top-level key ends the venue list
-    return venues
-
-
 def orderbooks_enabled(value):
-    """Same parsing as docker/cryptofeed/src/ingest/config.py:orderbooks_enabled."""
+    """Same values as the ingest service reads for INGEST_ORDERBOOKS (docker/ingest/README.md)."""
     return str("1" if value is None else value).strip().lower() not in ("0", "false", "no", "off")
 
 
-def container_orderbooks_env(container="cryptofeed"):
+def container_orderbooks_env(container="ingest"):
     """INGEST_ORDERBOOKS of the running container, or None (docker absent, not running, unset)."""
     try:
         out = subprocess.run(
@@ -130,22 +109,9 @@ def resolve_orderbooks(mode="auto", env=None, container_value=None):
     return orderbooks_enabled(env.get("INGEST_ORDERBOOKS"))
 
 
-def expected_ages(feeds, perps, overrides=None, orderbooks=True):
-    """{(table, venue): max age in s} for every feed that must be flowing."""
-    ages = {}
-
-    def add(table, venue):
-        ages[(table, venue)] = AGE_OVERRIDE.get((table, venue), AGE_DEFAULT[table])
-
-    for f in feeds:
-        for key, table in (("trades", "trades"), ("bbo", "bbo"), ("books", "orderbooks")):
-            if f[key]:
-                add(table, f["exchange"].upper())
-    for v in perps:
-        for table in ("trades", "orderbooks", "perps_liquidity"):
-            add(table, v)
-    if "HYPERLIQUID" in perps:
-        add("bbo", "HYPERLIQUID")
+def expected_ages(config, overrides=None, orderbooks=True):
+    """{(table, venue): max age in s} for every feed the configuration says must be flowing."""
+    ages = config.freshness_limits()
     if not orderbooks:
         ages = {k: v for k, v in ages.items() if k[0] != "orderbooks"}
     for key, val in (overrides or {}).items():
@@ -241,10 +207,10 @@ def collect(base, cfg, pubsub_addr=None, data_dir=DATA_DIR):
     extra = ", max(resent) - min(resent) resent" if "resent" in cols else ""
     win = int(cfg["counter_window_min"])
     snap["counters"] = rest.rows(
-        "select worker, max(rejections) - min(rejections) rejections, "
+        "select worker, channel, max(rejections) - min(rejections) rejections, "
         f"max(discarded) - min(discarded) discarded{extra}, "
         "avg(loop_lag_p99_ms) lag_p99_ms, max(timestamp) last "
-        f"from ingest_stats where timestamp > dateadd('m', -{win}, now()) group by worker"
+        f"from ingest_stats where timestamp > dateadd('m', -{win}, now()) group by worker, channel"
     )
     for r in snap["counters"]:
         r["last"] = parse_ts(r["last"])
@@ -280,6 +246,12 @@ def collect(base, cfg, pubsub_addr=None, data_dir=DATA_DIR):
 # ---- evaluation (pure) ---------------------------------------------------------------------
 
 
+def _who(row):
+    """`worker/channel` of an ingest_stats row: counters are cumulative per worker AND channel (the
+    ingest writes one row per pair: worker `ingest` = the writer, others = one per exchange)."""
+    return f"{row['worker']}/{row['channel']}" if row.get("channel") else row["worker"]
+
+
 def evaluate(snap, cfg, ages):
     """Problems (one line each) from a snapshot, the thresholds and {(table, venue): max age}."""
     problems = []
@@ -305,12 +277,12 @@ def evaluate(snap, cfg, ages):
         for key in ("rejections", "discarded", "resent"):
             if (c.get(key) or 0) > 0:
                 problems.append(
-                    f"counters: {c['worker']} {key} +{c[key]:g} in the last {cfg['counter_window_min']:g} min"
+                    f"counters: {_who(c)} {key} +{c[key]:g} in the last {cfg['counter_window_min']:g} min"
                 )
         lag = c.get("lag_p99_ms")
         if lag is not None and lag > cfg["lag_p99_ms"]:
             problems.append(
-                f"loop lag: {c['worker']} p99 {lag:.0f} ms (> {cfg['lag_p99_ms']:g}), saturated"
+                f"loop lag: {_who(c)} p99 {lag:.0f} ms (> {cfg['lag_p99_ms']:g}), saturated"
             )
 
     for w in snap.get("wal", []):
@@ -392,13 +364,11 @@ def build_config(overrides):
     return cfg
 
 
-def run_check(base, overrides=None, pubsub_addr=None, perps=None, orderbooks=True):
+def run_check(base, overrides=None, pubsub_addr=None, orderbooks=True, config=None):
     """-> (problems, snapshot). A QuestDB that cannot be queried is itself a problem."""
     overrides = overrides or {}
     cfg = build_config(overrides)
-    feeds = parse_feeds(FEEDS_YAML.read_text()) if FEEDS_YAML.exists() else []
-    perps = PERPS_VENUES if perps is None else perps
-    ages = expected_ages(feeds, perps, overrides, orderbooks)
+    ages = expected_ages(config or load_config(), overrides, orderbooks)
     try:
         snap = collect(base, cfg, pubsub_addr)
     except Exception as e:  # noqa: BLE001 -- unreachable server / bad reply
@@ -420,35 +390,36 @@ def main(argv=None):
         "--set",
         action="append",
         metavar="KEY=VALUE",
-        help="threshold, e.g. lag_p99_ms=80, wal_lag_txn=500, age.bbo.KRAKEN=10",
+        help="threshold, e.g. lag_p99_ms=80, wal_lag_txn=500, age.bbo.<VENUE>=10",
     )
     ap.add_argument(
-        "--perps", default=",".join(PERPS_VENUES), help="perps venues expected (comma list)"
+        "--config",
+        metavar="DIR",
+        help="folder with feeds.yaml and exchanges/ (default $FEEDS_CONFIG_DIR, else config/)",
     )
     ap.add_argument(
         "--orderbooks",
         choices=("on", "off", "auto"),
         default="auto",
-        help="expect orderbooks rows (auto: INGEST_ORDERBOOKS of the running cryptofeed "
+        help="expect orderbooks rows (auto: INGEST_ORDERBOOKS of the running ingest "
         "container, else the host environment, else on)",
     )
     ap.add_argument(
-        "--cryptofeed-container",
-        default=os.environ.get("CRYPTOFEED_CONTAINER", "cryptofeed"),
+        "--ingest-container",
+        default=os.environ.get("INGEST_CONTAINER", "ingest"),
         metavar="NAME",
-        help="container --orderbooks auto inspects (env CRYPTOFEED_CONTAINER; default cryptofeed): "
-        "name a side stack's, e.g. e2e-cryptofeed, so it does not read the live one",
+        help="container --orderbooks auto inspects (env INGEST_CONTAINER; default ingest): "
+        "name a side stack's, e.g. e2e-ingest, so it does not read the live one",
     )
     ap.add_argument("--json", action="store_true", help="JSON output")
     ap.add_argument("--webhook", metavar="URL", help="POST the JSON result here when unhealthy")
     args = ap.parse_args(argv)
 
-    perps = [v.strip().upper() for v in args.perps.split(",") if v.strip()]
-    cont = (
-        container_orderbooks_env(args.cryptofeed_container) if args.orderbooks == "auto" else None
-    )
+    cont = container_orderbooks_env(args.ingest_container) if args.orderbooks == "auto" else None
     books_on = resolve_orderbooks(args.orderbooks, container_value=cont)
-    problems, snap = run_check(args.url, parse_sets(args.set), args.pubsub, perps, books_on)
+    problems, snap = run_check(
+        args.url, parse_sets(args.set), args.pubsub, books_on, load_config(args.config)
+    )
     result = {
         "ok": not problems,
         "time": datetime.now(timezone.utc).isoformat(),

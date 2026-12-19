@@ -33,7 +33,7 @@ orderbooks = orderbooks.view(
         "bid_sizes = bids == null ? null : bids[1]",
         "ask_prices = asks == null ? null : asks[0]",
         "ask_sizes = asks == null ? null : asks[1]",
-        # `timestamp` is the writer's stamp; receipt_timestamp (cryptofeed's own clock, NULL on
+        # `timestamp` is the writer's stamp; receipt_timestamp (the ingest's own clock, NULL on
         # rows from before that column existed) includes the client flush delay
         "latency_seconds = diffNanos(isNull(receipt_timestamp) ? timestamp : receipt_timestamp, now()) / 1e9",
     ]

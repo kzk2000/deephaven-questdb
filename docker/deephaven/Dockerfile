@@ -43,11 +43,13 @@ ENV PYTHONPATH="${PYTHONPATH}:/data/storage/notebooks:/data/storage/notebooks/li
 # Only what the notebooks use; exact versions are in constraints.txt so a rebuild cannot
 # change behaviour.
 #   questdb       QWP reads (qdb_qwp.py)
+#   PyYAML        config/feeds.yaml and config/exchanges (lib/feeds_config.py)
 #   tradingview   TradingView charts (trades_chart_live.py)
 # pyarrow, pandas, numpy and matplotlib come with the Deephaven base image.
 COPY constraints.txt /tmp/constraints.txt
 RUN pip install --no-cache-dir -c /tmp/constraints.txt \
     questdb \
+    PyYAML \
     deephaven-plugin-tradingview-lightweight
 
 COPY ./config/deephaven.prop /opt/deephaven/config/deephaven.prop

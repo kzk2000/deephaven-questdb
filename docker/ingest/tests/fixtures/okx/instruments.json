@@ -1,0 +1,71 @@
+{
+ "code": "0",
+ "data": [
+  {
+   "instId": "BTC-USD-SWAP",
+   "instType": "SWAP",
+   "ctType": "inverse",
+   "ctVal": "100",
+   "ctMult": "1",
+   "ctValCcy": "USD",
+   "settleCcy": "BTC",
+   "state": "live",
+   "lotSz": "0.1",
+   "minSz": "0.1",
+   "tickSz": "0.1"
+  },
+  {
+   "instId": "ETH-USD-SWAP",
+   "instType": "SWAP",
+   "ctType": "inverse",
+   "ctVal": "10",
+   "ctMult": "1",
+   "ctValCcy": "USD",
+   "settleCcy": "ETH",
+   "state": "live",
+   "lotSz": "1",
+   "minSz": "1",
+   "tickSz": "0.01"
+  },
+  {
+   "instId": "BTC-USDT-SWAP",
+   "instType": "SWAP",
+   "ctType": "linear",
+   "ctVal": "0.01",
+   "ctMult": "1",
+   "ctValCcy": "BTC",
+   "settleCcy": "USDT",
+   "state": "live",
+   "lotSz": "0.01",
+   "minSz": "0.01",
+   "tickSz": "0.1"
+  },
+  {
+   "instId": "ETH-USDT-SWAP",
+   "instType": "SWAP",
+   "ctType": "linear",
+   "ctVal": "0.1",
+   "ctMult": "1",
+   "ctValCcy": "ETH",
+   "settleCcy": "USDT",
+   "state": "live",
+   "lotSz": "0.01",
+   "minSz": "0.01",
+   "tickSz": "0.01"
+  },
+  {
+   "instId": "SOL-USDT-SWAP",
+   "instType": "SWAP",
+   "ctType": "linear",
+   "ctVal": "1",
+   "ctMult": "1",
+   "ctValCcy": "SOL",
+   "settleCcy": "USDT",
+   "state": "live",
+   "lotSz": "0.01",
+   "minSz": "0.01",
+   "tickSz": "0.01"
+  }
+ ],
+ "msg": ""
+}

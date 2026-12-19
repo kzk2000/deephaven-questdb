@@ -2,9 +2,9 @@
 Pure-Python (numpy only) math and reference data for the perpetual-futures dashboard.
 
 Kept free of Deephaven imports so it is unit-tested server-free
-(docker/cryptofeed/tests/unit/test_perps_dash_lib.py). perps_dashboard.py uses the venue
-registry, the perps_liquidity column names, the coverage helpers and the formatting. The book
-math (depth_within, walk_book, liquidity_row) re-derives the ingest's perps_liquidity metrics
+(tests/notebooks/test_perps_dash_lib.py). perps_dashboard.py uses the venue
+registry (read from config/ through feeds_config.py), the perps_liquidity column names, the
+coverage helpers and the formatting. The book math (depth_within, walk_book, liquidity_row) re-derives the ingest's perps_liquidity metrics
 from a stored book, as an independent reference for cross-checks.
 
 Book conventions (orderbooks table): per side two arrays, prices and sizes in BASE coin (already
@@ -23,124 +23,111 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import feeds_config
 import numpy as np
 
 # =============================================================================
-# Venues and instruments (data, not layout: the dashboard renders whatever is listed here)
+# Venues and instruments (data, not layout: config/feeds.yaml + config/exchanges/*.yaml)
 # =============================================================================
+
+DASHBOARD = "perps"  # the `dashboards` tag a symbol needs to be excluded or limited
+MIN_VENUES = 2  # a base coin is shown when this many exchanges list it
+CONTRACT_TYPES = ("linear", "inverse")
 
 
 @dataclass(frozen=True)
 class Venue:
     exchange: str  # value of the `exchange` column
     label: str  # short display name
-    symbols: tuple  # BTC / ETH perps this venue offers (mirrors docker/cryptofeed/src/perps.py; SOL is not shown here)
+    symbols: tuple  # the perps of the shown assets this exchange lists, stored names
     note: str  # shown when the venue has no data, explains the likely reason
-    # Seconds without a new row before the venue is STALE. Per venue because cadences differ:
-    # Hyperliquid's public book arrives only every ~6 s, the others update many times a second
-    stale_after_s: float = 15.0
+    # Seconds without a new row before the venue is STALE: per venue because cadences differ
+    # (Hyperliquid's public book arrives only every few seconds, the others many times a second)
+    stale_after_s: float
     # what limits this venue's published book (shown in the dashboard's "Book coverage" tooltip)
-    coverage_note: str = ""
+    coverage_note: str
+    color: str  # chart colour of the venue's series (USDT, USD)
+    color_alt: str  # chart colour of its USDC series
 
 
-VENUES = (
-    Venue(
-        "DERIBIT",
-        "Deribit",
-        ("BTC-USD-PERP", "BTC-USDC-PERP", "ETH-USD-PERP", "ETH-USDC-PERP"),
-        "",
-        coverage_note="Deribit publishes its whole book.",
-    ),
-    Venue(
-        "OKX",
-        "OKX",
-        ("BTC-USD-PERP", "BTC-USDT-PERP", "ETH-USD-PERP", "ETH-USDT-PERP"),
-        "",
-        coverage_note="OKX's public feed is capped at 400 levels per side.",
-    ),
-    Venue(
-        "HYPERLIQUID",
-        "Hyperliquid",
-        ("BTC-USDC-PERP", "ETH-USDC-PERP"),
-        "",
-        stale_after_s=30.0,
-        coverage_note=(
-            "Hyperliquid's own book is 20 levels per side; the farther depth comes from "
-            "price-aggregated books and is a lower bound."
-        ),
-    ),
-    Venue(
-        "BINANCE_FUTURES",
-        "Binance",
-        ("BTC-USDT-PERP", "ETH-USDT-PERP"),  # USDT-M only
-        "no data received (REST is region blocked here; the WebSocket feed is down?)",
-        coverage_note=(
-            "Binance's WebSocket partial book is 20 levels per side (about 0.3 bp on BTC); a "
-            "deeper book needs REST, which is blocked from this host."
-        ),
-    ),
-    Venue(
-        "BYBIT",
-        "Bybit",
-        (
-            "BTC-USDT-PERP",
-            "BTC-USDC-PERP",
-            "BTC-USD-PERP",
-            "ETH-USDT-PERP",
-            "ETH-USDC-PERP",
-            "ETH-USD-PERP",
-        ),
-        "no data received (REST is region blocked here; the WebSocket feed is down?)",
-        coverage_note="Bybit publishes 1000 levels per side.",
-    ),
-)
-
-ASSETS = ("BTC", "ETH")
-CONTRACT_TYPES = ("linear", "inverse")
-
-# Spot venues whose last trade prices form the reference price for basis
-SPOT_REFERENCE_EXCHANGES = ("COINBASE", "KRAKEN", "BITSTAMP")
+def _config(cfg):
+    return cfg if cfg is not None else feeds_config.load()
 
 
-def coverage_note(exchange: str) -> str:
+def assets(cfg=None) -> tuple:
+    """Base coins of the dashboard: listed by at least MIN_VENUES perps exchanges (a symbol
+    tagged for another dashboard only does not count), in file order."""
+    return tuple(_config(cfg).perp_assets(DASHBOARD, MIN_VENUES))
+
+
+def venues(cfg=None) -> tuple:
+    """The perps exchanges that list at least one shown asset, in file order."""
+    cfg = _config(cfg)
+    shown = set(assets(cfg))
+    out = []
+    for name in cfg.exchange_names("perp"):
+        venue = cfg.venue(name)
+        symbols = tuple(
+            i.symbol for i in venue.instruments if i.in_dashboard(DASHBOARD) and i.base in shown
+        )
+        if symbols:
+            ex = venue.exchange
+            out.append(
+                Venue(
+                    name,
+                    ex.display_name,
+                    symbols,
+                    ex.no_data_note,
+                    ex.stale_after_s,
+                    ex.book_note,
+                    ex.color,
+                    ex.color_alt,
+                )
+            )
+    return tuple(out)
+
+
+def spot_reference_exchanges(cfg=None) -> tuple:
+    """Spot exchanges whose last trade prices form the reference price for basis."""
+    return tuple(_config(cfg).spot_exchanges())
+
+
+def coverage_note(exchange: str, cfg=None) -> str:
     """Why this venue's published book reaches only so far (tooltip text)."""
-    for venue in VENUES:
+    for venue in venues(cfg):
         if venue.exchange == exchange:
             return venue.coverage_note
     return ""
 
 
-def parse_symbol(symbol: str) -> tuple[str, str, str]:
-    """'BTC-USDT-PERP' -> ('BTC', 'USDT', 'linear'); 'ETH-USD-PERP' -> ('ETH', 'USD', 'inverse').
-
-    USD-quoted perps are coin margined (inverse); USDT / USDC ones are linear.
-    """
-    parts = symbol.split("-")
-    if len(parts) != 3 or parts[2] != "PERP":
-        raise ValueError(f"not a perp symbol: {symbol!r}")
-    asset, quote = parts[0], parts[1]
-    return asset, quote, "inverse" if quote == "USD" else "linear"
-
-
-def instrument_rows() -> list[dict]:
-    """One row per (venue, perp) with display labels, in VENUES order."""
+def instrument_rows(cfg=None) -> list[dict]:
+    """One row per (venue, perp) with display labels, in file order."""
+    cfg = _config(cfg)
+    shown = set(assets(cfg))
     rows = []
-    for order, venue in enumerate(VENUES):
+    for order, venue in enumerate(venues(cfg)):
+        by_symbol = {i.symbol: i for i in cfg.venue(venue.exchange).instruments}
         for symbol in venue.symbols:
-            asset, quote, ctype = parse_symbol(symbol)
+            inst = by_symbol[symbol]
+            if inst.base not in shown:
+                continue
             # Inverse perps are all USD quoted, so the venue name alone is unambiguous;
             # linear venues can list both USDT and USDC books, so the quote is part of the name
-            series = venue.label if ctype == "inverse" else f"{venue.label} {quote}"
+            series = venue.label if inst.contract == "inverse" else f"{venue.label} {inst.quote}"
             rows.append(
                 {
                     "exchange": venue.exchange,
                     "symbol": symbol,
                     "Venue": venue.label,
                     "Series": series,
-                    "Asset": asset,
-                    "Quote": quote,
-                    "Ctype": ctype,
+                    "Asset": inst.base,
+                    "Quote": inst.quote,
+                    "Ctype": inst.contract,
                     "Note": venue.note,
+                    # a linear contract in the exchange's secondary stable quote (Bybit's USDC
+                    # next to USDT) takes the exchange's alternate colour
+                    "Alt": inst.contract == "linear"
+                    and inst.quote != cfg.exchange(venue.exchange).linear_quote(),
                     "VenueOrder": order,
                     "StaleAfter": venue.stale_after_s,
                 }
@@ -148,9 +135,14 @@ def instrument_rows() -> list[dict]:
     return rows
 
 
-def family_rows(asset: str, ctype: str) -> list[dict]:
+def venue_colors(cfg=None) -> dict:
+    """display label -> (colour, colour of its USDC series)."""
+    return {v.label: (v.color, v.color_alt) for v in venues(cfg)}
+
+
+def family_rows(asset: str, ctype: str, cfg=None) -> list[dict]:
     """Instruments of one family (e.g. BTC linear) across every venue."""
-    return [r for r in instrument_rows() if r["Asset"] == asset and r["Ctype"] == ctype]
+    return [r for r in instrument_rows(cfg) if r["Asset"] == asset and r["Ctype"] == ctype]
 
 
 def venue_status(book_age_s, trade_age_s, stale_after_s: float = 15.0) -> str:
@@ -253,11 +245,17 @@ def walk_book(px, sz, notional_usd: float, mid: float, is_bid: bool):
 # =============================================================================
 
 
+DEFAULT_PRICE_DECIMALS_BY_ASSET = {
+    "BTC": 1
+}  # display precision by base coin; the default suits the others
+DEFAULT_PRICE_DECIMALS = 2
+
+
 def price_decimals(asset: str) -> int:
-    return 1 if asset == "BTC" else 2
+    return DEFAULT_PRICE_DECIMALS_BY_ASSET.get(asset, DEFAULT_PRICE_DECIMALS)
 
 
-def fmt_price(x, asset: str = "BTC") -> str:
+def fmt_price(x, asset: str = "") -> str:
     return f"{x:,.{price_decimals(asset)}f}" if _is_num(x) else "-"
 
 

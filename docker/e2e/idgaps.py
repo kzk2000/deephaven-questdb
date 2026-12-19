@@ -6,7 +6,7 @@ symbol): duplicate ids and missing ids (with the receipt times around each gap) 
     python3 idgaps.py --minutes 20
 
 A missing id while every process stayed connected to the venue = an acknowledged row lost; gaps while
-cryptofeed was down are trades nobody received. REFUSES :9000 (the live stack).
+the ingest was down are trades nobody received. REFUSES :9000 (the live stack).
 """
 
 import argparse

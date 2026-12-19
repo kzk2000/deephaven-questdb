@@ -43,9 +43,9 @@ services:
       - ./docker/portal/conf:/etc/qdb-acl:ro
       - portal-acl:/etc/qdb-acl-apps:ro
 
-  cryptofeed:
+  ingest:
     environment:
-      QUESTDB_TOKEN: ${CRYPTOFEED_TOKEN:?run docker/portal/setup.sh}
+      QUESTDB_TOKEN: ${INGEST_TOKEN:?run docker/portal/setup.sh}
 
   deephaven:
     profiles: ["shared-dh"]
@@ -102,6 +102,8 @@ services:
       PORTAL_IDP_CLIENT_ID: ${QDB_OIDC_CLIENT_ID:-qdb-portal}
       # repo notebooks, read-only in every server at notebooks/shared (host path)
       PORTAL_SHARED_NOTEBOOKS: ${PWD}/data/deephaven/notebooks
+      # config/ (feeds.yaml, exchanges/): read-only at /config in every user server and app
+      PORTAL_CONFIG_DIR: ${PWD}/config
       # Claude: chat in the portal (needs an API key; empty = chat off) and the MCP endpoint at
       # mcp.<domain> for Claude Desktop / claude.ai / Claude Code (OAuth through this portal)
       PORTAL_ANTHROPIC_API_KEY: ${PORTAL_ANTHROPIC_API_KEY:-}

@@ -1,0 +1,28 @@
+# Kraken spot, WebSocket v2 public.
+exchange: KRAKEN
+display_name: Kraken
+color: "#8a8f98"
+docs: https://docs.kraken.com/api/docs/websocket-v2/book
+channels: [trades, bbo, books]
+connection:
+  endpoints:
+    public: wss://ws.kraken.com/v2  # docs: ws.kraken.com/v2 (book page)
+  # UNCONFIRMED: no symbols-per-subscribe, rate or connection limit on the book page; 100 is our choice.
+  max_symbols_per_connection: 100
+  # Heartbeat: observed 2026-12-19, the server sends `{"channel":"heartbeat"}` about once a second while idle
+  # (not in the docs we read). A client `{"method":"ping"}` is answered with `{"method":"pong"}` (observed,
+  # https://docs.kraken.com/api/docs/websocket-v2/ping not read); the adapter sends none.
+  silence_timeout_s: 15           # our choice
+symbols:
+  - {match: "{base}-{quote}", native: "{base}/{quote}", quote: USD, contract: spot, unit: BASE}
+books:
+  levels: 1000
+  depths: [10, 25, 100, 500, 1000]   # docs: the book channel accepts exactly these depths; 20 is refused
+  #   ("Subscription depth not supported", observed 2026-12-19), so a configured depth of 20 subscribes 25.
+  #   The checksum covers the top 10 levels, so the adapter never subscribes below 10.
+  # ticker: the adapter subscribes event_trigger "bbo" (https://docs.kraken.com/api/docs/websocket-v2/ticker):
+  #   one update per change of the best bid or ask, size changes included (measured 504 = 504, module docs).
+  whole_book: false
+  note: "Kraken book depths: 10, 25, 100, 500 or 1000 levels per side."
+health: {}
+fees_bps: {retail: 4.0, pro: 2.0}

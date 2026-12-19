@@ -1,0 +1,94 @@
+# WHAT is ingested: exchanges, tickers, tables, depths, intervals. The file people edit.
+# HOW each exchange works (URLs, limits, symbol rules, colours, fees) lives in exchanges/<name>.yaml.
+# Read by the Rust ingest (restart it to apply a change), by every notebook and dashboard
+# (data/deephaven/notebooks/lib/feeds_config.py) and by scripts/health_check.py.
+#
+# Add a ticker: one line under `symbols:` of an exchange (stored name, e.g. DOGE-USD).
+# Add an exchange: a file exchanges/<name>.yaml, the adapter in the ingest, then a block below.
+#
+# Venue keys: exchange (stored name = exchanges/<lower case>.yaml), symbols, trades, bbo, books,
+# liquidity (perps only: one perps_liquidity row per second and instrument), max_symbols_per_connection.
+#   trades / bbo / liquidity: true | false | {conflate_ms: N} for bbo
+#   books: true (all symbols) | {symbols: [subset], depth: N, interval_ms: N}; interval_ms 0 = every update
+# A symbol is a string, or {symbol: X, native: venue name, contract_size: N, dashboards: [names]}:
+#   native / contract_size override the exchange's symbol rule, `dashboards` limits the symbol to
+#   those dashboards (crossarb, perps, spot); without it the symbol is eligible for all of them.
+defaults:
+  books: {depth: 20, interval_ms: 50}
+  bbo: {conflate_ms: 0}                  # 0 = every change (unchanged quotes are always skipped)
+  stats_seconds: 10
+  # Newest row at most this old, per table; the venue's exchanges/*.yaml `health` overrides it
+  # (scripts/health_check.py). Venue level: a quiet symbol such as AVAX-USD has gaps of minutes.
+  health: {max_age_s: {trades: 120, orderbooks: 30, bbo: 30, perps_liquidity: 30}}
+
+venues:
+  # ---- spot ---------------------------------------------------------------------------------
+  - exchange: COINBASE
+    symbols: [BTC-USD, ETH-USD, AVAX-USD, SOL-USD]
+    trades: true
+    bbo: true
+    books: {symbols: [BTC-USD]}
+  - exchange: BITSTAMP                   # no ticker channel: trades and books only
+    symbols: [BTC-USD, ETH-USD, AVAX-USD, SOL-USD]
+    trades: true
+    books: {symbols: [BTC-USD]}
+  - exchange: KRAKEN
+    symbols: [BTC-USD, ETH-USD, AVAX-USD, SOL-USD]
+    trades: true
+    bbo: true
+    books: {symbols: [BTC-USD]}
+
+  # ---- perpetuals ---------------------------------------------------------------------------
+  # Books are written on every update (interval_ms 0), 20 levels, sizes in base coin.
+  # SOL is compared on the cross-exchange arbitrage board only, not on the perps liquidity desk.
+  - exchange: DERIBIT
+    symbols:
+      - BTC-USD-PERP
+      - BTC-USDC-PERP
+      - ETH-USD-PERP
+      - ETH-USDC-PERP
+      - {symbol: SOL-USDC-PERP, dashboards: [crossarb]}    # linear only; no SOL inverse
+    trades: true
+    books: {interval_ms: 0}
+    liquidity: true
+  - exchange: OKX
+    symbols:
+      - BTC-USD-PERP
+      - BTC-USDT-PERP
+      - ETH-USD-PERP
+      - ETH-USDT-PERP
+      - {symbol: SOL-USDT-PERP, dashboards: [crossarb]}    # linear only
+    trades: true
+    books: {interval_ms: 0}
+    liquidity: true
+  - exchange: BINANCE_FUTURES
+    symbols:                             # USDT-M only
+      - BTC-USDT-PERP
+      - ETH-USDT-PERP
+      - {symbol: SOL-USDT-PERP, dashboards: [crossarb]}
+    trades: true
+    books: {interval_ms: 0}
+    liquidity: true
+  - exchange: BYBIT
+    symbols:
+      - BTC-USDT-PERP
+      - BTC-USDC-PERP
+      - BTC-USD-PERP
+      - ETH-USDT-PERP
+      - ETH-USDC-PERP
+      - ETH-USD-PERP
+      - {symbol: SOL-USDT-PERP, dashboards: [crossarb]}
+    trades: true
+    books: {interval_ms: 0}
+    liquidity: true
+  - exchange: HYPERLIQUID                # stored as *-USDC-PERP (USDC margined, linear)
+    symbols:
+      - BTC-USDC-PERP
+      - ETH-USDC-PERP
+      - {symbol: SOL-USDC-PERP, dashboards: [crossarb]}
+    trades: true
+    # The l2Book channel pushes only every few seconds; the bbo channel ticks ~10/s, so a top of
+    # book row is written at most every 100 ms per symbol (with a trailing write).
+    bbo: {conflate_ms: 100}
+    books: {interval_ms: 0}
+    liquidity: true

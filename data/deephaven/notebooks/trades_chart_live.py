@@ -14,12 +14,16 @@ Usage:
 
 Widgets created:
     - chart_interactive: chart with symbol / view / bin / window / exchange controls
-    - chart_candles:     BTC-USD 5s candles with volume (fixed layout, live data)
-    - chart_ticks:       BTC-USD tick lines per exchange (fixed layout, live data)
+    - chart_candles:     default-symbol 5s candles with volume (fixed layout, live data)
+    - chart_ticks:       default-symbol tick lines per exchange (fixed layout, live data)
+
+Symbols and exchanges are the spot tickers of config/feeds.yaml (feeds_config); a new ticker
+or spot exchange there shows up here after a re-run.
 """
 
 import deephaven.plot.tradingview_lightweight as tvl
 import deephaven.ui as ui
+import feeds_config
 from deephaven import agg
 from qdb_live import tds_table
 
@@ -27,13 +31,15 @@ from qdb_live import tds_table
 # Configuration
 # =============================================================================
 
-DEFAULT_SYMBOL = "BTC-USD"
+_cfg = feeds_config.load()
+SYMBOLS = _cfg.spot_symbols()  # every spot ticker of the config
+EXCHANGES = _cfg.spot_exchanges()  # upper case in QuestDB; display names: _cfg.label(exchange)
+PREFERRED_SYMBOL = "BTC-USD"  # default selection when configured, else the first symbol
+DEFAULT_SYMBOL = PREFERRED_SYMBOL if PREFERRED_SYMBOL in SYMBOLS else (SYMBOLS or [""])[0]
 DEFAULT_WINDOW_ROWS = 1000
 DEFAULT_BIN_SECONDS = 5
-SYMBOLS = ["BTC-USD", "ETH-USD", "AVAX-USD", "SOL-USD"]
 WINDOW_SIZES = [500, 1000, 5000]
 BIN_SECONDS = {"1s": 1, "5s": 5, "30s": 30, "1m": 60}
-EXCHANGES = ["COINBASE", "BITSTAMP", "KRAKEN"]  # upper case in QuestDB
 
 # Live QuestDB-backed table (Java TableDataService: history paged from QuestDB, new rows pushed;
 # a re-run returns the same table). The charts show the last ~1000 rows, so only the last 10
@@ -49,6 +55,8 @@ trades_live = tds_table("trades", history_seconds=HISTORY_SECONDS)
 
 def recent_trades(symbol, window_rows, exchanges):
     """Last `window_rows` trades for `symbol` on the given exchanges (live)."""
+    if not exchanges:
+        return trades_live.where("false").tail(window_rows)
     names = ", ".join(f"`{ex}`" for ex in exchanges)
     return trades_live.where([f"symbol = `{symbol}`", f"exchange in {names}"]).tail(window_rows)
 
@@ -126,13 +134,9 @@ def tick_chart_interactive():
     symbol, set_symbol = ui.use_state(DEFAULT_SYMBOL)
     window_rows, set_window_rows = ui.use_state(DEFAULT_WINDOW_ROWS)
     bin_seconds, set_bin_seconds = ui.use_state(DEFAULT_BIN_SECONDS)
-    show_coinbase, set_show_coinbase = ui.use_state(True)
-    show_bitstamp, set_show_bitstamp = ui.use_state(True)
-    show_kraken, set_show_kraken = ui.use_state(True)
+    hidden, set_hidden = ui.use_state(())  # exchanges whose checkbox is off
 
-    exchanges = tuple(
-        ex for ex, shown in zip(EXCHANGES, [show_coinbase, show_bitstamp, show_kraken]) if shown
-    )
+    exchanges = tuple(ex for ex in EXCHANGES if ex not in hidden)
 
     # Rebuilt only when a control changes, so ticking data does not recreate the chart
     def make_chart():
@@ -170,10 +174,18 @@ def tick_chart_interactive():
                 ]
             )
         )
+
+    def toggle(ex, shown):
+        set_hidden(tuple(h for h in hidden if h != ex) + (() if shown else (ex,)))
+
     controls += [
-        ui.checkbox("Coinbase", is_selected=show_coinbase, on_change=set_show_coinbase),
-        ui.checkbox("Bitstamp", is_selected=show_bitstamp, on_change=set_show_bitstamp),
-        ui.checkbox("Kraken", is_selected=show_kraken, on_change=set_show_kraken),
+        ui.checkbox(
+            _cfg.label(ex),
+            key=ex,
+            is_selected=ex not in hidden,
+            on_change=lambda shown, ex=ex: toggle(ex, shown),
+        )
+        for ex in EXCHANGES
     ]
 
     return ui.flex(
