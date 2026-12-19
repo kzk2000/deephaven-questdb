@@ -51,7 +51,7 @@ Created by the ingest at every start (`docker/ingest/src/schema/`). Every table 
 | `ingest_stats` | Counters and lag per worker and channel, every 10 s | DAY | 30 DAYS | none |
 | `orderbooks_1s` | Materialized view: 1 s book snapshots, written per closed 5 s period (~6 s behind) | HOUR | 3 DAYS | |
 | `perps_trades_10s` | Materialized view: price / volume / flow per closed 10 s bucket (+ 2 s delay) | HOUR | 2 DAYS | |
-| `perps_liquidity_1m` | Materialized view: liquidity aggregates | HOUR | 3 DAYS | |
+| `perps_liquidity_1m` | Materialized view: liquidity aggregates, refreshed every 5 s | HOUR | 3 DAYS | |
 | `ingest_health` | SQL view: newest `ingest_stats` row per worker and channel | | | |
 
 **Which timestamp for what** (the same on `trades`, `orderbooks`, `bbo`, `perps_liquidity`):

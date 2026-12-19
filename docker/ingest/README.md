@@ -69,6 +69,9 @@ Start (`Writer::start`), in this order; rows are accepted only after the last st
 Each wait is bounded (60 s); past the bound the service starts with a warning, and a resent trade may then be stored
 twice (a double fault: QuestDB down while the service restarts).
 
+While it runs, the service also refreshes the materialized views (`schema/refresh.rs`: `orderbooks_1s` and
+`perps_trades_10s` once per closed period, `perps_liquidity_1m` every 5 s); they stand still while it is stopped.
+
 Stop: SIGTERM; the feeds stop, the writer publishes what is queued and waits for QuestDB's last acknowledgements
 (5 s); the whole stop is bounded at 20 s (measured: 1.6 s with QuestDB up, 20.4 s with QuestDB down, exit code 0 in both;
 rows already published stay in the spool), inside the container's `stop_grace_period: 30s`.

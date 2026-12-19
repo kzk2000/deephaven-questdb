@@ -281,7 +281,8 @@ def ensure_ttl(host, http_port, sql):
     return execute_sql(host, http_port, sql)
 
 
-# View -> (period seconds, delay seconds). A period view writes a bucket when its period has closed
+# View -> (period seconds, delay seconds; 0, 0 = no period). The views are refreshed on request of the
+# ingest (docker/ingest/src/schema/refresh.rs). A period view writes a bucket when its period has closed
 # and `delay` has passed; the delay keeps it from writing a bucket that stragglers would reopen
 # (without one ~1% of the seconds of orderbooks_1s lacked their last few rows: commits land up to
 # ~100 ms after the row's timestamp). A row committed LATER than that is still merged: QuestDB 10.2.0
@@ -293,29 +294,28 @@ def ensure_ttl(host, http_port, sql):
 # present and never reopens an old bucket of orderbooks_1s. orderbooks_1s: whole 5 s periods
 # (delay must be shorter than the period) and the view lags 6 s behind; perps_trades_10s: 10 s
 # buckets, 2 s delay (the dashboard reads the newest 3 buckets from raw trades).
-PERIOD_REFRESH = {"orderbooks_1s": (5, 1), "perps_trades_10s": (10, 2)}
-PERIOD_REFRESH_SQL = (
-    "ALTER MATERIALIZED VIEW {view} SET REFRESH IMMEDIATE PERIOD (LENGTH {length}s DELAY {delay}s)"
-)
+PERIOD_REFRESH = {
+    "orderbooks_1s": (5, 1),
+    "perps_trades_10s": (10, 2),
+    "perps_liquidity_1m": (0, 0),
+}
 
 
 def period_differs(rows, length, delay):
     """rows: [[refresh_type, period_length, period_delay]] from materialized_views() (seconds).
-    True when the view is not 'immediate' with exactly this period and delay (period_length 0 =
-    the default: refresh on every base commit). No row (unknown view / no answer) -> False."""
+    True when the view is not 'manual' with exactly this period and delay (0 = none). No row (unknown view / no answer) -> False."""
     if not rows:
         return False
     refresh_type, period_length, period_delay = rows[0][0], rows[0][1], rows[0][2]
     return not (
-        str(refresh_type).lower() == "immediate"
+        str(refresh_type).lower() == "manual"
         and (period_length or 0) == length
         and (period_delay or 0) == delay
     )
 
 
 def ensure_period_refresh(host, http_port, view):
-    """REFRESH IMMEDIATE PERIOD: the view is written once per closed period instead of rewriting
-    the open bucket on every base commit (write amplification 1,200+ -> ~1 on orderbooks_1s).
+    """REFRESH MANUAL: the ingest triggers the refresh; with a period only closed buckets are written.
     Readers needing the open bucket read it from the base table. ALTERs only when the view's
     refresh differs (every ALTER ends push subscriptions on it)."""
     length, delay = PERIOD_REFRESH[view]
@@ -327,8 +327,9 @@ def ensure_period_refresh(host, http_port, view):
     )
     if not period_differs(rows, length, delay):
         return {"ddl": "OK", "unchanged": True}
+    period = f" PERIOD (LENGTH {length}s DELAY {delay}s)" if length else ""
     return execute_sql(
-        host, http_port, PERIOD_REFRESH_SQL.format(view=view, length=length, delay=delay)
+        host, http_port, f"ALTER MATERIALIZED VIEW {view} SET REFRESH MANUAL{period}"
     )
 
 
@@ -529,9 +530,9 @@ def init_perps_liquidity(host, http_port):
         ("TTL perps_trades_10s (2 DAYS)", PERPS_TRADES_10S_TTL_SQL),
     )
     for label, sql in steps:
-        if label == "perps_trades_10s view":
+        if label.endswith(" view") and label.removesuffix(" view") in PERIOD_REFRESH:
             execute_sql(host, http_port, sql)
-            result = ensure_period_refresh(host, http_port, "perps_trades_10s")
+            result = ensure_period_refresh(host, http_port, label.removesuffix(" view"))
         elif (
             sql.upper().startswith(("ALTER TABLE", "ALTER MATERIALIZED VIEW"))
             and " SET TTL " in sql

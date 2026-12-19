@@ -265,6 +265,7 @@ pub fn run(env: &Env, registry: &Registry) -> i32 {
             Arc::clone(&clock),
             Arc::clone(&halt),
         ),
+        spawn_view_refresh(env, Arc::clone(&clock), Arc::clone(&halt)),
     ];
     running.store(true, Ordering::SeqCst);
     log::info!("running");
@@ -319,6 +320,47 @@ async fn wait_for_signal() {
     }
 }
 
+/// Sleep up to `time`; false as soon as the service stops, so that no background thread holds up the stop.
+fn pause(halt: &AtomicBool, time: Duration) -> bool {
+    let end = Instant::now() + time;
+    loop {
+        if halt.load(Ordering::SeqCst) {
+            return false;
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+}
+
+/// Keeps the materialized views up to date ([`schema::Schedule`]).
+fn spawn_view_refresh(
+    env: &Env,
+    clock: SharedClock,
+    halt: Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let sql = sql_client(env);
+    std::thread::Builder::new()
+        .name("views".into())
+        .spawn(move || {
+            let mut schedule = schema::Schedule::new(clock.now_ns());
+            let mut failing = false;
+            while pause(&halt, Duration::from_millis(100)) {
+                let result = schedule.run_due(&sql, clock.now_ns());
+                if let Err(e) = &result
+                    && !failing
+                {
+                    log::warn!("materialized views not refreshed, retrying: {e}");
+                }
+                failing = result.is_err();
+            }
+        })
+        .map_err(|e| log::error!("cannot start the view refresh thread: {e}"))
+        .ok()
+}
+
 fn spawn_stats(
     env: &Env,
     plan: &Plan,
@@ -332,11 +374,7 @@ fn spawn_stats(
         .name("stats".into())
         .spawn(move || {
             let mut next = Instant::now() + every;
-            while !halt.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(200));
-                if Instant::now() < next {
-                    continue;
-                }
+            while pause(&halt, next.saturating_duration_since(Instant::now())) {
                 next += every;
                 let now = clock.now_ns();
                 let result = reporter.lock().map(|mut r| r.write(&sql, now));
@@ -362,7 +400,7 @@ fn spawn_health(
         .name("health".into())
         .spawn(move || {
             let mut rejected = None;
-            while !halt.load(Ordering::SeqCst) {
+            loop {
                 let now = clock.now_ns();
                 // not the stats lock: a slow SQL write there must not make the service look dead
                 let text = reporter
@@ -375,7 +413,9 @@ fn spawn_health(
                 {
                     log::warn!("cannot write {}", path.display());
                 }
-                std::thread::sleep(Duration::from_secs(5));
+                if !pause(&halt, Duration::from_secs(5)) {
+                    break;
+                }
             }
         })
         .map_err(|e| log::error!("cannot start the health thread: {e}"))

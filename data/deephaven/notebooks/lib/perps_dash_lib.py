@@ -403,9 +403,8 @@ def windows_sql(windows: dict) -> str:
             else:
                 zero = "0" if out == "trades" else "0.0"
                 cols.append(f"sum(CASE WHEN {cond} THEN {expr} ELSE {zero} END) AS {out}_{label}")
-    # perps_trades_10s refreshes only CLOSED buckets (REFRESH IMMEDIATE PERIOD(SAMPLE BY INTERVAL):
-    # one write per bucket, 2 s after it closed, instead of a rewrite of the open one per trade
-    # commit). The newest three buckets (the open one and the two just closed, which the view
+    # perps_trades_10s holds only CLOSED buckets (one write per bucket, 2 s after it
+    # closed). The newest three buckets (the open one and the two just closed, which the view
     # may not have written yet) are aggregated from raw trades with the view's own expressions;
     # older buckets come from the view. The split point is one timestamp, so no bucket is
     # counted twice.
