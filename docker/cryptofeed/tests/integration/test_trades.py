@@ -1,7 +1,7 @@
 """
 Integration tests for trade writing to QuestDB
 
-Requires QuestDB to be running on localhost:9000. Writes go to throwaway tables.
+Needs a disposable QuestDB (QUESTDB_TEST_PORT). Writes go to throwaway tables.
 """
 
 import sys

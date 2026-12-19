@@ -7,7 +7,7 @@ SHELL := /bin/bash
 # Deephaven IDE's file tree. The Deephaven image sets the same variable.
 export PYTHONDONTWRITEBYTECODE := 1
 
-.PHONY: help backup restore restore-drill build build_with_drop up down restart clean rebuild ps logs logs-dh logs-qdb logs-cf test pytest health urls format lock-cryptofeed lock-deephaven cold-up cold-down
+.PHONY: help backup restore restore-drill build build_with_drop up down restart clean rebuild ps logs logs-dh logs-qdb logs-cf test pytest pytest-integration health urls format lock-cryptofeed lock-deephaven cold-up cold-down
 
 help:
 	@echo "Deephaven-QuestDB Development Commands"
@@ -40,7 +40,8 @@ help:
 	@echo ""
 	@echo "Development:"
 	@echo "  make format    - Format Python code with ruff"
-	@echo "  make pytest    - Run the Python test suite (pinned tool versions)"
+	@echo "  make pytest    - Run the Python unit tests (pinned tool versions)"
+	@echo "  make pytest-integration - Integration tests on a disposable QuestDB (QUESTDB_TEST_PORT)"
 	@echo "  make lock-cryptofeed / lock-deephaven - Regenerate pinned dependency sets"
 
 # Build all images
@@ -216,10 +217,16 @@ test:
 	@echo "Table row counts:"
 	@python3 -c "import json, urllib.parse, urllib.request as u; q = lambda t: json.load(u.urlopen('http://localhost:9000/exec?query=' + urllib.parse.quote('SELECT count() FROM ' + t)))['dataset'][0][0]; [print(f'  {t:<14} {q(t):>9} rows') for t in ('trades', 'orderbooks', 'orderbooks_1s')]" 2>/dev/null || echo "  (row count query failed - is QuestDB up?)"
 
-# Python tests (unit + integration + simulation; needs the stack running for the latter two).
-# Tool and library versions are pinned so the result does not depend on what is latest today.
+# Python unit tests (no QuestDB). Tool and library versions are pinned so the result does not
+# depend on what is latest today.
+PYTEST = uvx --with numpy==2.5.5 --with questdb==6.1.0 --with pyarrow==26.0.0 --with PyYAML==6.0.5 pytest@9.1.1
 pytest:
-	uvx --with numpy==2.5.5 --with questdb==6.1.0 --with pyarrow==26.0.0 --with PyYAML==6.0.4 pytest@9.1.1 docker/cryptofeed/tests -q
+	$(PYTEST) docker/cryptofeed/tests/unit -q
+
+# Integration + simulation tests create and drop test_* tables: they need a DISPOSABLE QuestDB, e.g.
+#   QUESTDB_TEST_PORT=39000 make pytest-integration   (docker/e2e/run.sh); on the live ports they refuse to run
+pytest-integration:
+	$(PYTEST) docker/cryptofeed/tests/integration docker/cryptofeed/tests/simulation -q
 
 # Health check of the running stack (exit 1 + one line per problem). Includes the :9010 push probe.
 # Thresholds: scripts/health_check.py --help; `make health ARGS="--json --set lag_p99_ms=80"`.
@@ -242,7 +249,7 @@ lock-deephaven:
 # Show service URLs
 urls:
 	@echo "Service URLs:"
-	@echo "  Deephaven:       http://localhost:10000"
+	@echo "  Deephaven:       http://localhost:10000   (this machine only; BIND_ADDRESS=<ip> widens it)"
 	@echo "  QuestDB Web UI:  http://localhost:9000"
 	@echo ""
 	@echo "Database Connections:"

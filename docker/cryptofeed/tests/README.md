@@ -18,7 +18,7 @@ tests/
 │   └── notebook libs (data/deephaven/notebooks/lib): test_qdb_feed.py, test_qwp_normalize.py,
 │       test_crossarb_lib.py, test_perps_dash_lib.py (the files CI runs on Python 3.12 are listed in
 │       the `notebook-lib-py312` job)
-├── integration/          # need QuestDB on localhost:9000: writer -> table -> SQL
+├── integration/          # need a disposable QuestDB (QUESTDB_TEST_PORT): writer -> table -> SQL
 ├── simulation/           # need QuestDB: simulated multi-exchange book feed
 └── utils/                # manual script, not collected by pytest: synthetic_feed.py (SYNTH-labelled
                           # rows, see its docstring)
@@ -30,14 +30,16 @@ create tables use `test_*` names too.
 ## Running
 
 ```bash
-make pytest                                        # everything
+make pytest                                        # unit tests (no QuestDB)
+QUESTDB_TEST_PORT=39000 make pytest-integration    # integration + simulation, disposable QuestDB
 uvx pytest docker/cryptofeed/tests/unit/test_writer.py -v   # one file (needs numpy, questdb, pyarrow:
                                                             # copy the --with flags from the Makefile)
 ```
 
-Integration and simulation tests need QuestDB: `docker compose up -d questdb` (`make test` also
-checks it). A `Connection refused` means QuestDB is not up yet (wait for its healthcheck).
-`QUESTDB_TEST_HOST` / `QUESTDB_TEST_PORT` point them at a disposable QuestDB instead (REST and QWP share the port); CI runs them that way against the plugin image.
+Integration and simulation tests create and drop `test_*` tables, so they need a DISPOSABLE QuestDB: point
+`QUESTDB_TEST_HOST` / `QUESTDB_TEST_PORT` at it (REST and QWP share the port; `docker/e2e/run.sh` gives one on
+39000). On the stack's default ports (9000, 9009, 9010, 8812) the run stops before the first test unless
+`QDB_TEST_ALLOW_DEFAULT_PORTS=1` (CI sets it for its throwaway QuestDB).
 
 ## Writing tests
 
