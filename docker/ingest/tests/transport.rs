@@ -247,9 +247,14 @@ async fn a_sequence_gap_resubscribes_that_book_only() {
 async fn a_dropped_connection_is_reopened_and_resubscribed() {
     let fake = Fake::start(Mode::Disconnect).await;
     let r = start(&fake.url, &[("BTC-USD", "BTC")], None);
-    until("two reconnects", || r.stats.reconnects.load(Relaxed) >= 2).await;
-    assert!(fake.shared.subs_of("BTC") >= 3);
-    assert!(r.sink.trades() > 20);
+    // `reconnects` counts when a socket is open again, before its subscribe is sent and received: wait for what is
+    // asserted (the third subscribe, the trades of the sessions), not for the counter that precedes it
+    until("a subscribe on each of three connections", || {
+        fake.shared.subs_of("BTC") >= 3
+    })
+    .await;
+    until("trades of the sessions", || r.sink.trades() > 20).await;
+    assert!(r.stats.reconnects.load(Relaxed) >= 2);
     r.finish().await;
 }
 

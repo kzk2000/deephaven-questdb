@@ -69,6 +69,7 @@ pub enum Recorded {
     },
     Aggregated {
         instrument: InstrumentId,
+        stamp: Stamp,
         sig_figs: u8,
         bids: Vec<Pair>,
         asks: Vec<Pair>,
@@ -166,10 +167,11 @@ impl Ctx for Recorder {
         sig_figs: u8,
         bids: &[Pair],
         asks: &[Pair],
-        _: Nanos,
+        stamp: Stamp,
     ) {
         self.events.push(Recorded::Aggregated {
             instrument,
+            stamp,
             sig_figs,
             bids: bids.to_vec(),
             asks: asks.to_vec(),
