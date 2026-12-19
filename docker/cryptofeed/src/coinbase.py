@@ -33,7 +33,7 @@ from cryptofeed import _json as json
 from cryptofeed.connection import AsyncConnection, RestEndpoint, Routes, WebsocketEndpoint
 from cryptofeed.defines import ASK, BID, BUY, COINBASE, L2_BOOK, SELL, TICKER, TRADES
 from cryptofeed.feed import Feed
-from cryptofeed.symbols import Symbol
+from cryptofeed.symbols import Symbol, Symbols
 from cryptofeed.types import OrderBook, Ticker, Trade
 
 LOG = logging.getLogger(__name__)
@@ -68,6 +68,27 @@ class Coinbase(Feed):
             info["instrument_type"][sym.normalized] = sym.type
             ret[sym.normalized] = entry["id"]
         return ret, info
+
+    async def _setup(self):
+        """Symbols come from the configured list, not from GET /products: the public WebSocket
+        works without REST, and a REST outage (HTTP 503 during Coinbase maintenance) must not
+        keep the feed from connecting. Coinbase product ids are BASE-QUOTE, equal to cryptofeed's
+        normalized spot symbol; an unknown product only draws an "error" message on subscribe."""
+        wanted = set(self._init_symbols or [])
+        for chans in (self._init_subscription or {}).values():
+            wanted.update(chans)
+        known = dict(Symbols.get(self.id)[0]) if Symbols.populated(self.id) else {}
+        info = defaultdict(dict)
+        if Symbols.populated(self.id):
+            info.update(Symbols.get(self.id)[1])
+        mapping, new_info = self._parse_symbol_data(
+            [{"id": s, "quote_increment": None} for s in sorted(wanted | set(known.values()))]
+        )
+        for key, val in new_info.items():
+            info.setdefault(key, {}).update(val)
+        Symbols.set(self.id, mapping, info)
+        self._ensure_symbol_mapping()
+        self._build_subscription()
 
     def __init__(self, callbacks=None, **kwargs):
         super().__init__(callbacks=callbacks, **kwargs)
