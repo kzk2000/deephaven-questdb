@@ -214,13 +214,16 @@ impl Session {
         self.asks.clear();
         match book(data.get(), &mut self.bids, &mut self.asks) {
             Ok((_, true)) => ctx.unparsable(id),
-            Ok((micro, false)) => ctx.snapshot(&BookSnapshot {
-                instrument: id,
-                stamp: stamp(micro, receipt),
-                bids: &self.bids,
-                asks: &self.asks,
-                marks: Marks::default(),
-            }),
+            Ok((micro, false)) => {
+                ctx.snapshot(&BookSnapshot {
+                    instrument: id,
+                    stamp: stamp(micro, receipt),
+                    bids: &self.bids,
+                    asks: &self.asks,
+                    marks: Marks::default(),
+                });
+                ctx.alive(); // the book is snapshots only: without this a pair without trades looks silent
+            }
             Err(e) => ctx.malformed(&format!("bitstamp book: {e}")),
         }
     }

@@ -273,6 +273,26 @@ fn answers_errors_and_reconnect_requests() {
     assert_eq!(ev.len(), 5);
 }
 
+/// The transport does not count a snapshot as live data, and Bitstamp's book is nothing else: without the
+/// `alive` a pair without trades would reconnect at every silence timeout.
+#[test]
+fn every_book_snapshot_counts_as_alive() {
+    for (_, frames) in recordings() {
+        let texts: Vec<&str> = frames.iter().map(|(_, t)| t.as_str()).collect();
+        let events = feed(&texts);
+        let snapshots = events
+            .iter()
+            .filter(|e| matches!(e, Recorded::Snapshot { .. }))
+            .count();
+        let alive = events
+            .iter()
+            .filter(|e| matches!(e, Recorded::Alive))
+            .count();
+        assert!(snapshots > 0);
+        assert_eq!(alive, snapshots);
+    }
+}
+
 #[test]
 fn malformed_truncated_and_unparsable_frames_do_not_panic() {
     let trade = r#"{"data":{"id":7,"amount_str":"0.5","price_str":"100.25","type":0,"microtimestamp":"1797709006599000","buy_order_id":2,"sell_order_id":1},"channel":"live_trades_btcusd","event":"trade"}"#;
@@ -312,7 +332,7 @@ fn malformed_truncated_and_unparsable_frames_do_not_panic() {
     // an empty side is a valid snapshot
     let ev = feed(&[&book.replace(r#"[["100.5","2"]]"#, "[]")]);
     assert!(
-        matches!(&ev[..], [Recorded::Snapshot { asks, .. }] if asks.is_empty()),
+        matches!(&ev[..], [Recorded::Snapshot { asks, .. }, Recorded::Alive] if asks.is_empty()),
         "{ev:?}"
     );
 }
