@@ -22,7 +22,7 @@
 //! * **`publicTrade`**: `{"topic":"publicTrade.BTCUSDT","type":"snapshot","ts":..,"data":[{"T":1797709001615,
 //!   "s":"BTCUSDT","S":"Buy","v":"0.007","p":"47036.70","L":"ZeroPlusTick","i":"3a33fdf7-185b-563e-9176-470c3ef6b5d9",
 //!   "BT":false,"RPI":false,"seq":..}]}`. **One frame carries several trades** (1 to 66 in the recording); every one
-//!   becomes an event, in order. `type` is always `snapshot` for trades (1,078 of 1,078): it says nothing. `i` is a
+//!   becomes an event, in order. `type` is always `snapshot` for trades (1,078 of 1,078 frames): it says nothing. `i` is a
 //!   UUID and is what the live service stores as `trade_id` (compared with the stored rows, see the live
 //!   comparison); `T` is the trade time and is stored as `exchange_timestamp`. `S` is the side of the taker (the
 //!   recorded buys and sells match the stored `side` of the same ids). `BT` (block trade) and `RPI` are false in
@@ -42,7 +42,9 @@
 //!   truncated: the venue sends the deletes.
 //! * **bbo.** The exchange file lists no `bbo` channel (the `tickers` topic is in the recording but is not
 //!   ingested): a member asking for it is an error.
-//! * **Exchange time of the book** is `cts`, the matching engine time (`ts` is 2 to 3 ms later).
+//! * **Exchange time of the book** is the envelope `ts` (system time of the message). The matching engine time `cts` is 2 to 3 ms
+//!   earlier; the rows the Python service stored carry `ts` (live comparison: with `cts` not one of 7,001 orderbook rows
+//!   matched by exchange time, all of them were 3 ms off), so `ts` is kept to leave stored and new rows comparable.
 
 mod wire;
 
@@ -280,7 +282,7 @@ impl Session {
             return ctx.unparsable(id);
         }
         let stamp = Stamp {
-            exchange: f.cts.or(f.ts).and_then(millis),
+            exchange: f.ts.or(f.cts).and_then(millis),
             receipt,
         };
         let marks = Marks {
