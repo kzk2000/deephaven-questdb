@@ -249,7 +249,7 @@ lock-deephaven:
 # Show service URLs
 urls:
 	@echo "Service URLs:"
-	@echo "  Deephaven:       http://localhost:10000   (this machine only; BIND_ADDRESS=<ip> widens it)"
+	@echo "  Deephaven:       http://localhost:10000   (this machine only; BIND_ADDRESS=0.0.0.0 opens it)"
 	@echo "  QuestDB Web UI:  http://localhost:9000"
 	@echo ""
 	@echo "Database Connections:"

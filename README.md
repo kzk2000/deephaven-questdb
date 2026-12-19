@@ -70,9 +70,10 @@ Open **http://localhost:10000** for Deephaven and **http://localhost:9000** for
 QuestDB. The base stack uses anonymous Deephaven access (arbitrary Python) and
 unauthenticated QuestDB REST, so Deephaven (10000) and QuestDB REST / QWP / ILP / pub/sub
 (9000, 9009, 9010) are published on **this machine only** (`127.0.0.1`). To reach them from
-elsewhere on purpose, set `BIND_ADDRESS` to one address of this host (for example its
-Tailscale address) in the shell or in a `.env` file next to `docker-compose.yml`:
-`BIND_ADDRESS=100.x.y.z docker compose up -d`. The Postgres wire port 8812 (admin / quest)
+elsewhere on purpose, set `BIND_ADDRESS=0.0.0.0` (all addresses, only behind a firewall you
+trust) in the shell or in a `.env` file next to `docker-compose.yml`. A single address, such as
+the Tailscale one, REPLACES `127.0.0.1`: `localhost`, `make health` and the Makefile's other
+targets then stop reaching the stack. The Postgres wire port 8812 (admin / quest)
 stays published on all addresses, on purpose.
 
 Run the main dashboard in the Deephaven console:

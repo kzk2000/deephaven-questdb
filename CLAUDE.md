@@ -13,7 +13,7 @@ Optional: portal + Traefik + oauth2-proxy (docker-compose.tenants.yml), cold tie
 ```
 
 Host ports: 9000, 9009, 9010 and Deephaven 10000 are published on `127.0.0.1` only (anonymous Deephaven and
-unauthenticated REST); `BIND_ADDRESS=<ip>` widens that on purpose (e.g. the Tailscale address). Postgres wire :8812
+unauthenticated REST); `BIND_ADDRESS=0.0.0.0` opens them on purpose (a single ip REPLACES localhost, so `make health` etc. fail). Postgres wire :8812
 stays exposed on all addresses by QuestDB (admin/quest), kept on purpose for external SQL tools and future services; no client in this repo uses it today. Services `deephaven`,
 `questdb`, `cryptofeed` on network `quest_ntw`; limits, JVM options and QuestDB env: [docs/operations.md](docs/operations.md).
 `./data/deephaven` = `/data/storage` (notebooks on PYTHONPATH), `./data/questdb` = QuestDB data (gitignored).
