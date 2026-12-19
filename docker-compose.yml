@@ -91,39 +91,6 @@ services:
     networks:
       - quest_ntw
 
-  cryptofeed:
-    <<: *service-defaults
-    cpus: 3
-    container_name: cryptofeed
-    # the supervisor stops the producers (up to 10 s), then the shared writer (up to 10 s: it
-    # reads their last rows and flushes); the 10 s default would kill it mid-drain
-    stop_grace_period: 30s
-    build:
-      context: docker/cryptofeed
-    environment:
-      # ms a row may wait in the client buffer; each flush is one QuestDB WAL commit
-      QUESTDB_AUTO_FLUSH_MS: 50
-      # adaptive | interval (empty = feeds.yaml flush_mode, default adaptive)
-      QUESTDB_FLUSH_MODE: ${QUESTDB_FLUSH_MODE:-}
-      # 0 = no orderbooks rows (spot books channel off, perps books not written; liquidity stays)
-      INGEST_ORDERBOOKS: ${INGEST_ORDERBOOKS:-1}
-      # partition size per table at CREATE, e.g. "orderbooks=5 MINUTES,bbo=15 MINUTES" (empty =
-      # init_questdb_tables.DEFAULT_PARTITIONS); an existing table keeps its own
-      QUESTDB_PARTITIONS: ${QUESTDB_PARTITIONS:-}
-    volumes:
-      # what to subscribe to; edit, then `docker compose restart cryptofeed`
-      - ./docker/cryptofeed/feeds.yaml:/cryptofeed/feeds.yaml:ro
-      # QuestDB client spool (rows not yet acknowledged by QuestDB)
-      - cryptofeed-spool:/var/spool/qdb
-    depends_on:
-      questdb:
-        condition: service_healthy
-    networks:
-      - quest_ntw
-
-volumes:
-  cryptofeed-spool:
-
 networks:
   quest_ntw:
     driver: bridge
