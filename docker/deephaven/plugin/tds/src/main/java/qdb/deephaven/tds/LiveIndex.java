@@ -71,7 +71,7 @@ import java.util.Set;
 public final class LiveIndex {
 
     /** Thrown by {@link #push} (and every later push) once more than {@code maxLateRows} rows arrived late. */
-    public static final class TableFailedException extends IllegalStateException {
+    public static final class TableFailedException extends qdb.deephaven.common.FatalStreamException {
         private static final long serialVersionUID = 1L;
 
         public TableFailedException(String msg) {

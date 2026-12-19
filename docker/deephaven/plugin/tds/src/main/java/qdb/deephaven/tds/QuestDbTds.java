@@ -13,6 +13,7 @@ import io.deephaven.io.logger.Logger;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.protocol.QwpConstants;
 import qdb.deephaven.common.ProgressMarkers;
+import qdb.deephaven.common.QdbToken;
 import qdb.deephaven.common.PushStream;
 import qdb.deephaven.common.QwpColumns;
 import qdb.deephaven.common.ResumeDedup;
@@ -60,6 +61,8 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
     private static final Logger log = LoggerFactory.getLogger(QuestDbTds.class);
     private static final Map<String, QuestDbTds> REGISTRY = new ConcurrentHashMap<>();
+    /** one lock per registry key: a start that hangs (schema read, SUBSCRIBE) holds up only calls for the same table */
+    private static final Map<String, Object> STARTING = new ConcurrentHashMap<>();
     private static final byte OP_SNAPSHOT = 3;
     private static final long SEC = 1_000_000_000L;
 
@@ -133,7 +136,7 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         this.pre = new PreBuffer(num(o, "pre_max_rows", PreBuffer.DEFAULT_MAX_ROWS));
         this.updateGraph = ExecutionContext.getContext().getUpdateGraph();
         this.clients = new QdbClients(host, httpPort, pubsubPort, (int) num(o, "pool", 3));
-        this.schema = TdsSchema.read(host, httpPort, table);
+        this.schema = TdsSchema.read(host, httpPort, table, QdbToken.get());
     }
 
     private static boolean bool(Map<String, Object> o, String k, boolean def) {
@@ -192,7 +195,7 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         if (t != null && !t.closed) {
             return t;
         }
-        synchronized (REGISTRY) {
+        synchronized (STARTING.computeIfAbsent(key, k -> new Object())) {
             t = REGISTRY.get(key);
             if (t != null && !t.closed) {
                 return t;
@@ -230,6 +233,18 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         return null;
     }
 
+    /** fails and releases the instances behind a table name (a notebook's way to drop one); returns how many */
+    public static int closeTable(String table) {
+        int n = 0;
+        for (QuestDbTds t : new ArrayList<>(REGISTRY.values())) {
+            if (t.tableName.equals(table) && !t.closed) {
+                t.failTable("live table " + table + " was closed: call tds_table again");
+                n++;
+            }
+        }
+        return n;
+    }
+
     public static void closeAll() {
         for (QuestDbTds t : new ArrayList<>(REGISTRY.values())) {
             t.close();
@@ -256,6 +271,25 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
     /** set when the table was dropped or recreated: every read and push fails with this */
     private volatile LiveIndex.TableFailedException recreated;
 
+    /**
+     * Ends this table for good: every later read and push throws {@code message}, the location tells its
+     * listeners (the Deephaven table fails instead of freezing), then {@link #close} stops the stream, the fold
+     * timer and the pool and drops the registry entry, so the next {@code open} starts a fresh table.
+     */
+    private void failTable(String message) {
+        LiveIndex.TableFailedException e = new LiveIndex.TableFailedException(message);
+        recreated = e;
+        TdsLocations.Provider p = provider;
+        if (p != null) {
+            try {
+                p.location.fail(e);
+            } catch (Throwable t) {
+                log.warn().append("questdb tds ").append(tableName).append(": cannot fail the table: ").append(t).endl();
+            }
+        }
+        close();
+    }
+
     private PushStream openStream(String query) {
         return new PushStream(host, pubsubPort, tableName, query, this::resumeQuery, new PushStream.Handler() {
             @Override
@@ -266,19 +300,14 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
             @Override
             public void onTableRecreated() {
                 // history counts, published positions and f0 belong to the old table
-                recreated = new LiveIndex.TableFailedException("table " + tableName
-                        + " was dropped or recreated: re-create the live table");
-                log.error().append("questdb tds ").append(tableName).append(": ")
-                        .append(recreated.getMessage()).endl();
-                REGISTRY.remove(key, QuestDbTds.this);
-                stream.close();
+                String msg = "table " + tableName + " was dropped or recreated: re-create the live table";
+                log.error().append("questdb tds ").append(tableName).append(": ").append(msg).endl();
+                failTable(msg); // the table fails in Deephaven; close() frees the timer and the pool
             }
 
             @Override
             public void onFatal(String message) {
-                recreated = new LiveIndex.TableFailedException(message);
-                REGISTRY.remove(key, QuestDbTds.this);
-                QuestDbTds.this.close();
+                failTable(message);
             }
 
             @Override
@@ -569,10 +598,17 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
     /** extends the location and starts a cycle, on the calling (receiving) thread */
     private void publish(long size, long first, long recv) {
         long slot = hops.stamp(first, size - first, recv);
-        publishedSize = size;
+        raisePublished(size);
         provider.location.publish(size);
         updateGraph.requestRefresh();
         hops.published(slot, now());
+    }
+
+    /** the stream thread and the fold timer publish from sizes read under the lock but applied outside it: never move back */
+    private synchronized void raisePublished(long size) {
+        if (size > publishedSize) {
+            publishedSize = size;
+        }
     }
 
     private void foldTick() {

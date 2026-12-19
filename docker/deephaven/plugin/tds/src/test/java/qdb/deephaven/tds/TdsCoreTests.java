@@ -1088,6 +1088,104 @@ public final class TdsCoreTests {
         check(!OptionsKey.of(a).equals(OptionsKey.of(b)), "history_seconds in key");
     }
 
+    /** A22: every option that changes behaviour separates instances (stream_watermark=False used to return the existing table) */
+    static void options_key_has_every_option() {
+        java.util.Map<String, Object> a = new java.util.HashMap<>();
+        for (String k : new String[] {"hot_rows", "page_size", "pool", "read_wait_ms", "progress_ms", "settle_cap_ms",
+                "safety_late_rows", "pre_max_rows"}) {
+            java.util.Map<String, Object> b = new java.util.HashMap<>();
+            b.put(k, 7L);
+            check(!OptionsKey.of(a).equals(OptionsKey.of(b)), k + " in key");
+        }
+        for (String k : new String[] {"safety_net", "stream_watermark"}) {
+            java.util.Map<String, Object> b = new java.util.HashMap<>();
+            b.put(k, "false");
+            check(!OptionsKey.of(a).equals(OptionsKey.of(b)), k + " in key");
+        }
+        java.util.Map<String, Object> same = new java.util.HashMap<>();
+        same.put("hot_rows", "200000"); // a string or a Long of the default is the same instance
+        same.put("stream_watermark", true);
+        eq(OptionsKey.of(a), OptionsKey.of(same));
+    }
+
+    /** A7: a failed index (late-row cap, key horizon) is a fatal stream error: PushStream stops instead of resubscribing forever */
+    static void table_failure_is_fatal_for_the_stream() {
+        var f = new LiveIndex.TableFailedException("more than 1 late rows");
+        check(qdb.deephaven.common.StreamErrors.fatalOf(f) == f, "TableFailedException is fatal");
+        check(qdb.deephaven.common.StreamErrors.fatalOf(new RuntimeException("wrapped", f)) == f, "also in a cause chain");
+        check(qdb.deephaven.common.StreamErrors.fatalOf(new IllegalStateException("outage")) == null, "an outage is retried");
+    }
+
+    /** A21: a waiter does not strand when the client holding the last slot failed (the old take() waited forever) */
+    static void client_pool_waiter_gets_a_slot_when_a_client_fails() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger made = new java.util.concurrent.atomic.AtomicInteger();
+        ClientPool<AutoCloseable> pool = new ClientPool<>(1, () -> {
+            return new AutoCloseable() { // a new object per client (a non-capturing lambda would be one singleton)
+                final int id = made.incrementAndGet();
+
+                @Override
+                public void close() {
+                }
+            };
+        });
+        AutoCloseable first = pool.borrow();
+        java.util.concurrent.CompletableFuture<AutoCloseable> waiter =
+                java.util.concurrent.CompletableFuture.supplyAsync(() -> {
+                    try {
+                        return pool.borrow();
+                    } catch (InterruptedException e) {
+                        throw new IllegalStateException(e);
+                    }
+                });
+        Thread.sleep(150);
+        check(!waiter.isDone(), "the waiter waits while the slot is taken");
+        pool.discard(first); // the query failed: its client is dropped, nothing is offered to the idle queue
+        AutoCloseable second = waiter.get(5, java.util.concurrent.TimeUnit.SECONDS);
+        check(second != first && made.get() == 2, "a new client for the freed slot");
+        pool.release(second);
+        check(pool.borrow() == second, "a healthy client is reused");
+        eq(pool.open(), 1);
+    }
+
+    /** A9: the schema read sends the bearer token and gives up on a server that never answers */
+    static void schema_read_sends_token_and_times_out() throws Exception {
+        String[] auth = {null};
+        var srv = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        srv.createContext("/exec", ex -> {
+            auth[0] = ex.getRequestHeaders().getFirst("Authorization");
+            byte[] body = ("{\"dataset\":[[\"ts\",\"TIMESTAMP_NS\",false,true],[\"k\",\"SYMBOL\",true,false],"
+                    + "[\"b\",\"DOUBLE[][]\",false,false]]}").getBytes();
+            ex.sendResponseHeaders(200, body.length);
+            ex.getResponseBody().write(body);
+            ex.close();
+        });
+        srv.start();
+        try {
+            int port = srv.getAddress().getPort();
+            TdsSchema s = TdsSchema.read("127.0.0.1", port, "t", "tok123");
+            eq(auth[0], "Bearer tok123");
+            eq(s.tsColumn, "ts");
+            eq(s.upsertKeys.size(), 1);
+            eq(s.arrayDims.get("b"), 2);
+            auth[0] = "none";
+            TdsSchema.read("127.0.0.1", port, "t", null);
+            check(auth[0] == null, "no token, no header");
+        } finally {
+            srv.stop(0);
+        }
+        // a server that accepts and never answers: the read ends at REQUEST_TIMEOUT, it does not block forever
+        try (var dead = new java.net.ServerSocket(0, 5, java.net.InetAddress.getByName("127.0.0.1"))) {
+            long t0 = System.nanoTime();
+            try {
+                TdsSchema.read("127.0.0.1", dead.getLocalPort(), "t", null);
+                check(false, "should time out");
+            } catch (java.io.IOException expected) {
+                long ms = (System.nanoTime() - t0) / 1_000_000;
+                check(ms < TdsSchema.REQUEST_TIMEOUT.toMillis() + 5000, "timed out after " + ms + " ms");
+            }
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         int failed = 0, run = 0;
         String only = System.getenv("ONLY"); // name filter
