@@ -14,10 +14,11 @@ connection:
   # Docs: 3 new connections per second per IP; 30 connections per channel per sub-account.
   subscribes_per_hour: 480        # docs: subscribe / unsubscribe / login requests per connection per hour
   ping_interval_s: 20             # docs: send the text `ping` when nothing arrived for N < 30 s; reply is `pong`
-  silence_timeout_s: 30           # docs: the server drops a connection with no data for 30 s
+  silence_timeout_s: 75           # our choice: above the ~60 s books heartbeat; pongs do not count
 instruments:
-  # contract sizes (ctVal, ctType) are read from here at start; the size of a rule below is
-  # `from_instruments` (URL checked 2026-12-19).
+  # contract sizes are read from here at start; the size of a rule below is `from_instruments` = ctVal * ctMult
+  # (OKX help article https://www.okx.com/en-us/help/how-can-i-do-derivatives-trading-with-the-jupyter-notebook:
+  # "notional value = ctVal * ctMult (unit: ctValCcy)"; URL checked 2026-12-19, all 571 swaps have ctMult 1).
   url: https://www.okx.com/api/v5/public/instruments?instType=SWAP
 symbols:
   - {match: "{base}-{quote}-PERP", native: "{base}-{quote}-SWAP", quote: USD, contract: inverse, unit: CONTRACTS, contract_size: from_instruments}

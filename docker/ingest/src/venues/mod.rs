@@ -36,6 +36,7 @@ pub mod coinbase;
 pub mod hyperliquid;
 pub mod iso;
 pub mod kraken;
+pub mod okx;
 pub mod testkit;
 
 use crate::book::BookView;
@@ -323,6 +324,7 @@ impl Registry {
             .with(&coinbase::Coinbase)
             .with(&hyperliquid::HYPERLIQUID)
             .with(&kraken::KRAKEN)
+            .with(&okx::OKX)
     }
 
     pub fn get(&self, exchange: &str) -> Option<&'static dyn Adapter> {
