@@ -25,7 +25,7 @@ chmod 600 .env
 docker/portal/preflight.sh                # the main stack shares the subnet: refuse before building
 C="docker compose -f docker-compose.yml -f docker-compose.tenants.yml"
 docker compose build deephaven            # the per-user server image (deephaven-qdb:43.1)
-$C build questdb cryptofeed portal
+$C build questdb portal
 $C up -d
 if [[ ",${COMPOSE_PROFILES:-}," == *",keycloak,"* ]]; then
   echo "waiting for Keycloak..."

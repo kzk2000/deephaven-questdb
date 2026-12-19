@@ -43,10 +43,6 @@ services:
       - ./docker/portal/conf:/etc/qdb-acl:ro
       - portal-acl:/etc/qdb-acl-apps:ro
 
-  cryptofeed:
-    environment:
-      QUESTDB_TOKEN: ${CRYPTOFEED_TOKEN:?run docker/portal/setup.sh}
-
   deephaven:
     profiles: ["shared-dh"]
 
