@@ -6,13 +6,14 @@ for analysis and visualization.
 
 Tables created:
 - trades_static: All recent trades (static snapshot; the live table is 'trades')
-- trades_btc: Bitcoin trades only
+- trades_<base>: one table per spot ticker of config/feeds.yaml (trades_btc, trades_eth, ...)
 - trades_summary: Trade count by exchange and symbol
-- candles_1m: 1-minute OHLCV candles
+- candles_1m: 1-minute OHLCV candles, and <base>_1m per spot ticker
 """
 
 import importlib
 
+import feeds_config
 import qdb
 from deephaven import agg
 
@@ -22,8 +23,11 @@ importlib.reload(qdb)
 trades_static = qdb.get_trades(last_nticks=10)
 
 # Create filtered tables
-trades_btc = trades_static.where("symbol == `BTC-USD`")
-trades_eth = trades_static.where("symbol == `ETH-USD`")
+_symbols = feeds_config.load().spot_symbols()  # config/feeds.yaml
+for _symbol in _symbols:
+    globals()[f"trades_{_symbol.split('-')[0].lower()}"] = trades_static.where(
+        f"symbol == `{_symbol}`"
+    )
 
 
 # Create summary tables
@@ -41,4 +45,5 @@ trades_summary = trades_static.agg_by(
 
 # Get 1-minute candles from QuestDB
 candles_1m = qdb.get_candles(sample_by="1m")
-btc_1m = candles_1m.where("symbol == `BTC-USD`")
+for _symbol in _symbols:
+    globals()[f"{_symbol.split('-')[0].lower()}_1m"] = candles_1m.where(f"symbol == `{_symbol}`")

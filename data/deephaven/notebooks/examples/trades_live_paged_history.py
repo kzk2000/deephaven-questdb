@@ -11,7 +11,7 @@ from qdb_live import tds_table
 trades = tds_table("trades", history_seconds=900)  # history_seconds=None: the whole table
 
 # Only some symbols: filtered in QuestDB (stream, history counts and pages)
-# btc = tds_table("trades", symbols=["BTC-USD"])
+# one = tds_table("trades", symbols=["<a symbol of config/feeds.yaml>"])
 
 # Counters: size, late_rows, lag_ms, settle_ms, ...
 print(trades.stats())

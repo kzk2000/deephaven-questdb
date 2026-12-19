@@ -234,18 +234,18 @@ def test_membership_rows_cover_five_venues_three_underlyings():
     rows = lib.membership_rows()
     assert len(rows) == 15
     assert {r[2] for r in rows} == {"BTC", "ETH", "SOL"}
-    assert {r[3] for r in rows} == set(lib.PERP_LABELS)
+    assert {r[3] for r in rows} == set(lib.perp_labels())
     assert ("Binance", "ETH-USDT-PERP", "ETH", "Binance (USDT)") in rows
     assert ("Deribit", "SOL-USDC-PERP", "SOL", "Deribit (USDC)") in rows
 
 
 def test_perp_fees_and_order():
     for preset in ("Retail", "Pro"):
-        for label in lib.PERP_LABELS:
-            assert label in lib.FEE_PRESETS[preset]
+        for label in lib.perp_labels():
+            assert label in lib.fee_presets()[preset]
     assert lib.preset_fees("Pro", ["Bybit (USDT)"])["Bybit (USDT)"] == 2.0
-    assert lib.venue_order(list(reversed(lib.PERP_LABELS))) == list(lib.PERP_LABELS)
-    assert lib.PERP_LABELS[-1] == "Hyperliquid (USDC)"
+    assert lib.venue_order(list(reversed(lib.perp_labels()))) == list(lib.perp_labels())
+    assert lib.perp_labels()[-1] == "Hyperliquid (USDC)"
 
 
 # --- presentation logic ---------------------------------------------------------------------

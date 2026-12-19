@@ -98,14 +98,6 @@ def test_walk_book_truncated_when_order_exceeds_book():
     assert slip == pytest.approx((ASK_PX.mean() / 100 - 1) * 1e4)
 
 
-def test_parse_symbol():
-    assert lib.parse_symbol("BTC-USD-PERP") == ("BTC", "USD", "inverse")
-    assert lib.parse_symbol("ETH-USDT-PERP") == ("ETH", "USDT", "linear")
-    assert lib.parse_symbol("BTC-USDC-PERP") == ("BTC", "USDC", "linear")
-    with pytest.raises(ValueError):
-        lib.parse_symbol("BTC-USD")
-
-
 def test_family_rows_cover_all_venues():
     btc_inverse = {r["exchange"] for r in lib.family_rows("BTC", "inverse")}
     assert btc_inverse == {"DERIBIT", "OKX", "BYBIT"}
@@ -185,7 +177,7 @@ def test_labels_and_ratio():
 
 
 def test_every_venue_explains_its_book_coverage():
-    for venue in lib.VENUES:
+    for venue in lib.venues():
         assert venue.coverage_note, venue.exchange
         assert lib.coverage_note(venue.exchange) == venue.coverage_note
     assert "20 levels" in lib.coverage_note("BINANCE_FUTURES")

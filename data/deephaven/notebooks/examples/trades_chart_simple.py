@@ -8,6 +8,7 @@ Usage:
 """
 
 import deephaven.ui as ui
+import feeds_config
 from deephaven import agg
 from qdb import get_trades
 
@@ -15,7 +16,11 @@ from qdb import get_trades
 # Configuration
 # =============================================================================
 
-DEFAULT_SYMBOL = "BTC-USD"
+_cfg = feeds_config.load()  # config/feeds.yaml: the spot tickers and exchanges
+SYMBOLS = _cfg.spot_symbols()
+EXCHANGES = _cfg.spot_exchanges()
+PREFERRED_SYMBOL = "BTC-USD"  # default when configured, else the first symbol
+DEFAULT_SYMBOL = PREFERRED_SYMBOL if PREFERRED_SYMBOL in SYMBOLS else (SYMBOLS or [""])[0]
 DEFAULT_WINDOW_ROWS = 1000
 
 # =============================================================================
@@ -39,18 +44,10 @@ def live_trades_viewer():
     # State management
     symbol, set_symbol = ui.use_state(DEFAULT_SYMBOL)
     window_rows, set_window_rows = ui.use_state(DEFAULT_WINDOW_ROWS)
-    show_coinbase, set_show_coinbase = ui.use_state(True)
-    show_bitstamp, set_show_bitstamp = ui.use_state(True)
-    show_kraken, set_show_kraken = ui.use_state(True)
+    hidden, set_hidden = ui.use_state(())  # exchanges whose checkbox is off
 
     # Build exchange filter
-    exchanges = []
-    if show_coinbase:
-        exchanges.append("COINBASE")
-    if show_bitstamp:
-        exchanges.append("BITSTAMP")
-    if show_kraken:
-        exchanges.append("KRAKEN")
+    exchanges = [ex for ex in EXCHANGES if ex not in hidden]
 
     exchange_filter = (
         " || ".join([f"exchange == `{ex}`" for ex in exchanges]) if exchanges else "false"
@@ -101,26 +98,15 @@ def live_trades_viewer():
             # Symbol selector
             ui.flex(
                 ui.text("Symbol:", min_width=80),
-                ui.button(
-                    "BTC-USD",
-                    on_press=lambda: set_symbol("BTC-USD"),
-                    variant="accent" if symbol == "BTC-USD" else "primary",
-                ),
-                ui.button(
-                    "ETH-USD",
-                    on_press=lambda: set_symbol("ETH-USD"),
-                    variant="accent" if symbol == "ETH-USD" else "primary",
-                ),
-                ui.button(
-                    "AVAX-USD",
-                    on_press=lambda: set_symbol("AVAX-USD"),
-                    variant="accent" if symbol == "AVAX-USD" else "primary",
-                ),
-                ui.button(
-                    "SOL-USD",
-                    on_press=lambda: set_symbol("SOL-USD"),
-                    variant="accent" if symbol == "SOL-USD" else "primary",
-                ),
+                *[
+                    ui.button(
+                        sym,
+                        key=sym,
+                        on_press=lambda sym=sym: set_symbol(sym),
+                        variant="accent" if symbol == sym else "primary",
+                    )
+                    for sym in SYMBOLS
+                ],
                 direction="row",
                 gap=10,
                 margin_bottom=10,
@@ -128,9 +114,17 @@ def live_trades_viewer():
             # Exchange toggles
             ui.flex(
                 ui.text("Exchanges:", min_width=80),
-                ui.checkbox("Coinbase", is_selected=show_coinbase, on_change=set_show_coinbase),
-                ui.checkbox("Bitstamp", is_selected=show_bitstamp, on_change=set_show_bitstamp),
-                ui.checkbox("Kraken", is_selected=show_kraken, on_change=set_show_kraken),
+                *[
+                    ui.checkbox(
+                        _cfg.label(ex),
+                        key=ex,
+                        is_selected=ex not in hidden,
+                        on_change=lambda shown, ex=ex: set_hidden(
+                            tuple(h for h in hidden if h != ex) + (() if shown else (ex,))
+                        ),
+                    )
+                    for ex in EXCHANGES
+                ],
                 direction="row",
                 gap=15,
                 margin_bottom=10,
