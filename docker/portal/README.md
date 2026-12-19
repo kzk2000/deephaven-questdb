@@ -37,7 +37,7 @@ portal ─Docker API─▶ dh-<user> (Deephaven + qdb plugin) ─token─▶ Que
 docker/portal/setup.sh                      # secrets in .env, images, start, first admin user
 open http://dh.localhost:8000        # sign in -> your server at http://<you>.dh.localhost:8000
 docker/portal/sso-user.sh add alice quant   # more users: <user> <group,group> [email]
-docker/portal/sso-user.sh disable alice     # offboard
+docker/portal/sso-user.sh disable alice     # offboard (exits 1 if the portal could not be reached; run it again)
 make tenants-up                     # later start
 make tenants-down                   # stop all deployments from this checkout; retain volumes
 ```
@@ -149,11 +149,18 @@ in the portal. One tool registry (`tools.py`) serves both entry points:
   Claude Code works on the local network.
 - MCP calls use the groups seen at the user's last portal sign-in; after `PORTAL_MCP_STALE_DAYS` (7)
   without one they are refused until the user signs in again. `sso-user.sh disable` revokes every grant
-  at once (`POST /internal/offboard`, accepted only from inside the portal container) and stops the server.
+  at once (`POST /internal/offboard`, accepted only from inside the portal container) and stops the server. It also leaves a marker (`offboarded_at` in the portal state, kept across restarts):
+  requests that still carry the leaver's old session (oauth2-proxy accepts it for minutes) get a 403 page and
+  restore no groups, apps or tokens. `sso-user.sh add <user> <groups>` is the way back in: it re-enables the
+  Keycloak user and clears the marker (`POST /internal/reenable?user=x`, loopback only). Re-enabling the user
+  only in the Keycloak console leaves the marker, so that user stays refused until `add` or that endpoint runs.
+  The marker is set only by an explicit offboard, never by missing or changed IdP groups.
+- Code tools: at most 2 runs per user are in flight (running or queued) in the shared pool, so one stuck
+  run cannot starve other users; further calls answer at once with an error. `timeout_seconds` is clamped to 600.
 - Not exposed: other users' servers or files, admin actions, QuestDB writes. Code Claude runs has the same
   power as code the user types in the Code Studio (the user's own container and grants), and every tool call
   is logged with its outcome (`tool <chat|mcp> <user> <tool> ... -> ok|error|unknown-tool|bad-arguments|exception ...`, arguments cut to 80 characters).
-- Tests: the full portal suite is `python -m unittest discover -s docker/portal/test` (79 test methods in 6 files at 2026-12-13: audit fixes, security, rotation, preview, publishing, claude; no Docker). `test_claude.py` alone covers OAuth, MCP protocol, tools and chat. Bad input to the portal's JSON endpoints returns 400. App keys rotate only when a user loses access, asynchronously, and the sweep retries (`rotate_pending`).
+- Tests: the full portal suite is `python -m unittest discover -s docker/portal/test` (96 test methods in 7 files at 2026-12-19: audit fixes, audit portal, security, rotation, preview, publishing, claude; no Docker; `test_preview` needs `npm ci && npm run build` in `frontend/`). `test/spoof_checks.sh <user>` checks header spoofing against a running tenants stack and exits 1 on any failure. `test_claude.py` alone covers OAuth, MCP protocol, tools and chat. Bad input to the portal's JSON endpoints returns 400. App keys rotate only when a user loses access, asynchronously, and the sweep retries (`rotate_pending`).
 
 ## Published apps (persistent queries for Community)
 
@@ -270,7 +277,7 @@ their ports; QuestDB needs a token, the portal needs Traefik's secret; per-tenan
 and the push gateway). A user disabled in the IdP only (not through `sso-user.sh disable`) keeps MCP access for up to
 `PORTAL_MCP_STALE_DAYS` (7) and apps up to `PORTAL_APPS_STALE_DAYS` (30) until the sweep notices; use `sso-user.sh disable`,
 which offboards at once. The IDE link carries the server key as `/ide/?psk=` (also in browser history; the patch has no
-header path): it is per server, rotated on restart, and the page sends `Referrer-Policy: no-referrer`.
+header path): it is per server, rotated on restart (a stopped server is recreated when it starts), kept out of the portal log, and the page sends `Referrer-Policy: no-referrer`.
 
 ## Tested (2026-10-17, stand-in images built from the same releases; not re-run on QuestDB 10.2.0 / Deephaven 43.1)
 

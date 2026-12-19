@@ -34,6 +34,7 @@ from auth import may_publish
 from config import mem_bytes
 from containers import clamp_to_host, container_body, traefik_labels, write_token
 from dockerapi import LABEL
+from httputil import load_json
 from tools import ToolError
 
 APP_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}[a-z0-9]$")
@@ -75,11 +76,8 @@ class Apps:
 
     # ---------------------------------------------------------------- state
     def _load(self):
-        try:
-            with open(self.path) as f:
-                return json.load(f)
-        except (OSError, ValueError):
-            return {}
+        d = load_json(self.path, {})
+        return d if isinstance(d, dict) else {}
 
     def _ensure_acl_file(self):
         """The generated grants file exists from the start (the first sweep fills it)."""
@@ -513,7 +511,7 @@ class Apps:
             u = self._owner(a)
             docker, cfg = self.app.docker, self.cfg
             cname = self.container(name)
-            docker.remove(cname)
+            docker.remove_managed(cname)
             mem, cpus = clamp_to_host(
                 docker, min(mem_bytes(cfg.app_mem), mem_bytes(u.mem)), min(cfg.app_cpus, u.cpus)
             )
@@ -574,7 +572,10 @@ class Apps:
 
     def delete(self, name):
         with self.lock:
-            self.app.docker.remove(self.container(name))
+            try:
+                self.app.docker.remove_managed(self.container(name))
+            except PermissionError as e:  # a foreign container of that name: leave it, drop the app
+                print(f"app {name}: {e}", flush=True)
             self.db.pop(name, None)
             shutil.rmtree(os.path.join(self.dir, name), ignore_errors=True)
             self._save()
@@ -744,6 +745,10 @@ class Apps:
                 with tarfile.open(fileobj=io.BytesIO(raw)) as tar:
                     m = tar.next()
                     rs = json.loads(tar.extractfile(m).read())
+                if not isinstance(rs, dict):  # the app's own code writes this file
+                    rs = {"ok": False, "error": "the app wrote a malformed status file"}
+                elif not isinstance(rs.get("fields", []), list):
+                    rs["fields"] = []
                 self._status_cache[name] = (key, rs)
             except (FileNotFoundError, ValueError, KeyError, AttributeError, tarfile.TarError):
                 rs = None

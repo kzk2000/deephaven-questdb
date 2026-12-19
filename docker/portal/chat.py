@@ -89,9 +89,13 @@ or the live view links the portal shows under your messages)."""
 
 
 class Budget:
+    _locks, _locks_lock = {}, threading.Lock()
+
     def __init__(self, path, daily):
         self.path, self.daily = path, daily
-        self.lock = threading.Lock()
+        # one lock per file, not per object: ChatService.budget() makes a new Budget for every call
+        with Budget._locks_lock:
+            self.lock = Budget._locks.setdefault(path, threading.Lock())
 
     def _load(self):
         try:
@@ -119,8 +123,10 @@ class Budget:
             d = self._load()
             d["tokens"] += n
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
-            with open(self.path, "w") as f:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as f:
                 json.dump(d, f)
+            os.replace(tmp, self.path)
 
     def left(self):
         return max(0, self.daily - self.used()) if self.daily else None

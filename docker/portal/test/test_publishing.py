@@ -74,7 +74,7 @@ class PublishingTest(unittest.TestCase):
     def test_failed_preview_deploy_is_not_stranded(self):
         real_delete = apps.Apps.delete.__get__(self.app.apps)
         self.app.apps.delete = Mock(side_effect=real_delete)
-        self.app.docker.remove = Mock()
+        self.app.docker.remove_managed = Mock()
         self.app.apps.deploy = Mock(side_effect=RuntimeError("docker down"))
         for _ in range(3):  # more attempts than the two-preview cap
             with self.assertRaises(RuntimeError):
