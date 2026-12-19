@@ -7,7 +7,7 @@ SHELL := /bin/bash
 # Deephaven IDE's file tree. The Deephaven image sets the same variable.
 export PYTHONDONTWRITEBYTECODE := 1
 
-.PHONY: help backup restore restore-drill build build_with_drop up down restart clean rebuild ps logs logs-dh logs-qdb logs-cf test pytest pytest-integration health urls format lock-cryptofeed lock-deephaven cold-up cold-down
+.PHONY: help backup restore restore-drill build build_with_drop up down restart clean rebuild ps logs logs-dh logs-qdb test pytest health urls format lock-deephaven cold-up cold-down
 
 help:
 	@echo "Deephaven-QuestDB Development Commands"
@@ -32,7 +32,6 @@ help:
 	@echo "  make logs      - Show all logs"
 	@echo "  make logs-dh   - Show Deephaven logs"
 	@echo "  make logs-qdb  - Show QuestDB logs"
-	@echo "  make logs-cf   - Show Cryptofeed logs"
 	@echo ""
 	@echo "Testing:"
 	@echo "  make test      - Verify all services are healthy"
@@ -41,8 +40,7 @@ help:
 	@echo "Development:"
 	@echo "  make format    - Format Python code with ruff"
 	@echo "  make pytest    - Run the Python unit tests (pinned tool versions)"
-	@echo "  make pytest-integration - Integration tests on a disposable QuestDB (QUESTDB_TEST_PORT)"
-	@echo "  make lock-cryptofeed / lock-deephaven - Regenerate pinned dependency sets"
+	@echo "  make lock-deephaven - Regenerate the pinned dependency set of the Deephaven image"
 
 # Build all images
 build:
@@ -51,7 +49,7 @@ build:
 # Build with drop tables (drops QuestDB tables before building)
 build_with_drop:
 	@echo "Dropping QuestDB tables..."
-	@# views over trades / orderbooks first (init_questdb_tables.py recreates them)
+	@# views over trades / orderbooks first (the ingest recreates them at its next start)
 	@for v in orderbooks_1s perps_trades_10s; do \
 		curl -s "http://localhost:9000/exec?query=DROP%20MATERIALIZED%20VIEW%20IF%20EXISTS%20$$v" >/dev/null 2>&1 || true; \
 	done
@@ -86,7 +84,7 @@ down:
 	python3 -B scripts/stack_down.py
 
 # Clean build and start (recommended for first setup)
-# `down -v` removes the compose named volumes (the cryptofeed spool: rows QuestDB has not yet
+# `down -v` removes the compose named volumes (the ingest spool: rows QuestDB has not yet
 # acknowledged) but not ./data/questdb, which is a bind mount. `make backup` first if in doubt.
 rebuild:
 	@echo "Stopping services..."
@@ -108,7 +106,7 @@ restart:
 	python3 -B scripts/stack_down.py
 	docker compose up -d
 
-# Clean everything: stop the stack and remove its compose volumes (`down -v`: the cryptofeed
+# Clean everything: stop the stack and remove its compose volumes (`down -v`: the ingest
 # spool, i.e. rows not yet acknowledged by QuestDB). ./data/questdb is a bind mount and stays;
 # `make restore` replaces it. Asks first; FORCE=1 skips the question.
 clean:
@@ -129,7 +127,7 @@ clean:
 # checkpoint held ~10 minutes (a slow compressing copy) grew data/questdb from 2 GB to 42 GB
 # under this stack's write load, and even the ~1 minute copy of 2 GB (measured) adds ~9 GB that
 # QuestDB purges again afterwards and tar partly picks up. For a lean backup stop the writers
-# first (docker compose stop cryptofeed). Result: backups/questdb-<timestamp>.tar of data/questdb (incl.
+# first. Result: backups/questdb-<timestamp>.tar of data/questdb (incl.
 # .checkpoint); compress it afterwards if wanted (gzip, zstd). QDB_URL and QDB_TOKEN (bearer, if
 # access control is on) override the defaults.
 QDB_URL ?= http://localhost:9000
@@ -196,10 +194,6 @@ logs-dh:
 logs-qdb:
 	docker compose logs --tail=100 -f questdb
 
-# Show Cryptofeed logs
-logs-cf:
-	docker compose logs --tail=100 -f cryptofeed
-
 # Test service health
 test:
 	@echo "Checking service health..."
@@ -221,25 +215,14 @@ test:
 # depend on what is latest today.
 PYTEST = uvx --with numpy==2.5.5 --with questdb==6.1.0 --with pyarrow==26.0.0 --with PyYAML==6.0.5 pytest@9.1.1
 pytest:
-	$(PYTEST) tests docker/cryptofeed/tests/unit -q
-
-# Integration + simulation tests create and drop test_* tables: they need a DISPOSABLE QuestDB, e.g.
-#   QUESTDB_TEST_PORT=39000 make pytest-integration   (docker/e2e/run.sh); on the live ports they refuse to run
-pytest-integration:
-	$(PYTEST) docker/cryptofeed/tests/integration docker/cryptofeed/tests/simulation -q
+	$(PYTEST) tests -q
 
 # Health check of the running stack (exit 1 + one line per problem). Includes the :9010 push probe.
 # Thresholds: scripts/health_check.py --help; `make health ARGS="--json --set lag_p99_ms=80"`.
 health:
 	uv run --no-project --with questdb==6.1.0 --with pyarrow==26.0.0 --with PyYAML==6.0.5 scripts/health_check.py --pubsub $(ARGS)
 
-# Regenerate the pinned dependency sets. Deliberate upgrades only: review the diff, rebuild, run tests.
-lock-cryptofeed:
-	docker run --rm -v "$(CURDIR)/docker/cryptofeed/requirements.txt:/r.txt:ro" python:3.13.18-bookworm \
-		sh -c "pip install -q -r /r.txt && pip freeze --exclude-editable" \
-		> docker/cryptofeed/constraints.txt.new && mv docker/cryptofeed/constraints.txt.new docker/cryptofeed/constraints.txt
-	@echo "Updated docker/cryptofeed/constraints.txt (re-add the header comment if you want it back)"
-
+# Regenerate the pinned dependency set. Deliberate upgrades only: review the diff, rebuild, run tests.
 lock-deephaven:
 	docker run --rm --entrypoint sh ghcr.io/deephaven/server-ui:43.1 -c \
 		"V=/opt/deephaven/venv/bin; \$$V/pip freeze | sort > /tmp/base && \$$V/pip install -q questdb PyYAML deephaven-plugin-tradingview-lightweight && \$$V/pip freeze | sort | comm -13 /tmp/base -" \
@@ -254,7 +237,7 @@ urls:
 	@echo ""
 	@echo "Database Connections:"
 	@echo "  QuestDB PostgreSQL:      localhost:8812 (user=admin, pass=quest)"
-	@echo "  QuestDB QWP (WebSocket): localhost:9000 (cryptofeed ingest)"
+	@echo "  QuestDB QWP (WebSocket): localhost:9000 (ingest)"
 	@echo "  QuestDB ILP (TCP):       localhost:9009 (exposed, unused)"
 
 # Format Python code with ruff (via uvx)
