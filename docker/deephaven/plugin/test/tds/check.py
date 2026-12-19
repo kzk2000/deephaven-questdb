@@ -2,7 +2,7 @@
 closed window (everything older than SAFE seconds), keys, duplicates, sums, notional_usd == size*price,
 and that the history prefix is in QuestDB's order. Run after the feed stopped:
   DH_PORT=19100 QDB_HTTP=http://localhost:19000 uv run --no-project --with pydeephaven --with pyarrow python check.py"""
-import csv, io, os, urllib.parse, urllib.request
+import csv, io, os, sys, urllib.parse, urllib.request
 from collections import Counter
 
 from pydeephaven import Session
@@ -49,4 +49,6 @@ print(f"sum(size) TDS={sum(r['size'] for r in dh):.6f} QuestDB={sum(float(r['siz
       f"sum(notional) TDS={sum(r['notional_usd'] for r in dh):.4f} QuestDB={sum(float(r['notional_usd']) for r in qd):.4f}")
 print(f"first {n_ordered} positions are in QuestDB's (timestamp, exchange, symbol, trade_id) order "
       f"(history prefix; later rows are in arrival order by design)")
-print("EXACT" if not only_dh and not only_q and not dups and not bad_notional and len(dh) == len(qd) else "MISMATCH")
+exact = not only_dh and not only_q and not dups and not bad_notional and len(dh) == len(qd)
+print("EXACT" if exact else "MISMATCH")
+sys.exit(0 if exact else 1)

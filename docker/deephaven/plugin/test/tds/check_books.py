@@ -24,3 +24,4 @@ t = [x for x in t if x[0] <= hi]; qr = [x for x in qr if lo <= x[0] <= hi]
 ct, cq = Counter(t), Counter(qr)
 print(f"TDS {len(t)} rows, QuestDB {len(qr)} rows in the closed window; only TDS={sum((ct-cq).values())} only QuestDB={sum((cq-ct).values())}")
 print("EXACT" if ct == cq else "MISMATCH")
+raise SystemExit(0 if ct == cq else 1)
