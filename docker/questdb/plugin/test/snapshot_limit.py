@@ -32,6 +32,13 @@ from _qdb import HTTP, PUBSUB  # noqa: F401
 from _qdb import sql as _sql
 
 CONTAINER = os.environ.get("QDB_CONTAINER")
+
+
+def docker_env():
+    cmd = ["docker", "inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", CONTAINER]
+    return subprocess.run(cmd, capture_output=True, text=True).stdout
+
+
 ROWS = int(sys.argv[1]) if len(sys.argv) > 1 else 3_000_000
 BIG, BY = "test_snap_big", "test_snap_by"
 PASS = FAIL = 0
@@ -46,9 +53,6 @@ def ok(cond, what):
     PASS += bool(cond)
     FAIL += not cond
     print(("PASS  " if cond else "FAIL  ") + what)
-
-
-
 
 
 def wait_applied(t):
@@ -135,24 +139,45 @@ big = Reader(f"SUBSCRIBE {BIG} SNAPSHOT ALL", hold=True)
 big.done.wait(300)
 t1 = time.time()
 gap = by.max_gap(t0 - 0.5, t1 + 0.5)
-print(f"snapshot reader: rows={big.rows} error={big.error!r} in {t1 - t0:.2f} s; bystander max gap {gap:.3f} s")
+print(
+    f"snapshot reader: rows={big.rows} error={big.error!r} in {t1 - t0:.2f} s; bystander max gap {gap:.3f} s"
+)
 if big.error is None:
-    ok(big.rows >= count and big.id_sum >= total, f"streamed exactly: {big.rows} rows, sum {big.id_sum}")
+    ok(
+        big.rows >= count and big.id_sum >= total,
+        f"streamed exactly: {big.rows} rows, sum {big.id_sum}",
+    )
 else:
     ok("subscriber too slow" in big.error, "failed fast with the limit message")
     ok(big.rows == 0, f"no partial rows delivered before the error ({big.rows})")
 ok(gap < 3.0, f"bystander max gap {gap:.3f} s < 3 s while the big snapshot ran")
 
-if CONTAINER:
+# the two checks below read INFO lines of the server log, which docker-compose.yml turns off
+env = docker_env() if CONTAINER else ""
+if "QDB_LOG_W_STDOUT_LEVEL=ERROR" in env:
+    print("SKIP  server log checks (the container logs errors only)")
+elif CONTAINER:
     time.sleep(8)  # hub idle 5 s + sweep, with the failed client still connected
     lines = log_lines()
-    subscribed = [x for x in lines if f"table={BIG}" in x and "pubsub subscribed" in x and "snapshotSeconds=9223372036854775807" in x]
+    subscribed = [
+        x
+        for x in lines
+        if f"table={BIG}" in x
+        and "pubsub subscribed" in x
+        and "snapshotSeconds=9223372036854775807" in x
+    ]
     aborted = [x for x in lines if "pubsub snapshot aborted" in x and f"table={BIG}" in x]
     closed = [x for x in lines if "pubsub hub closed (idle)" in x and f"table={BIG}" in x]
     if big.error is not None:
-        ok(not subscribed, f"failed subscriber never registered ({len(subscribed)} subscribed lines)")
+        ok(
+            not subscribed,
+            f"failed subscriber never registered ({len(subscribed)} subscribed lines)",
+        )
         ok(aborted, f"scan aborted at the limit ({aborted[-1:] or 'no line'})")
-        ok(closed, "hub of the big table closed idle with the dead client still connected (no leak)")
+        ok(
+            closed,
+            "hub of the big table closed idle with the dead client still connected (no leak)",
+        )
     else:
         ok(subscribed, "streaming subscriber registered")
 big.stop = True
