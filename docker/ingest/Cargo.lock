@@ -699,6 +699,7 @@ dependencies = [
  "log",
  "questdb-rs",
  "rustls",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-rustls",
