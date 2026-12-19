@@ -298,15 +298,14 @@ impl Ctx for Core {
         sig_figs: u8,
         bids: &[Pair],
         asks: &[Pair],
-        receipt: Nanos,
+        stamp: Stamp,
     ) {
-        if let Some(slot) = self.slot(instrument) {
-            let stamp = Stamp {
-                exchange: None,
-                receipt,
-            };
-            slot.pipe.aggregated(sig_figs, bids, asks, stamp);
+        let Self { slots, rows, .. } = self;
+        if let Some(Some(slot)) = slots.get_mut(instrument.index()) {
+            slot.pipe.aggregated(sig_figs, bids, asks, stamp, rows);
         }
+        // a waiting liquidity row may have completed
+        self.after(instrument, false, stamp.receipt);
     }
 
     fn unparsable(&mut self, instrument: InstrumentId) {
