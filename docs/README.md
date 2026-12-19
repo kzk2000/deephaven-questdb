@@ -1,27 +1,23 @@
 # Documentation
 
-Start with the [project README](../README.md) for installation and the shared
-notebooks. [Current stack](CURRENT_STATUS.md) describes the implemented
-architecture, data model, operating modes, persistence and validation limits.
+Start with the [project README](../README.md) (install, first run, notebooks), then
+[architecture](architecture.md) (services, data model, modes, persistence).
 
 | Topic | Guide |
 |---|---|
-| Current services and local review deployment | [Architecture and operations](CURRENT_STATUS.md) |
-| Planned and in-flight work | [Roadmap](ROADMAP.md) |
-| Compose limits, Makefile, backup / restore, CI, health check, upgrade runbook | [Operations](operations.md) |
-| Every measured number, with its date | [Performance](performance.md) |
-| Notebooks, Python libraries, dashboards, Java TDS in notebooks | [Notebooks](notebooks.md) |
+| Services, tables, timestamps, base / tenant modes, persistence | [Architecture](architecture.md) |
+| Compose settings, Makefile, backup / restore, CI, health check, upgrade runbook | [Operations](operations.md) |
+| Notebooks, Python libraries, dashboards, which read path to use | [Notebooks](notebooks.md) |
+| Order-book arrays, retention, period views | [Orderbooks](orderbooks.md) |
 | Perps, liquidity metrics, top of book, venue quirks | [Perps](perps.md) |
-| Venues, symbols, workers, conflation, synthetic feeds | [Ingestion](../docker/cryptofeed/INGEST.md) |
-| SSO, users, ACL configuration, apps, Claude/MCP | [Portal](../docker/portal/README.md) |
-| Applied-WAL push protocol and access control | [QuestDB plugin](../docker/questdb/plugin/README.md) |
-| Java push into Deephaven | [Deephaven plugin](../docker/deephaven/plugin/README.md) |
-| Partition conversion and retention stages | [Storage policies](../docker/questdb/STORAGE_POLICY.md) |
-| Object-store tier, recovery and node coordination | [Cold storage](../docker/questdb/COLD_STORAGE.md) |
-| Order-book arrays and retention | [Orderbooks](orderbooks.md) |
-| Runnable shared scripts, helpers and examples | [Notebook directory guide](../data/deephaven/notebooks/README.txt) |
-| Test suite index, commands, layout and troubleshooting | [Tests index](../docker/cryptofeed/tests/README.md) |
-
-Use the appropriate Compose project's `ps` and `logs` for current health. The
-[history](history/README.md) directory lists retired reports and code (with the commits to `git show`);
-their versions, paths and performance figures may no longer apply.
+| Ingest: feeds, workers, the shared writer, delivery guarantees, environment | [Ingestion](../docker/cryptofeed/INGEST.md) |
+| Push protocol (`SUBSCRIBE`, `HISTOGRAM`, `PROGRESS`), access control | [QuestDB plugin](../docker/questdb/plugin/README.md) |
+| Push tables and the Java TableDataService in Deephaven | [Deephaven plugin](../docker/deephaven/plugin/README.md) |
+| Parquet conversion of old partitions | [Storage policies](../docker/questdb/STORAGE_POLICY.md) |
+| Object-store tier, recovery, node coordination | [Cold storage](../docker/questdb/COLD_STORAGE.md) |
+| SSO, users, grants, published apps, Claude / MCP | [Portal](../docker/portal/README.md) |
+| Unit, integration and simulation tests | [Tests](../docker/cryptofeed/tests/README.md) |
+| Disposable end-to-end stack | [docker/e2e](../docker/e2e/README.md) |
+| Every measured number, with its date | [Performance](performance.md) |
+| Open work and known gaps | [Roadmap](ROADMAP.md) |
+| Retired code and reports, with the commits that hold them | [History](history/README.md) |

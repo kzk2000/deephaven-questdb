@@ -16,8 +16,6 @@ are deliberately not subscribed) and Bybit. They share the spot `trades` / `orde
   `notional_usd`, so `SUM(notional_usd)` is valid across every row. Inverse size = USD notional / price.
 - Venues differ: Deribit inverse is USD, OKX is contracts (`ctVal` read from its instrument list), Bybit inverse
   is USD, Binance USDT-M is base coin.
-- Backfilling the contract columns after adding them to an old `trades` table (one time):
-  `UPDATE trades SET size_native = size, size_unit = 'BASE', contract_size = 1.0, contract_type = 'spot', notional_usd = price * size WHERE contract_size IS NULL`.
 - **Hyperliquid** is stored as `BTC-USDC-PERP` / `ETH-USDC-PERP` / `SOL-USDC-PERP`. cryptofeed names them
   `-USD-PERP`, which elsewhere means inverse; `Venue.aliases` maps the stored symbol, and its size spec is base
   coin, not inferred from the suffix.
@@ -44,18 +42,15 @@ WebSocket hosts are reachable.
 
 ## Liquidity metrics (`perps_liquidity`, view `perps_liquidity_1m`)
 
-One row per instrument per ~1 s, TTL 3 days, computed at ingest from the *whole* in-memory book
+One row per instrument per ~1 s, computed at ingest from the *whole* in-memory book
 (`liquidity.compute_liquidity`), because the stored `orderbooks` top-20 reach only 0.4-4.7 bps from mid
 (`perps_feeds.liquidity_callback` -> `writer.write_liquidity`, routed through the writer channel).
 
-- Timestamps: `timestamp` = the shared writer's stamp (it used to be the venue's book time: as-of joins against
-  trades then looked ahead by the exchange -> receipt delay, 14 ms Coinbase to 219 ms Deribit / 401 ms
-  Hyperliquid p50, and write amp p99 was 31,488); `receipt_timestamp` = receipt of the newest book update the row
-  was computed from (Hyperliquid: raw or `nSigFigs` aggregated book, whichever is newer,
-  `DeepBooks.extend_with_receipt`: books and receipt under one lock); `exchange_timestamp` = venue time. Deploy
-  note: `timestamp` changed meaning at the deploy of the shared writer (venue time before, writer stamp after),
-  so never compare `timestamp` across that boundary; use `exchange_timestamp` / `receipt_timestamp`. The columns
-  are added by init and are NULL on older rows.
+- Timestamps: `timestamp` = the shared writer's stamp; `receipt_timestamp` = receipt of the newest book update the
+  row was computed from (Hyperliquid: raw or `nSigFigs` aggregated book, whichever is newer);
+  `exchange_timestamp` = venue time. `timestamp` was the venue's book time before the shared writer (2026-12:
+  [why it changed](performance.md#write-amplification-why-one-writer-hour-partitions-and-period-views)), so never
+  compare it across that deploy; use `exchange_timestamp` / `receipt_timestamp`, which are NULL on older rows.
 - Columns: mid, best_bid/ask, spread_bps, bid/ask_levels, `bid_reach_bps` / `ask_reach_bps` (coverage),
   `bid_usd_{1,2,3,5,10,25,50,100}bp` / `ask_usd_...` (USD resting within N bps of mid, cumulative),
   `buy/sell_slip_bps_{10k,50k,100k,250k,500k,1m,5m}` (market order walk vs mid; NULL = the published book cannot
@@ -69,17 +64,17 @@ One row per instrument per ~1 s, TTL 3 days, computed at ingest from the *whole*
   bounds). `bid/ask_reach_bps` deliberately stays the exact raw-book reach (~2.4 bps BTC / ~7.8 bps ETH), and
   every wider bucket shows as a lower bound.
 - The cryptofeed numpy values must be plain Python floats before they reach the SDK (it rejects `numpy.float64`).
-- Dedup `(timestamp, exchange, symbol, receipt_timestamp)`.
 
 ## Top of book (`bbo`)
 
-One table for every 1-level quote: Hyperliquid perps (perps process, `write_bbo`) and the spot Coinbase / Kraken
-tickers (ingest `bbo` channel, `QuestDBWriter.write_bbo`; the former `quotes` table and
-`quotes_1s` view were dropped).
+One table for every 1-level quote: Hyperliquid perps (perps process) and the spot Coinbase / Kraken tickers
+(the `bbo` channel of `feeds.yaml`); both go through `QuestDBWriter.write_bbo`.
 
-- Columns: timestamp, exchange, symbol, bid, bid_size, ask, ask_size, exchange_timestamp, receipt_timestamp;
-  PARTITION BY HOUR, WAL, TTL 1 DAY (`QUESTDB_BBO_TTL`); DEDUP `(timestamp, exchange, symbol, receipt_timestamp)`.
-- `Venue.bbo_interval` is 0.1 s: a trailing write keeps the latest update of each window.
+- Columns: timestamp, exchange, symbol, bid, bid_size, ask, ask_size, exchange_timestamp, receipt_timestamp
+  (partitioning, TTL, DEDUP: [data model](architecture.md#data-model)).
+- Hyperliquid's l2Book channel pushes only a few snapshots a minute, so its top of book is written from the `bbo`
+  channel at most every 0.1 s per symbol (`Venue.bbo_interval`): a trailing write keeps the latest update of each
+  window. Spot quotes are written on every change (`bbo.conflate_ms: 0`); unchanged quotes are skipped.
 - Subscribe with `symbols=` (the crossarb dashboard filters to its perp symbols, `crossarb_lib.bbo_symbols`).
 - `orderbooks` holds only the full books (20 levels). Consumers wanting Hyperliquid's freshest top of book read
   both (the crossarb dashboard merges the two push subscriptions, newest `receipt_timestamp` per venue wins, so
@@ -89,4 +84,4 @@ tickers (ingest `bbo` channel, `QuestDBWriter.write_bbo`; the former `quotes` ta
 
 `perps_trades_10s` (closed 10 s buckets; the dashboard's windows UNION the newest three 10 s buckets from
 `trades`) and `perps_liquidity_1m`; compute belongs in these QuestDB views, read by `qdb_feed.feed_query`
-([notebooks.md](notebooks.md)). `spot_trades_10s` was dropped (the dashboard reads spot from raw `trades`).
+([notebooks.md](notebooks.md)). The dashboard reads spot prices from raw `trades`.

@@ -58,7 +58,7 @@ DEFAULTS = {
     "write_amp_min_samples": 500,
     "disk_free_pct": 10,
     "disk_free_gb": 20,
-    "data_gb": 10,  # a held CHECKPOINT grew 2 GB to 42 GB (CLAUDE.md)
+    "data_gb": 10,  # a held CHECKPOINT grew 2 GB to 42 GB (docs/performance.md)
     "pubsub_timeout_s": 8,
 }
 # the shared writer stamps trades, orderbooks, bbo and perps_liquidity from one clock (commits
