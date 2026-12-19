@@ -59,3 +59,7 @@ harness = false
 [[bench]]
 name = "venue_bitstamp"
 harness = false
+
+[[bench]]
+name = "venue_okx"
+harness = false

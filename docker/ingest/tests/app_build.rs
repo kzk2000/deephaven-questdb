@@ -109,8 +109,63 @@ fn the_shipped_configuration_is_accepted_by_every_adapter() {
     )
     .expect("shipped config");
     plan.exchanges.retain(|e| registry.get(&e.name).is_some());
-    let built = build(&plan, &registry, &mut |_, _| Err("offline".into())).expect("build");
+    // the instrument lists of the venues that need one: the committed excerpt of the response, if any
+    let mut lists = |ex: &ingest::config::ExchangePlan,
+                     adapter: &'static dyn ingest::venues::Adapter| {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(ex.name.to_lowercase())
+            .join("instruments.json");
+        let body =
+            std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+        Ok(adapter.contract_sizes(&body)?.into_iter().collect())
+    };
+    let built = build(&plan, &registry, &mut lists).expect("build");
     assert!(built.connections.len() >= registry.exchanges().count());
+    let okx: Vec<_> = built
+        .connections
+        .iter()
+        .filter(|c| c.connection.exchange == "OKX")
+        .collect();
+    assert_eq!(okx.len(), 1);
+    let members: Vec<_> = okx[0]
+        .connection
+        .members
+        .iter()
+        .map(|m| (m.symbol.as_str(), m.native.as_str()))
+        .collect();
+    assert_eq!(
+        members,
+        [
+            ("BTC-USD-PERP", "BTC-USD-SWAP"),
+            ("BTC-USDT-PERP", "BTC-USDT-SWAP"),
+            ("ETH-USD-PERP", "ETH-USD-SWAP"),
+            ("ETH-USDT-PERP", "ETH-USDT-SWAP"),
+            ("SOL-USDT-PERP", "SOL-USDT-SWAP"),
+        ]
+    );
+    let sizes: Vec<_> = okx[0]
+        .connection
+        .members
+        .iter()
+        .map(|m| {
+            okx[0]
+                .connection
+                .instruments
+                .get(m.id)
+                .map(|i| i.contract_size)
+        })
+        .collect();
+    assert_eq!(
+        sizes,
+        [100.0, 0.01, 10.0, 0.1, 1.0].map(Some),
+        "ctVal * ctMult of the committed instrument list"
+    );
+    assert!(
+        built.disabled.iter().all(|d| d.exchange != "OKX"),
+        "{:?}",
+        built.disabled
+    );
     let kraken = built
         .connections
         .iter()
