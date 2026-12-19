@@ -30,6 +30,7 @@
 //!    events (see `tests/venue_contract.rs` for a complete dummy venue).
 
 pub mod bitstamp;
+pub mod bybit;
 pub mod coinbase;
 pub mod iso;
 pub mod kraken;
@@ -315,6 +316,7 @@ impl Registry {
     pub fn builtin() -> Self {
         Self::new()
             .with(&bitstamp::BITSTAMP)
+            .with(&bybit::BYBIT)
             .with(&coinbase::Coinbase)
             .with(&kraken::KRAKEN)
     }
