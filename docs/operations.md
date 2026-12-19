@@ -162,7 +162,7 @@ problem.
 Facts of the 2026-12-05 upgrade (QuestDB 10.2.0 / Deephaven 43.1: image contents, tested APIs): see
 [CURRENT_STATUS.md](CURRENT_STATUS.md) and the Dockerfiles; the Deephaven 43.1 image has Java 25, Python 3.14.4
 (numpy 2.5, pandas 3.1, pyarrow 26), deephaven-plugin-ui 0.44.1, plotly-express 0.22.0, web-client-ui v1.34.2.
-`docker/deephaven/Dockerfile` pip-installs questdb and `deephaven-plugin-tradingview-lightweight==0.0.1` (alpha);
+`docker/deephaven/Dockerfile` pip-installs questdb and `deephaven-plugin-tradingview-lightweight==0.1.0` (alpha);
 exact versions in `docker/deephaven/constraints.txt` (ConnectorX, SQLAlchemy and psycopg2 are gone with the
 Postgres path). `docker/cryptofeed/Dockerfile` is python:3.13 (cryptofeed 3.x needs it) and overwrites cryptofeed's
 `exchanges/coinbase.py` with `src/coinbase.py`, the no-auth hack: it keeps the public Coinbase Exchange feed

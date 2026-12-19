@@ -22,7 +22,7 @@ cryptofeed = [
 deephaven = [
     "questdb==6.1.0",
     "pyarrow",
-    "deephaven-plugin-tradingview-lightweight==0.0.1",
+    "deephaven-plugin-tradingview-lightweight==0.1.0",
 ]
 
 [build-system]
