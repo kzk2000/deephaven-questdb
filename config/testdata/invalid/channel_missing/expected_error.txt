@@ -1,0 +1,1 @@
+feeds.yaml: venues[0].bbo: BITSTAMP has no bbo channel

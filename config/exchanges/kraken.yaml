@@ -1,0 +1,23 @@
+# Kraken spot, WebSocket v2 public.
+exchange: KRAKEN
+display_name: Kraken
+color: "#8a8f98"
+docs: https://docs.kraken.com/api/docs/websocket-v2/book
+channels: [trades, bbo, books]
+connection:
+  endpoints:
+    public: wss://ws.kraken.com/v2  # docs: ws.kraken.com/v2 (book page)
+  # UNCONFIRMED: no symbols-per-subscribe, rate or connection limit on the book page; 100 is our choice.
+  max_symbols_per_connection: 100
+  # UNCONFIRMED: heartbeat / ping rules are not on the book page. Observed: the server sends
+  # `heartbeat` channel frames while idle (fixtures/kraken).
+  silence_timeout_s: 15           # our choice
+symbols:
+  - {match: "{base}-{quote}", native: "{base}/{quote}", quote: USD, contract: spot, unit: BASE}
+books:
+  levels: 1000
+  depths: [10, 25, 100, 500, 1000]   # docs: the book channel accepts exactly these depths
+  whole_book: false
+  note: "Kraken book depths: 10, 25, 100, 500 or 1000 levels per side."
+health: {}
+fees_bps: {retail: 4.0, pro: 2.0}

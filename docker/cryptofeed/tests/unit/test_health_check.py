@@ -7,6 +7,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[4] / "scripts"))
 
 import health_check as hc  # noqa: E402
 
+REPO_CONFIG = Path(__file__).resolve().parents[4] / "config"
+CONFIG = hc.load_config(REPO_CONFIG)
 NOW = 1_000_000.0
 GB = 1_000_000_000
 
@@ -153,18 +155,28 @@ def test_thresholds_configurable():
         counters=[{"worker": "w", "rejections": 0, "discarded": 0, "lag_p99_ms": 3.0, "last": NOW}]
     )
     assert any("loop lag" in x for x in hc.evaluate(s, hc.build_config({"lag_p99_ms": "1"}), AGES))
-    ages = hc.expected_ages([], ["HYPERLIQUID"], {"age.bbo.HYPERLIQUID": "5"})
+    ages = hc.expected_ages(CONFIG, {"age.bbo.HYPERLIQUID": "5"})
     assert ages[("bbo", "HYPERLIQUID")] == 5.0
 
 
-def test_feeds_yaml_parsed():
-    text = (hc.FEEDS_YAML).read_text()
-    feeds = {f["exchange"]: f for f in hc.parse_feeds(text)}
-    assert feeds["COINBASE"]["bbo"] and feeds["COINBASE"]["books"]
-    assert feeds["BITSTAMP"]["trades"] and not feeds["BITSTAMP"]["bbo"]
-    ages = hc.expected_ages(list(feeds.values()), hc.PERPS_VENUES)
+def test_expected_freshness_comes_from_the_config():
+    ages = hc.expected_ages(CONFIG)
     assert ("bbo", "KRAKEN") in ages and ("bbo", "BITSTAMP") not in ages
     assert ("orderbooks", "OKX") in ages and ages[("orderbooks", "HYPERLIQUID")] == 90
+    # the limits health_check has always used
+    assert ages[("trades", "COINBASE")] == 120 and ages[("orderbooks", "KRAKEN")] == 30
+    assert ages[("trades", "DERIBIT")] == 60 and ages[("perps_liquidity", "HYPERLIQUID")] == 90
+    assert ages[("bbo", "HYPERLIQUID")] == 30 and ("bbo", "DERIBIT") not in ages
+
+
+def test_removing_a_venue_from_the_config_stops_monitoring_it():
+    ages = hc.expected_ages(
+        hc.load_config(
+            REPO_CONFIG / "testdata" / "valid" / "fewer_exchanges", REPO_CONFIG / "exchanges"
+        )
+    )
+    assert {v for _, v in ages}.isdisjoint({"KRAKEN", "OKX"})
+    assert ("trades", "COINBASE") in ages
 
 
 def test_parse_ts_nanoseconds():
@@ -173,13 +185,12 @@ def test_parse_ts_nanoseconds():
 
 
 def test_orderbooks_switch_drops_orderbooks_freshness():
-    feeds = [{"exchange": "kraken", "trades": True, "bbo": False, "books": True}]
-    on = hc.expected_ages(feeds, ["DERIBIT"])
-    off = hc.expected_ages(feeds, ["DERIBIT"], orderbooks=False)
+    on = hc.expected_ages(CONFIG)
+    off = hc.expected_ages(CONFIG, orderbooks=False)
     assert ("orderbooks", "KRAKEN") in on and ("orderbooks", "DERIBIT") in on
     assert not [k for k in off if k[0] == "orderbooks"]
     assert ("trades", "KRAKEN") in off and ("perps_liquidity", "DERIBIT") in off
-    forced = hc.expected_ages(feeds, [], {"age.orderbooks.KRAKEN": "5"}, orderbooks=False)
+    forced = hc.expected_ages(CONFIG, {"age.orderbooks.KRAKEN": "5"}, orderbooks=False)
     assert forced[("orderbooks", "KRAKEN")] == 5.0
 
 

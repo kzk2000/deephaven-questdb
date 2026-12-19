@@ -1,0 +1,25 @@
+# Coinbase Exchange, public market data (no authentication).
+# Keys are the same in every exchanges/*.yaml; unknown keys are errors. Values marked UNCONFIRMED
+# were not found in the official documentation and must be checked before they are relied on.
+exchange: COINBASEX                # stored name = the key in feeds.yaml; file name = lower case
+display_name: Coinbase
+color: "#8a8f98"                  # spot exchanges share the grey of the spot reference line
+docs: https://docs.cdp.coinbase.com/exchange/websocket-feed/overview
+channels: [trades, bbo, books]
+connection:
+  endpoints:
+    public: wss://ws-feed.exchange.coinbase.com   # docs: .../websocket-feed/overview
+  # UNCONFIRMED: no per-connection product limit is documented; 100 is our choice.
+  max_symbols_per_connection: 100
+  # UNCONFIRMED: no message rate limit is documented on the overview or channels page.
+  # Docs: the connection is dropped when no `subscribe` arrives within 5 s of connecting.
+  # No client ping is defined; the `heartbeat` channel (subscribed) sends one per second per
+  # product (observed 2026-12-19, fixtures/coinbase), so 15 s of silence means a dead socket.
+  silence_timeout_s: 15           # our choice
+symbols:                          # stored name -> native name, first match wins
+  - {match: "{base}-{quote}", native: "{base}-{quote}", quote: USD, contract: spot, unit: BASE}
+books:
+  whole_book: true                # level2_batch carries the entire book (docs: .../websocket-feed/channels)
+  note: "Coinbase publishes its whole book (level2_batch, 50 ms batches)."
+health: {}
+fees_bps: {retail: 5.0, pro: 2.0}  # presets of the arbitrage dashboard (taker), not a documented fact

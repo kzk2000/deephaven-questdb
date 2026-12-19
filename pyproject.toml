@@ -21,6 +21,7 @@ cryptofeed = [
 # keep in sync with docker/deephaven/Dockerfile (pyarrow etc. come with the Deephaven base image)
 deephaven = [
     "questdb==6.1.0",
+    "PyYAML==6.0.5",
     "pyarrow",
     "deephaven-plugin-tradingview-lightweight==0.1.0",
 ]
@@ -52,6 +53,10 @@ line-ending = "auto"
 select = ["E", "F", "I"]  # pycodestyle errors, Pyflakes, isort
 # E501: the formatter does not wrap long strings/docstrings, so line length is left to ruff format
 ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+# the repo's config/ folder (YAML) must not turn docker/portal's `import config` first-party
+known-third-party = ["config"]
 
 [tool.ruff.lint.per-file-ignores]
 # Tests put docker/cryptofeed/src on sys.path before importing the writer

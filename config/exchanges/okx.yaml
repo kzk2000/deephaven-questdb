@@ -1,0 +1,31 @@
+# OKX v5 public WebSocket.
+exchange: OKX
+display_name: OKX
+color: "#c084fc"
+color_alt: "#e9d5ff"
+docs: https://www.okx.com/docs-v5/en/#overview-websocket-overview
+channels: [trades, books, liquidity]
+connection:
+  endpoints:
+    public: wss://ws.okx.com/ws/v5/public   # docs: overview-websocket-overview (demo: wss://wspap.okx.com/ws/v5/public)
+  # Docs: no count limit on subscriptions per connection, the total length of the channel args
+  # may not exceed 64 KB; 3 channels per symbol at ~70 bytes each. 100 is our choice.
+  max_symbols_per_connection: 100
+  # Docs: 3 new connections per second per IP; 30 connections per channel per sub-account.
+  subscribes_per_hour: 480        # docs: subscribe / unsubscribe / login requests per connection per hour
+  ping_interval_s: 20             # docs: send the text `ping` when nothing arrived for N < 30 s; reply is `pong`
+  silence_timeout_s: 30           # docs: the server drops a connection with no data for 30 s
+instruments:
+  # contract sizes (ctVal, ctType) are read from here at start; the size of a rule below is
+  # `from_instruments`. UNCONFIRMED here: URL from the REST docs, not in the fetched text.
+  url: https://www.okx.com/api/v5/public/instruments?instType=SWAP
+symbols:
+  - {match: "{base}-{quote}-PERP", native: "{base}-{quote}-SWAP", quote: USD, contract: inverse, unit: CONTRACTS, contract_size: from_instruments}
+  - {match: "{base}-{quote}-PERP", native: "{base}-{quote}-SWAP", quote: USDT, contract: linear, unit: CONTRACTS, contract_size: from_instruments}
+books:
+  levels: 400                     # UNCONFIRMED in the docs text we could read (books channel = 400 levels per side)
+  whole_book: false
+  note: "OKX's public feed is capped at 400 levels per side."
+health:
+  max_age_s: {trades: 60}
+fees_bps: {retail: 5.0, pro: 2.0}

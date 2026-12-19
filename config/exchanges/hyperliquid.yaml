@@ -1,0 +1,29 @@
+# Hyperliquid perpetuals, public WebSocket. Stored as *-USDC-PERP (USDC margined, linear);
+# other venues use `-USD-PERP` for inverse contracts, so the stored name differs on purpose.
+exchange: HYPERLIQUID
+display_name: Hyperliquid
+color: "#34d399"
+color_alt: "#34d399"
+docs: https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions
+channels: [trades, bbo, books, liquidity]
+connection:
+  endpoints:
+    public: wss://api.hyperliquid.xyz/ws
+  # Docs (.../api/rate-limits-and-user-limits), per IP: 10 connections, 1000 subscriptions, 2000
+  # messages per minute. 5 subscriptions per symbol (trades, bbo, l2Book + 2 aggregated l2Book).
+  max_symbols_per_connection: 100   # our choice
+  messages_per_minute: 2000
+  ping_interval_s: 30             # UNCONFIRMED interval: {"method":"ping"}, reply channel `pong` (fixtures/hyperliquid)
+  silence_timeout_s: 60           # our choice
+symbols:
+  - {match: "{base}-{quote}-PERP", native: "{base}", quote: USDC, contract: linear, unit: BASE}
+books:
+  levels: 20
+  whole_book: false
+  aggregated_sig_figs: [4, 3]     # extra l2Book subscriptions with nSigFigs; reach ~25 / ~250 bps beyond the raw book
+  note: "Hyperliquid's own book is 20 levels per side; the farther depth comes from price-aggregated books and is a lower bound."
+dashboard:
+  stale_after_s: 30               # l2Book pushes only every few seconds
+health:
+  max_age_s: {trades: 60, orderbooks: 90, perps_liquidity: 90}
+fees_bps: {retail: 4.5, pro: 2.5}
