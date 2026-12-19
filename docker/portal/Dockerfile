@@ -21,7 +21,6 @@ RUN git apply /patch/publish.patch && npm run build:necessary \
 
 FROM python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 ARG PYDEEPHAVEN_VERSION=43.1.0
-# (pydeephaven up to 42.7 needed bitstring==4.3.1; 43.x no longer depends on it.)
 RUN pip install --no-cache-dir "pydeephaven==${PYDEEPHAVEN_VERSION}"
 COPY *.py /app/
 COPY --from=frontend /frontend/dist /app/frontend/dist

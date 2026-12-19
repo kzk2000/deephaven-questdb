@@ -55,6 +55,6 @@ backup() {  # CHECKPOINT backup of the e2e data dir, then scripts/restore_drill.
 }
 resilience() { run resilience bash docker/e2e/resilience.sh; }  # kill cryptofeed / books writer / restart questdb: counts, no duplicate trades
 switch() { run switch bash docker/e2e/switch.sh; }              # INGEST_ORDERBOOKS=0 then back to 1, end to end
-speed() { run speed bash docker/e2e/crossarb_speed.sh; }       # see PLAN.md section "crossarb speed"
+speed() { run speed bash docker/e2e/crossarb_speed.sh; }       # see README.md "Crossarb speed"
 all() { prepare; build; up; plugin; notebooks; exact; health; backup; resilience; switch; speed; down; }
 for s in "$@"; do "$s"; done
