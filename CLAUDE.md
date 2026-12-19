@@ -47,7 +47,11 @@ window functions. `ingest_stats` is the only DAY table. Per-table notes: [docs/o
 
 - `Makefile` (no `start`: `make build && make up`, or `make rebuild`), `scripts/health_check.py` (`make health`),
   backup / restore, CI, upgrade runbook: [docs/operations.md](docs/operations.md).
-- `docker/cryptofeed/`: `feeds.yaml` -> `src/ingest/supervisor.py` (init tables, plan, restart children) ->
+- `config/`: `feeds.yaml` (what is ingested) and `exchanges/<name>.yaml` (how each exchange works: limits, symbol
+  rules, names, colours, fees), mounted read-only at `/config`; read by `data/deephaven/notebooks/lib/feeds_config.py`
+  (notebooks, dashboards, `scripts/health_check.py`), invalid / valid examples in `config/testdata/`. Add a ticker or
+  exchange there, never in code (README "Configuration").
+- `docker/cryptofeed/`: `feeds.yaml` (the Python ingest's own copy until it is removed) -> `src/ingest/supervisor.py` (init tables, plan, restart children) ->
   `worker.py` (uvloop shards) + `shared_writer.py` / `writer_channel.py` (the one writer) + `handlers.py`,
   `stats.py`; `src/questdb_writer.py` (`QuestDBWriter`, questdb SDK pinned 6.1.0); `src/perps*.py`,
   `liquidity.py`; `src/coinbase.py` overwrites cryptofeed's (no-auth hack, guarded by the 3.0.1 pin). Protocol, acks,

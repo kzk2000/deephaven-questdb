@@ -384,7 +384,7 @@ def main(argv=None):
         "--set",
         action="append",
         metavar="KEY=VALUE",
-        help="threshold, e.g. lag_p99_ms=80, wal_lag_txn=500, age.bbo.KRAKEN=10",
+        help="threshold, e.g. lag_p99_ms=80, wal_lag_txn=500, age.bbo.<VENUE>=10",
     )
     ap.add_argument(
         "--config",

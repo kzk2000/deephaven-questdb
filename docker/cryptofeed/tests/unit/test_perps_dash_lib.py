@@ -259,3 +259,45 @@ def test_fmt_reach_and_signed_color():
     assert lib.signed_color(1.0, 0.0, "up", "down", "muted") == "up"
     assert lib.signed_color(-1.0, 0.0, "up", "down", "muted") == "down"
     assert lib.signed_color(0.05, 0.1, "up", "down", "muted") is None
+
+
+# --- the config drives the venue registry -------------------------------------------------------
+
+import feeds_config  # noqa: E402
+
+_CONFIG = Path(__file__).resolve().parents[4] / "config"
+
+
+def _cfg(case):
+    return feeds_config.load(_CONFIG / "testdata" / "valid" / case, _CONFIG / "exchanges")
+
+
+def test_registry_of_the_shipped_config():
+    assert lib.assets() == ("BTC", "ETH")  # SOL is tagged for crossarb only
+    assert [v.exchange for v in lib.venues()] == [
+        "DERIBIT",
+        "OKX",
+        "BINANCE_FUTURES",
+        "BYBIT",
+        "HYPERLIQUID",
+    ]
+    rows = lib.instrument_rows()
+    assert len(rows) == 18 and {r["Asset"] for r in rows} == {"BTC", "ETH"}
+    bybit_usdc = next(
+        r for r in rows if r["symbol"] == "BTC-USDC-PERP" and r["exchange"] == "BYBIT"
+    )
+    assert bybit_usdc["Alt"] and bybit_usdc["Series"] == "Bybit USDC"
+    assert not next(r for r in rows if r["symbol"] == "BTC-USDT-PERP")["Alt"]
+    assert lib.spot_reference_exchanges() == ("COINBASE", "BITSTAMP", "KRAKEN")
+    assert lib.venue_colors()["Deribit"] == ("#4f9cf9", "#4f9cf9")
+
+
+def test_a_new_ticker_shows_up_and_a_removed_exchange_disappears():
+    extra = _cfg("extra_ticker")
+    assert "DOGE" in lib.assets(extra)
+    assert {r["symbol"] for r in lib.instrument_rows(extra) if r["Asset"] == "DOGE"} == {
+        "DOGE-USDT-PERP"
+    }
+    fewer = _cfg("fewer_exchanges")
+    assert "OKX" not in {v.exchange for v in lib.venues(fewer)}
+    assert lib.spot_reference_exchanges(fewer) == ("COINBASE", "BITSTAMP")

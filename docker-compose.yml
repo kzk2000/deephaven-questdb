@@ -30,6 +30,7 @@ services:
     volumes:
       - ./data/deephaven:/data/storage
       - ./docker/deephaven/app.d:/app.d:ro  # Application Mode: starts the crossarb dashboard
+      - ./config:/config:ro  # tickers and exchange facts for notebooks (lib/feeds_config.py)
     depends_on:
       questdb:
         condition: service_healthy

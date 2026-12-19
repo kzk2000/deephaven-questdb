@@ -245,12 +245,14 @@ def walk_book(px, sz, notional_usd: float, mid: float, is_bid: bool):
 # =============================================================================
 
 
-PRICE_DECIMALS = {"BTC": 1}  # display precision by base coin; the default suits the others
+DEFAULT_PRICE_DECIMALS_BY_ASSET = {
+    "BTC": 1
+}  # display precision by base coin; the default suits the others
 DEFAULT_PRICE_DECIMALS = 2
 
 
 def price_decimals(asset: str) -> int:
-    return PRICE_DECIMALS.get(asset, DEFAULT_PRICE_DECIMALS)
+    return DEFAULT_PRICE_DECIMALS_BY_ASSET.get(asset, DEFAULT_PRICE_DECIMALS)
 
 
 def fmt_price(x, asset: str = "") -> str:
