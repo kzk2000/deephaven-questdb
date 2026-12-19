@@ -245,11 +245,8 @@ fn counts_equal_the_raw_frames_and_the_book_follows_without_a_gap() {
             want.acks,
             "{name}"
         );
-        assert_eq!(
-            rec.count(|e| matches!(e, Recorded::Alive)),
-            want.pongs,
-            "{name}"
-        );
+        // pongs do not count as alive
+        assert_eq!(rec.count(|e| matches!(e, Recorded::Alive)), 0, "{name}");
         assert_eq!(rec.malformed(), 0, "{name}");
         assert_eq!(
             rec.count(|e| matches!(e, Recorded::Unparsable(_) | Recorded::Refused(..))),
