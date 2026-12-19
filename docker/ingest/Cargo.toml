@@ -75,3 +75,7 @@ harness = false
 [[bench]]
 name = "venue_okx"
 harness = false
+
+[[bench]]
+name = "venue_deribit"
+harness = false
