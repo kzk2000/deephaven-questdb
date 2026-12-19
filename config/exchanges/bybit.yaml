@@ -21,6 +21,7 @@ symbols:                          # the first linear rule is the quote the cross
   - {match: "{base}-{quote}-PERP", native: "{base}{quote}", quote: USD, contract: inverse, unit: USD}
 books:
   levels: 1000                    # docs: orderbook depth 1 / 50 / 200 / 1000, 1000 pushes every 200 ms
+  depths: [1, 50, 200, 1000]      # the orderbook topic accepts exactly these depths
   whole_book: false
   note: "Bybit publishes 1000 levels per side."
 dashboard:

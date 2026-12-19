@@ -67,3 +67,7 @@ harness = false
 [[bench]]
 name = "venue_hyperliquid"
 harness = false
+
+[[bench]]
+name = "venue_bybit"
+harness = false
