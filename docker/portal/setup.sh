@@ -5,6 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 rand() { python3 -c "import secrets;print(secrets.token_urlsafe(${1:-32}))"; }
 touch .env
+docker/portal/env-migrate.sh .env      # CRYPTOFEED_TOKEN of an older .env becomes INGEST_TOKEN
 add() { grep -q "^$1=" .env || { echo "$1=$2" >> .env; echo "  .env: $1 set"; }; }
 add COMPOSE_PROFILES keycloak                 # the bundled identity provider; remove to use Okta & co
 add QDB_JWT_SECRET "$(rand)"                  # QuestDB verifies user/service tokens with it
@@ -19,13 +20,13 @@ add KEYCLOAK_DB_PASSWORD "$(rand)"
 # would refuse this stack's docker subnet, 100.223.1.0/24, which Keycloak counts as public.)
 add QDB_SSO_SSL_REQUIRED none
 set -a; . ./.env; set +a
-# ingest service account: admin, because cryptofeed also creates its tables and views
-add CRYPTOFEED_TOKEN "$(QDB_JWT_SECRET=$QDB_JWT_SECRET python3 docker/portal/portal.py mint cryptofeed admin 3650)"
+# ingest service account: admin, because the ingest service also creates its tables and views
+add INGEST_TOKEN "$(QDB_JWT_SECRET=$QDB_JWT_SECRET python3 docker/portal/portal.py mint ingest admin 3650)"
 chmod 600 .env
 docker/portal/preflight.sh                # the main stack shares the subnet: refuse before building
 C="docker compose -f docker-compose.yml -f docker-compose.tenants.yml"
 docker compose build deephaven            # the per-user server image (deephaven-qdb:43.1)
-$C build questdb cryptofeed portal
+$C build questdb ingest portal
 $C up -d
 if [[ ",${COMPOSE_PROFILES:-}," == *",keycloak,"* ]]; then
   echo "waiting for Keycloak..."

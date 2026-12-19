@@ -77,11 +77,11 @@ WRITE_AMP_TABLES = [
 
 
 def orderbooks_enabled(value):
-    """Same parsing as docker/cryptofeed/src/ingest/config.py:orderbooks_enabled."""
+    """Same values as the ingest service reads for INGEST_ORDERBOOKS (docker/ingest/README.md)."""
     return str("1" if value is None else value).strip().lower() not in ("0", "false", "no", "off")
 
 
-def container_orderbooks_env(container="cryptofeed"):
+def container_orderbooks_env(container="ingest"):
     """INGEST_ORDERBOOKS of the running container, or None (docker absent, not running, unset)."""
     try:
         out = subprocess.run(
@@ -207,10 +207,10 @@ def collect(base, cfg, pubsub_addr=None, data_dir=DATA_DIR):
     extra = ", max(resent) - min(resent) resent" if "resent" in cols else ""
     win = int(cfg["counter_window_min"])
     snap["counters"] = rest.rows(
-        "select worker, max(rejections) - min(rejections) rejections, "
+        "select worker, channel, max(rejections) - min(rejections) rejections, "
         f"max(discarded) - min(discarded) discarded{extra}, "
         "avg(loop_lag_p99_ms) lag_p99_ms, max(timestamp) last "
-        f"from ingest_stats where timestamp > dateadd('m', -{win}, now()) group by worker"
+        f"from ingest_stats where timestamp > dateadd('m', -{win}, now()) group by worker, channel"
     )
     for r in snap["counters"]:
         r["last"] = parse_ts(r["last"])
@@ -246,6 +246,12 @@ def collect(base, cfg, pubsub_addr=None, data_dir=DATA_DIR):
 # ---- evaluation (pure) ---------------------------------------------------------------------
 
 
+def _who(row):
+    """`worker/channel` of an ingest_stats row: counters are cumulative per worker AND channel (the
+    ingest writes one row per pair: worker `ingest` = the writer, others = one per exchange)."""
+    return f"{row['worker']}/{row['channel']}" if row.get("channel") else row["worker"]
+
+
 def evaluate(snap, cfg, ages):
     """Problems (one line each) from a snapshot, the thresholds and {(table, venue): max age}."""
     problems = []
@@ -271,12 +277,12 @@ def evaluate(snap, cfg, ages):
         for key in ("rejections", "discarded", "resent"):
             if (c.get(key) or 0) > 0:
                 problems.append(
-                    f"counters: {c['worker']} {key} +{c[key]:g} in the last {cfg['counter_window_min']:g} min"
+                    f"counters: {_who(c)} {key} +{c[key]:g} in the last {cfg['counter_window_min']:g} min"
                 )
         lag = c.get("lag_p99_ms")
         if lag is not None and lag > cfg["lag_p99_ms"]:
             problems.append(
-                f"loop lag: {c['worker']} p99 {lag:.0f} ms (> {cfg['lag_p99_ms']:g}), saturated"
+                f"loop lag: {_who(c)} p99 {lag:.0f} ms (> {cfg['lag_p99_ms']:g}), saturated"
             )
 
     for w in snap.get("wal", []):
@@ -395,23 +401,21 @@ def main(argv=None):
         "--orderbooks",
         choices=("on", "off", "auto"),
         default="auto",
-        help="expect orderbooks rows (auto: INGEST_ORDERBOOKS of the running cryptofeed "
+        help="expect orderbooks rows (auto: INGEST_ORDERBOOKS of the running ingest "
         "container, else the host environment, else on)",
     )
     ap.add_argument(
-        "--cryptofeed-container",
-        default=os.environ.get("CRYPTOFEED_CONTAINER", "cryptofeed"),
+        "--ingest-container",
+        default=os.environ.get("INGEST_CONTAINER", "ingest"),
         metavar="NAME",
-        help="container --orderbooks auto inspects (env CRYPTOFEED_CONTAINER; default cryptofeed): "
-        "name a side stack's, e.g. e2e-cryptofeed, so it does not read the live one",
+        help="container --orderbooks auto inspects (env INGEST_CONTAINER; default ingest): "
+        "name a side stack's, e.g. e2e-ingest, so it does not read the live one",
     )
     ap.add_argument("--json", action="store_true", help="JSON output")
     ap.add_argument("--webhook", metavar="URL", help="POST the JSON result here when unhealthy")
     args = ap.parse_args(argv)
 
-    cont = (
-        container_orderbooks_env(args.cryptofeed_container) if args.orderbooks == "auto" else None
-    )
+    cont = container_orderbooks_env(args.ingest_container) if args.orderbooks == "auto" else None
     books_on = resolve_orderbooks(args.orderbooks, container_value=cont)
     problems, snap = run_check(
         args.url, parse_sets(args.set), args.pubsub, books_on, load_config(args.config)

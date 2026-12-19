@@ -2,7 +2,7 @@
 Pure-Python math for the cross-exchange arbitrage dashboard (crossarb_dashboard.py).
 
 No Deephaven imports, so it is unit-tested server-free
-(docker/cryptofeed/tests/unit/test_crossarb_lib.py).
+(tests/notebooks/test_crossarb_lib.py).
 
 Convention: buy at the best ask on venue A, sell at the best bid on venue B, same symbol.
     gross edge   (bid_B - ask_A) / ask_A * 1e4                                   [bps]

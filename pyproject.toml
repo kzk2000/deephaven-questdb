@@ -9,14 +9,7 @@ authors = [
 
 [project.optional-dependencies]
 # Note: ruff and pytest are run via uvx (no installation needed)
-# Install with: pip install -e ".[cryptofeed]" or pip install -e ".[deephaven]"
-
-# cryptofeed 3.x needs Python >= 3.13 (the cryptofeed image is python:3.13); keep in sync with
-# docker/cryptofeed/requirements.txt
-cryptofeed = [
-    "cryptofeed==3.0.1",
-    "questdb==6.1.0",
-]
+# Install with: pip install -e ".[deephaven]"
 
 # keep in sync with docker/deephaven/Dockerfile (pyarrow etc. come with the Deephaven base image)
 deephaven = [
@@ -37,7 +30,7 @@ bypass-selection = true
 [tool.ruff]
 # Lowest interpreter that runs this code: py312 stays the floor so an older Deephaven image
 # (server-ui <= 42.7, Python 3.12) still works. Deephaven server-ui 43 runs the notebooks on
-# Python 3.14; the cryptofeed image is 3.13.
+# Python 3.14.
 line-length = 100
 target-version = "py312"
 required-version = "==0.17.0"
@@ -59,11 +52,11 @@ ignore = ["E501"]
 known-third-party = ["config"]
 
 [tool.ruff.lint.per-file-ignores]
-# Tests put docker/cryptofeed/src on sys.path before importing the writer
-"docker/cryptofeed/tests/**" = ["E402"]
+# Tests put the folder of the code they test on sys.path before importing it
+"tests/**" = ["E402"]
 
 [tool.pytest.ini_options]
-testpaths = ["docker/cryptofeed/tests"]
+testpaths = ["tests"]
 python_files = "test_*.py"
 python_classes = "Test*"
 python_functions = "test_*"
