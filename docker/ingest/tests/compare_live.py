@@ -208,7 +208,7 @@ def match_us(index, ts):
     return None
 
 
-def compare_timed(rep, name, live, test, lo, hi, edge, equal):
+def compare_timed(rep, name, live, test, lo, hi, edge, equal, conflated=False, state=None):
     rep.add(f"== {name}")
     rep.add(f"rows: live {len(live)}, test {len(test)}")
     key = lambda r: (r["symbol"], r["exchange_timestamp"] // 1000)  # noqa: E731
@@ -229,7 +229,21 @@ def compare_timed(rep, name, live, test, lo, hi, edge, equal):
         rep.add(f"  live only {r['symbol']} exch {fmt_ns(r['exchange_timestamp'])}")
     for r in [r for r in only_test if not is_edge(r)][:3]:
         rep.add(f"  test only {r['symbol']} exch {fmt_ns(r['exchange_timestamp'])}")
-    rep.diff(len(only_live) - len(el) + len(only_test) - len(et))
+    if conflated:
+        # each side writes the newest state at its own 50 ms phase: rows differ in time, not in content. Count a
+        # row as explained when the other side stored the same state within +-250 ms.
+        for label, rows, other in (("live", only_live, b), ("test", only_test, a)):
+            by_sym = {}
+            for o in other.values():
+                by_sym.setdefault(o["symbol"], []).append((o["exchange_timestamp"], state(o)))
+            hit = 0
+            for r in rows:
+                t, st = r["exchange_timestamp"], state(r)
+                if any(abs(t - u) <= 250_000_000 and st == v for u, v in by_sym.get(r["symbol"], [])):
+                    hit += 1
+            rep.add(f"  {label}-only rows whose state the other side stored within 250 ms: {hit} of {len(rows)}")
+    else:
+        rep.diff(len(only_live) - len(el) + len(only_test) - len(et))
     matched = bad = 0
     first = None
     for r in a.values():
@@ -324,7 +338,13 @@ def main(argv=None):
     if "bbo" in data:
         compare_timed(rep, "bbo", *data["bbo"], lo, hi, edge, bbo_equal)
     if "orderbooks" in data:
-        compare_timed(rep, f"orderbooks (top {a.depth})", *data["orderbooks"], lo, hi, edge, book_equal(a.depth))
+        depth = a.depth
+
+        def state(r):
+            return tuple(tuple(tuple(side[i][:depth]) if side else () for i in (0, 1)) for side in (r["bids"], r["asks"]))
+
+        compare_timed(rep, f"orderbooks (top {depth}; conflated, rows are matched by exchange time)",
+                      *data["orderbooks"], lo, hi, edge, book_equal(depth), True, state)
     rep.add("== latency")
     for t, (lv, ts) in data.items():
         rep.add(f" {t}")
