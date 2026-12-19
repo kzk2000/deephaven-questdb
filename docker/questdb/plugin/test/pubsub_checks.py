@@ -442,7 +442,11 @@ else:
 # a tiny BUCKET over rows that all fall in different buckets must be refused, not built and sent
 BUCKET_CAP = int(os.environ.get("QDB_HIST_BUCKET_CAP", "1000000"))
 if N > BUCKET_CAP:
-    for clause in ("", "WHERE sym IN ('A', 'B', 'C', 'D')"):
+    clauses = ["", "WHERE sym IN ('A', 'B', 'C', 'D')"]
+    if 0 < HIST_CAP <= BUCKET_CAP:
+        print("SKIP  bucket cap with WHERE (this server's row cap is reached first)")
+        clauses.pop()
+    for clause in clauses:
         got, end = hist_rows(HT, hlo, hhi, 1000, clause)  # 1000 ticks (1 us) < the 3 ms row spacing
         ok(
             not got and end not in (None, "ended") and "pubsub.histogram.max.buckets" in end,
@@ -612,5 +616,6 @@ sql(f"drop table if exists {PT}")
 
 sql(f"drop materialized view if exists {MV}")
 sql(f"drop table if exists {T}")
-print(f"passed={PASS} failed={FAIL}")
-sys.exit(1 if FAIL else 0)
+print(f"passed={PASS} failed={FAIL}", flush=True)
+# not sys.exit: the SDK threads of open streams can abort the interpreter while it shuts down (exit 134)
+os._exit(1 if FAIL else 0)
