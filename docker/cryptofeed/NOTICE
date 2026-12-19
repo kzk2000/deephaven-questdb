@@ -1,0 +1,18 @@
+Third-party software in docker/cryptofeed
+
+cryptofeed 3.0.1 (https://github.com/bmoscon/cryptofeed), Copyright (C) 2017-2026 Bryant Moscon
+  License: GNU Affero General Public License v3 or later, with this additional term under section
+  7(b) (the LICENSE file of the package, verbatim): any covered work containing, or derived from,
+  the program must preserve the copyright notice, and must preserve and display the following
+  author attribution in its source code, in its documentation and in the Appropriate Legal
+  Notices of the work, in the same place and form as other third-party acknowledgments:
+
+      "This product includes software developed by Bryant Moscon (https://github.com/bmoscon/cryptofeed)"
+
+  The ingest service installs cryptofeed (docker/cryptofeed/requirements.txt) and contains
+  files derived from it: src/coinbase.py (replaces cryptofeed's Coinbase module at image build),
+  src/binance_ws.py, src/bybit_ws.py, src/okx_ws.py and src/perps_feeds.py (subclasses and
+  adapted code). The attribution above is in each of those files.
+
+order_book 1.2.1 (installed as a dependency of cryptofeed)
+  License: GNU General Public License v3 or later.

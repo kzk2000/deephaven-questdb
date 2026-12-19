@@ -42,14 +42,15 @@ final class Subscribe {
             sql = sql.substring(0, sql.length() - 1).trim();
         }
         // trailing option: PROGRESS [<idle ms>] (a quoted WHERE value ends in a quote, so it cannot match)
-        java.util.regex.Matcher pm = PROGRESS.matcher(sql);
         long progress = -1;
-        if (pm.find() && sql.substring(0, pm.start()).trim().split("\\s+").length >= 2) {
-            sql = sql.substring(0, pm.start()).trim();
+        int[] opt = progressOption(sql);
+        if (opt != null && sql.substring(0, opt[0]).trim().split("\\s+").length >= 2) {
+            String ms = opt[1] < 0 ? null : sql.substring(opt[1]);
+            sql = sql.substring(0, opt[0]).trim();
             progress = 0;
-            if (pm.group(1) != null) {
+            if (ms != null) {
                 try {
-                    progress = Long.parseLong(pm.group(1));
+                    progress = Long.parseLong(ms);
                 } catch (NumberFormatException e) {
                     throw new IllegalArgumentException(USAGE);
                 }
@@ -63,8 +64,46 @@ final class Subscribe {
         return s;
     }
 
-    private static final java.util.regex.Pattern PROGRESS =
-            java.util.regex.Pattern.compile("(?i)\\s+PROGRESS(?:\\s+(\\d+))?$");
+    /**
+     * Finds a trailing {@code PROGRESS [<digits>]} in a trimmed statement by scanning back from the end
+     * (linear: a regex here backtracked quadratically on long runs of whitespace).
+     * @return {start of the whitespace before PROGRESS, start of the digits or -1}, or null
+     */
+    private static int[] progressOption(String sql) {
+        int digits = -1;
+        int end = sql.length();
+        int b = tokenStart(sql, end);
+        if (b > 0 && b < end && isDigits(sql, b, end)) {
+            digits = b;
+            end = b;
+            while (end > 0 && Character.isWhitespace(sql.charAt(end - 1))) {
+                end--;
+            }
+            b = tokenStart(sql, end);
+        }
+        if (b <= 0 || end - b != 8 || !sql.regionMatches(true, b, "PROGRESS", 0, 8)) {
+            return null;
+        }
+        return new int[]{b, digits};
+    }
+
+    /** start of the whitespace-delimited token that ends at {@code end} */
+    private static int tokenStart(String s, int end) {
+        int i = end;
+        while (i > 0 && !Character.isWhitespace(s.charAt(i - 1))) {
+            i--;
+        }
+        return i;
+    }
+
+    private static boolean isDigits(String s, int from, int to) {
+        for (int i = from; i < to; i++) {
+            if (s.charAt(i) < '0' || s.charAt(i) > '9') {
+                return false;
+            }
+        }
+        return true;
+    }
 
     private static Subscribe parseBody(String sql) {
         int where = findWhere(sql);

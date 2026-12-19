@@ -1,0 +1,1 @@
+feeds.yaml: venues[0].symbols[0].dashboards[0]: 'nope' is not one of crossarb, perps, spot

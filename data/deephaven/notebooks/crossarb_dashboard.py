@@ -2,10 +2,11 @@
 Cross-exchange arbitrage board for LINEAR perpetuals: buy at the best ask on venue A, sell at
 the best bid on venue B, same underlying, live from QuestDB.
 
-Venues: Deribit (USDC perp), OKX, Binance Futures, Bybit (USDT perps), Hyperliquid (USDC); underlyings BTC, ETH, SOL
+Venues and underlyings come from config/ (feeds.yaml, exchanges/*.yaml): one linear perp per
+exchange and base coin, the quote being that of the exchange's first linear symbol rule
 (crossarb_lib.perp_membership). Inverse -USD-PERP and other quote currencies are not compared.
-USDC venues vs USDT venues include the USDT/USDC basis (not FX-adjusted). A slow venue
-(Hyperliquid) shows STALE cells with the quote age.
+Venues quoted in different stablecoins include their basis in the edge (not FX-adjusted). A slow
+venue shows STALE cells with the quote age.
 
 For every underlying and every ordered venue pair it shows the gross edge (bps), the net edge
 after taker fees, the executable size (the smaller of the two top-of-book sizes, base coin) and
@@ -116,7 +117,10 @@ _ca_registry = qdb_feed.__dict__.setdefault("_ca_state", {})
 _ca_persist = qdb_feed.__dict__.setdefault("_ca_persist_scope", LivenessScope())
 # the sources of the latest-quote table are part of the version: a change rebuilds the engine too
 CA_SOURCES = b"orderbooks+bbo(symbol filter),receipt_timestamp,sorted_last,bounded episodes"
-_ca_lib_hash = hashlib.md5(Path(ca_lib.__file__).read_bytes() + CA_SOURCES).hexdigest()
+# the hash also covers the configured universe: a changed config/ rebuilds the registry
+_ca_lib_hash = hashlib.md5(
+    Path(ca_lib.__file__).read_bytes() + CA_SOURCES + repr(ca_lib.membership_rows()).encode()
+).hexdigest()
 
 
 def _ca_quote_view(push, bid, bid_sz, ask, ask_sz):
@@ -156,7 +160,9 @@ with _ca_persist.open():
     _ca_book_syms = ca_lib.book_symbols()
     if _ca_registry.get("book_syms") != _ca_book_syms:
         if "books_q" in _ca_registry:
-            qdb_live._QuestDb.close("orderbooks")  # only this notebook subscribes to orderbooks
+            qdb_live.push_close(
+                "orderbooks", symbols=_ca_registry.get("book_syms")
+            )  # the old filter: only ours
             del _ca_registry["books_q"]
         _ca_registry["book_syms"] = _ca_book_syms
     if "books_q" not in _ca_registry:
@@ -179,7 +185,9 @@ with _ca_persist.open():
     _ca_bbo_syms = ca_lib.bbo_symbols()
     if _ca_registry.get("bbo_syms") != _ca_bbo_syms:
         if "bbo_q" in _ca_registry:
-            qdb_live._QuestDb.close("bbo")  # only this notebook subscribes to bbo
+            qdb_live.push_close(
+                "bbo", symbols=_ca_registry.get("bbo_syms")
+            )  # the old filter: only ours
             del _ca_registry["bbo_q"]
         _ca_registry["bbo_syms"] = _ca_bbo_syms
     if "bbo_q" not in _ca_registry:
@@ -273,7 +281,7 @@ class CaEngine:
             emit=self._emit,
             keep_episodes=CA_KEEP_EPISODES,
             keep_hours=CA_KEEP_HOURS,
-            fees=lib.preset_fees(lib.DEFAULT_PRESET, lib.PERP_LABELS),
+            fees=lib.preset_fees(lib.DEFAULT_PRESET, lib.perp_labels()),
             stale_s=CA_DEFAULT_STALE_S,
             threshold_bps=CA_DEFAULT_THRESHOLD_BPS,
         )
@@ -360,7 +368,7 @@ with _ca_persist.open():
         _ow = DynamicTableWriter(
             {"K": dtypes.int32, "StaleS": dtypes.double, "ThrBps": dtypes.double}
         )
-        for _v, _f in ca_lib.preset_fees(ca_lib.DEFAULT_PRESET, list(ca_lib.PERP_LABELS)).items():
+        for _v, _f in ca_lib.preset_fees(ca_lib.DEFAULT_PRESET, list(ca_lib.perp_labels())).items():
             _fw.write_row(_v, float(_f))
         _ow.write_row(1, CA_DEFAULT_STALE_S, CA_DEFAULT_THRESHOLD_BPS)
         _ca_registry["params"] = (_fw, _ow)
@@ -421,7 +429,11 @@ with ca_scope.open():
                 "DurationS = ((IsOpen ? epochNanos(SampleTs) : EndNs) - StartNs) / 1e9",
                 "Status = IsOpen ? `OPEN` : `CLOSED`",
                 "Pair = Buy + ` > ` + Sell",
-                "Basis = (" + ca_lib.cross_quote_expr("Buy", "Sell") + ") ? `USDC/USDT` : `-`",
+                "Basis = ("
+                + ca_lib.cross_quote_expr("Buy", "Sell")
+                + ") ? `"
+                + ca_lib.basis_label()
+                + "` : `-`",
             ]
         )
         .view(
@@ -524,7 +536,13 @@ def ca_build(symbol, all_pairs, hist_all):
     sel = f"Symbol == `{symbol}`"
     hist_sel = hist_all.where([sel]).view(["SampleTs", "Pair", "NetBps"])
     pairs_sel = all_pairs.where([sel]).update_view(
-        ["Basis = (" + ca_lib.cross_quote_expr("BuyEx", "SellEx") + ") ? `USDC/USDT` : `-`"]
+        [
+            "Basis = ("
+            + ca_lib.cross_quote_expr("BuyEx", "SellEx")
+            + ") ? `"
+            + ca_lib.basis_label()
+            + "` : `-`"
+        ]
     )
     pairs_view = pairs_sel.view(
         ["Pair", "Basis", "BuyEx", "SellEx", "Ask", "Bid", "GrossBps", "NetBps", "Size"]
@@ -900,7 +918,7 @@ with ca_scope.open():
     ca_opts = ca_opt_writer.table.last_by(["K"])
     _ca_all_pairs = ca_apply(ca_samples)
     _ca_hist_all = ca_apply(ca_hist_raw).where(["!Stale"])
-    ca_views = {s: ca_build(s, _ca_all_pairs, _ca_hist_all) for s in ca_lib.UNDERLYINGS}
+    ca_views = {s: ca_build(s, _ca_all_pairs, _ca_hist_all) for s in ca_lib.underlyings()}
     ca_live = {s: v["live"] for s, v in ca_views.items()}  # stopped by the next run
 
 
@@ -915,12 +933,12 @@ with ca_scope.open():
 @ui.component
 def ca_app():
     venue_rows = ca_lib.rows_of(ui.use_table_data(ca_venue_pairs))
-    symbols = list(ca_lib.UNDERLYINGS)  # always selectable; no rows yet shows a wait message
+    symbols = list(ca_lib.underlyings())  # always selectable; no rows yet shows a wait message
     sel, set_sel = ui.use_state(None)
     symbol = sel if sel in symbols else (symbols[0] if symbols else None)
 
     preset, set_preset = ui.use_state(ca_lib.DEFAULT_PRESET)
-    all_labels = list(ca_lib.PERP_LABELS)
+    all_labels = list(ca_lib.perp_labels())
     fees, set_fees = ui.use_state(ca_lib.preset_fees(ca_lib.DEFAULT_PRESET, all_labels))
     stale_s, set_stale = ui.use_state(CA_DEFAULT_STALE_S)
     threshold, set_threshold = ui.use_state(CA_DEFAULT_THRESHOLD_BPS)
@@ -982,7 +1000,7 @@ def ca_app():
             flex="none",
         ),
         ca_segmented(
-            "Taker fee preset (bp per side)", list(ca_lib.FEE_PRESETS), preset, pick_preset
+            "Taker fee preset (bp per side)", list(ca_lib.fee_presets()), preset, pick_preset
         ),
         *[
             ui.number_field(
@@ -1031,7 +1049,7 @@ def ca_app():
             f"{symbol}: net edge, buy venue (rows) x sell venue (columns)",
             ca_matrix(built["live"], key=f"mx-{key}"),
             note="green = open, amber = crossed but eaten by fees, grey = stale",
-            note2="Dashed tiles: " + ca_lib.PERP_NOTE + ".",
+            note2="Dashed tiles: " + ca_lib.perp_note() + ".",
             flex="1.25 1 720px",
             max_width="1700px",
             key=f"mxs-{symbol}",

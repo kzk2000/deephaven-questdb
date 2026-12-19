@@ -1,0 +1,30 @@
+# Bybit v5 public WebSocket. WebSocket only (REST is blocked from this host).
+exchange: BYBIT
+display_name: Bybit
+color: "#fb923c"
+color_alt: "#fdba74"
+docs: https://bybit-exchange.github.io/docs/v5/ws/connect
+channels: [trades, books, liquidity]
+connection:
+  endpoints:                      # docs: ws/connect; one connection per category
+    linear: wss://stream.bybit.com/v5/public/linear
+    inverse: wss://stream.bybit.com/v5/public/inverse
+  # Docs: the `args` of one connection may not exceed 21,000 characters in total; 3 topics per
+  # symbol at ~60 characters -> about 100 symbols. Do not open more than 500 connections / 5 min.
+  max_symbols_per_connection: 100
+  ping_interval_s: 20             # docs: send {"op":"ping"} every 20 s
+  silence_timeout_s: 30           # our choice (the docs allow 10 minutes without ping or data)
+symbols:                          # the first linear rule is the quote the cross-exchange board uses
+  - {match: "{base}-{quote}-PERP", native: "{base}{quote}", quote: USDT, contract: linear, unit: BASE}
+  # USDC perpetuals are named BTCPERP, ETHPERP (checked on the live feed 2026-12-19)
+  - {match: "{base}-{quote}-PERP", native: "{base}PERP", quote: USDC, contract: linear, unit: BASE}
+  - {match: "{base}-{quote}-PERP", native: "{base}{quote}", quote: USD, contract: inverse, unit: USD}
+books:
+  levels: 1000                    # docs: orderbook depth 1 / 50 / 200 / 1000, 1000 pushes every 200 ms
+  whole_book: false
+  note: "Bybit publishes 1000 levels per side."
+dashboard:
+  no_data_note: "no data received (REST is region blocked here; the WebSocket feed is down?)"
+health:
+  max_age_s: {trades: 60}
+fees_bps: {retail: 5.5, pro: 2.0}

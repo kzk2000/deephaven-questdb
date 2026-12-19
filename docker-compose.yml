@@ -24,10 +24,13 @@ services:
       # more (~500 lines/min); now only cycles of 1 s or more
       START_OPTS: -Xmx12g -XX:MaxDirectMemorySize=2g -Dio.deephaven.app.GcApplication.enabled=true -DAuthHandlers=io.deephaven.auth.AnonymousAuthenticationHandler -DPeriodicUpdateGraph.targetCycleDurationMillis=250 -Dbarrage.minUpdateInterval=100 -Ddeephaven.application.dir=/app.d -DUpdateGraph.minimumCycleDurationToLogMillis=1000
     ports:
-      - "10000:10000"
+      # this machine only: the Deephaven IDE has no login (anonymous = arbitrary Python) and QuestDB REST
+      # no auth. BIND_ADDRESS=0.0.0.0 opens them on purpose; a single ip replaces localhost
+      - "${BIND_ADDRESS:-127.0.0.1}:10000:10000"
     volumes:
       - ./data/deephaven:/data/storage
       - ./docker/deephaven/app.d:/app.d:ro  # Application Mode: starts the crossarb dashboard
+      - ./config:/config:ro  # tickers and exchange facts for notebooks (lib/feeds_config.py)
     depends_on:
       questdb:
         condition: service_healthy
@@ -53,7 +56,7 @@ services:
       QDB_CAIRO_O3_PARTITION_MERGE_APPEND_ENABLED: "false"
       # Worker pools default to one thread per core (12) in each of the network, write and query
       # pools; at ~300 rows/s they spin on the constant trickle of small commits and held ~6.6
-      # cores. Sized for this load instead (measured: see CLAUDE.md "QuestDB CPU").
+      # cores. Sized for this load instead (measured: docs/performance.md "QuestDB CPU and disk").
       QDB_SHARED_NETWORK_WORKER_COUNT: 2
       QDB_SHARED_WRITE_WORKER_COUNT: 4
       QDB_SHARED_QUERY_WORKER_COUNT: 4
@@ -68,10 +71,11 @@ services:
       QDB_LOG_SQL_QUERY_PROGRESS_EXE: "false"
       QDB_LOG_W_STDOUT_LEVEL: ERROR
     ports:
+      # 8812 (PG wire) stays open on all addresses on purpose; the rest follow BIND_ADDRESS
       - 8812:8812
-      - 9000:9000
-      - 9009:9009
-      - 9010:9010
+      - "${BIND_ADDRESS:-127.0.0.1}:9000:9000"
+      - "${BIND_ADDRESS:-127.0.0.1}:9009:9009"
+      - "${BIND_ADDRESS:-127.0.0.1}:9010:9010"
     volumes:
       - ./data/questdb:/var/lib/questdb
     ulimits:

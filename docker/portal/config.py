@@ -42,6 +42,9 @@ class Config:
         )  # port routing: host name users reach the servers at
         self.bind_ip = _env("PORTAL_BIND_IP", "0.0.0.0")
         self.shared_notebooks = _env("PORTAL_SHARED_NOTEBOOKS")  # host path, mounted read-only
+        # host path of the repo's config/ (feeds.yaml, exchanges/): mounted read-only at /config
+        # in every user server and published app, where lib/feeds_config.py reads it
+        self.config_dir = _env("PORTAL_CONFIG_DIR")
         self.pids_limit = int(_env("PORTAL_PIDS_LIMIT", "1024"))  # per user / app container
         self.token_ttl = int(_env("PORTAL_TOKEN_TTL_SECONDS", "3600"))
         self.session_hours = float(_env("PORTAL_SESSION_HOURS", "12"))

@@ -9,7 +9,7 @@ cd "$(dirname "$0")/../.." || exit 1
 E2E_DIR=${E2E_DIR:-/tmp/e2e}; LOAD_MAX=${LOAD_MAX:-10}; RES=${RES:-$E2E_DIR/res}; export E2E_DIR
 DC=(docker compose -p e2e -f docker-compose.yml -f docker/e2e/docker-compose.e2e.yml ${E2E_COMPOSE_EXTRA:+-f "$E2E_COMPOSE_EXTRA"})
 Q=http://127.0.0.1:39000; PS=127.0.0.1:39010; mkdir -p "$RES"
-PY=(uv run --no-project --with questdb==6.1.0 --with pyarrow==26.0.0 --with pandas python)
+PY=(uv run --no-project --with questdb==6.1.0 --with pyarrow==26.0.0 --with PyYAML==6.0.5 --with pandas python)
 PYDH=(uv run --no-project --with questdb==6.1.0 --with pyarrow==26.0.0 --with pandas --with pydeephaven==43.1.0 python)
 gate() { while [ "$(awk '{print int($1)}' /proc/loadavg)" -ge "$LOAD_MAX" ]; do echo "load high, waiting"; sleep 30; done; }
 run() { n=$1; shift; gate; echo "== $n"; nice -n 15 "$@" > "$RES/$n.log" 2>&1; rc=$?; echo "$n rc=$rc" | tee -a "$RES/summary"; }
@@ -55,6 +55,6 @@ backup() {  # CHECKPOINT backup of the e2e data dir, then scripts/restore_drill.
 }
 resilience() { run resilience bash docker/e2e/resilience.sh; }  # kill cryptofeed / books writer / restart questdb: counts, no duplicate trades
 switch() { run switch bash docker/e2e/switch.sh; }              # INGEST_ORDERBOOKS=0 then back to 1, end to end
-speed() { run speed bash docker/e2e/crossarb_speed.sh; }       # see PLAN.md section "crossarb speed"
+speed() { run speed bash docker/e2e/crossarb_speed.sh; }       # see README.md "Crossarb speed"
 all() { prepare; build; up; plugin; notebooks; exact; health; backup; resilience; switch; speed; down; }
 for s in "$@"; do "$s"; done

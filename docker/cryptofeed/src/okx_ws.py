@@ -11,6 +11,13 @@ paths without the port, so the subclass only rewrites the class's endpoint list.
 
 Written against cryptofeed 3.0.1 (`OKX.websocket_endpoints`); tests/unit/test_okx_ws.py fails on
 an upgrade if that moved.
+
+This module is a derived work of cryptofeed (subclass and adapted code), Copyright (C) 2017-2026
+Bryant Moscon, AGPL-3.0-or-later with the section 7(b) attribution term:
+
+    "This product includes software developed by Bryant Moscon (https://github.com/bmoscon/cryptofeed)"
+
+See docker/cryptofeed/NOTICE.
 """
 
 import dataclasses

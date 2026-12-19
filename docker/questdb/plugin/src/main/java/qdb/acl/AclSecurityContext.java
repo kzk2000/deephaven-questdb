@@ -19,16 +19,34 @@ import java.util.List;
  * ({@code isTableVisible}), objects without a grant also disappear from catalogues.
  */
 public final class AclSecurityContext extends AbstractReadOnlySecurityContext {
+    /** how long a resolved {@link Grants.Perms} is reused: the grants file itself is re-read at most once a second */
+    private static final long REFRESH_NANOS = 1_000_000_000L;
     private final String principal;
-    private final Grants.Perms perms;
+    private final List<String> groups;
+    private final Grants grants;
+    private volatile Grants.Perms perms;
+    private volatile long resolvedAt;
 
-    public AclSecurityContext(String principal, Grants.Perms perms) {
+    /**
+     * QuestDB keeps one context for the life of a WebSocket / PG connection, so the context re-resolves the
+     * principal's grants (at most once a second) instead of freezing the ones it was created with: a revoke
+     * reaches connections that are already open.
+     */
+    public AclSecurityContext(String principal, List<String> groups, Grants grants, Grants.Perms perms) {
         super(true, principal); // true: /settings is read-only
         this.principal = principal;
+        this.groups = groups;
+        this.grants = grants;
         this.perms = perms;
+        this.resolvedAt = System.nanoTime();
     }
 
     public Grants.Perms perms() {
+        long now = System.nanoTime();
+        if (now - resolvedAt > REFRESH_NANOS) {
+            perms = grants.resolve(principal, groups);
+            resolvedAt = now;
+        }
         return perms;
     }
 
@@ -43,7 +61,7 @@ public final class AclSecurityContext extends AbstractReadOnlySecurityContext {
         for (int i = 0, n = columnNames.size(); i < n; i++) {
             cols.add(columnNames.getQuick(i));
         }
-        String bad = perms.deniedColumn(tableToken.getTableName(), cols);
+        String bad = perms().deniedColumn(tableToken.getTableName(), cols);
         if (bad != null) {
             throw bad.isEmpty()
                     ? denied("select", tableToken.getTableName())
@@ -54,21 +72,21 @@ public final class AclSecurityContext extends AbstractReadOnlySecurityContext {
     @Override
     public void authorizeSelect(ViewDefinition viewDefinition) {
         String v = viewDefinition.getViewToken().getTableName();
-        if (!perms.canSelectAny(v)) {
+        if (!perms().canSelectAny(v)) {
             throw denied("select", v);
         }
     }
 
     @Override
     public void authorizeSelectOnAnyColumn(TableToken tableToken) {
-        if (!perms.canSelectAny(tableToken.getTableName())) {
+        if (!perms().canSelectAny(tableToken.getTableName())) {
             throw denied("select", tableToken.getTableName());
         }
     }
 
     @Override
     public void authorizeInsert(TableToken tableToken) {
-        if (!perms.canInsert(tableToken.getTableName())) {
+        if (!perms().canInsert(tableToken.getTableName())) {
             throw denied("insert", tableToken.getTableName());
         }
     }
@@ -77,14 +95,14 @@ public final class AclSecurityContext extends AbstractReadOnlySecurityContext {
 
     @Override
     public void authorizeTableCreate() {
-        if (!perms.canInsertAny()) {
+        if (!perms().canInsertAny()) {
             throw denied("create", "table");
         }
     }
 
     @Override
     public void authorizeAlterTableAddColumn(TableToken tableToken) {
-        if (!perms.canInsert(tableToken.getTableName())) {
+        if (!perms().canInsert(tableToken.getTableName())) {
             throw denied("alter", tableToken.getTableName());
         }
     }
@@ -96,7 +114,7 @@ public final class AclSecurityContext extends AbstractReadOnlySecurityContext {
     // so accept whoever may write, like authorizeTableCreate().
     @Override
     public void authorizeAutoCreateOwner() {
-        if (!perms.canInsertAny()) {
+        if (!perms().canInsertAny()) {
             throw denied("create", "table");
         }
     }
@@ -107,26 +125,26 @@ public final class AclSecurityContext extends AbstractReadOnlySecurityContext {
 
     @Override
     public void authorizeSystemAdmin() {
-        if (!perms.isAdmin()) {
+        if (!perms().isAdmin()) {
             throw denied("system admin", "required");
         }
     }
 
     @Override
     public void authorizeSqlEngineAdmin() {
-        if (!perms.isAdmin()) {
+        if (!perms().isAdmin()) {
             throw denied("sql engine admin", "required");
         }
     }
 
     @Override
     public boolean isSystemAdmin() {
-        return perms.isAdmin();
+        return perms().isAdmin();
     }
 
     @Override
     public boolean isTableVisible(TableToken tableToken) {
-        return perms.canSee(tableToken.getTableName());
+        return perms().canSee(tableToken.getTableName());
     }
 
     @Override

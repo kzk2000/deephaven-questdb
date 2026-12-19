@@ -59,9 +59,11 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - run: pip install pytest==9.1.1 numpy==2.5.5 questdb==6.1.0 pyarrow==26.0.0
+      - run: pip install pytest==9.1.1 numpy==2.5.5 questdb==6.1.0 pyarrow==26.0.0 PyYAML==6.0.5
       - run: >
           python -m pytest -q
+          docker/cryptofeed/tests/unit/test_feeds_config.py
+          docker/cryptofeed/tests/unit/test_no_hardcoded_venues.py
           docker/cryptofeed/tests/unit/test_crossarb_lib.py
           docker/cryptofeed/tests/unit/test_perps_dash_lib.py
           docker/cryptofeed/tests/unit/test_qdb_feed.py
@@ -236,6 +238,8 @@ jobs:
           cd docker/cryptofeed/src
           python -c "import init_questdb_tables as i; i.init_tables('localhost')"
       - name: cryptofeed integration and simulation tests
+        env:
+          QDB_TEST_ALLOW_DEFAULT_PORTS: "1"  # CI's throwaway QuestDB on the default ports
         run: python -m pytest docker/cryptofeed/tests/integration docker/cryptofeed/tests/simulation -q -rs
       - name: qdb.pubsub checks
         env:

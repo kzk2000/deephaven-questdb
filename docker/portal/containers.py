@@ -67,6 +67,8 @@ def container_body(cfg, *, name, user, mem, cpus, labels, binds, env, extra_opts
     binds = list(binds)
     if cfg.shared_notebooks:
         binds.append(f"{cfg.shared_notebooks}:/data/storage/notebooks/shared:ro")
+    if cfg.config_dir:
+        binds.append(f"{cfg.config_dir}:/config:ro")
     body = {
         "Image": cfg.image,
         "Hostname": name,

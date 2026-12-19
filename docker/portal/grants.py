@@ -18,7 +18,6 @@ KNOWN_TABLES = (
     "perps_liquidity",
     "perps_liquidity_1m",
     "perps_trades_10s",
-    "spot_trades_10s",
     "ingest_stats",
     "ingest_health",
 )

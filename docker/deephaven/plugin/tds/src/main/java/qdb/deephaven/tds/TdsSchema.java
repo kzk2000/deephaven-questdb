@@ -7,6 +7,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -26,11 +27,23 @@ final class TdsSchema {
         this.tsColumn = ts;
     }
 
+    /** connect and total request time of the schema read: it runs under a per-table lock of QuestDbTds.open */
+    static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(5), REQUEST_TIMEOUT = Duration.ofSeconds(15);
+
     static TdsSchema read(String host, int httpPort, String table) throws IOException, InterruptedException {
+        return read(host, httpPort, table, null);
+    }
+
+    /** @param token bearer token for a QuestDB with access control (qdb.acl), or null */
+    static TdsSchema read(String host, int httpPort, String table, String token) throws IOException, InterruptedException {
         String q = "select \"column\", type, upsertKey, designated from table_columns('" + table.replace("'", "''") + "')";
-        HttpRequest rq = HttpRequest.newBuilder(URI.create("http://" + host + ":" + httpPort + "/exec?query="
-                + URLEncoder.encode(q, StandardCharsets.UTF_8))).GET().build();
-        String body = HttpClient.newHttpClient().send(rq, HttpResponse.BodyHandlers.ofString()).body();
+        HttpRequest.Builder rb = HttpRequest.newBuilder(URI.create("http://" + host + ":" + httpPort + "/exec?query="
+                + URLEncoder.encode(q, StandardCharsets.UTF_8))).timeout(REQUEST_TIMEOUT).GET();
+        if (token != null) {
+            rb.header("Authorization", "Bearer " + token);
+        }
+        HttpClient hc = HttpClient.newBuilder().connectTimeout(CONNECT_TIMEOUT).build();
+        String body = hc.send(rb.build(), HttpResponse.BodyHandlers.ofString()).body();
         int d = body.indexOf("\"dataset\":");
         if (d < 0) {
             throw new IOException("table_columns(" + table + "): " + body);

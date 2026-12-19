@@ -1,0 +1,1 @@
+feeds.yaml: venues[0].symbols[2]: duplicate symbol 'BTC-USD'

@@ -20,18 +20,20 @@ final class Histogram {
     final LongList buckets = new LongList(); // bucketStart, count, bucketStart, count, ...
     long seqTxn;
     long total;
+    /** most buckets this result may hold (see {@link #add}) */
+    private long maxBuckets = Long.MAX_VALUE;
 
     /**
      * @param lo    inclusive lower bound (table timestamp units)
      * @param hi    exclusive upper bound
      * @param width bucket width; bucket starts are epoch-aligned (like SAMPLE BY)
      */
-    static Histogram compute(CairoEngine engine, TableToken token, long lo, long hi, long width) {
-        return compute(engine, token, lo, hi, width, null, null, 0, () -> false);
+    static Histogram compute(CairoEngine engine, TableToken token, long lo, long hi, long width, long maxBuckets) {
+        return compute(engine, token, lo, hi, width, null, null, 0, maxBuckets, () -> false);
     }
 
     /**
-     * Like {@link #compute(CairoEngine, TableToken, long, long, long)}, counting only rows whose SYMBOL
+     * Like {@link #compute(CairoEngine, TableToken, long, long, long, long)}, counting only rows whose SYMBOL
      * column {@code column} is one of {@code values} (null column = no filter). The values are resolved to
      * symbol keys once, through the pinned reader's own symbol map (unknown values match nothing); each
      * bucket's rows are then counted by scanning that column's int keys between the bucket's row
@@ -40,14 +42,17 @@ final class Histogram {
      * The filtered scan touches one int per row of the range, so it is capped: once the rows it would
      * read exceed {@code maxRows} (0 = no cap) it fails before reading the bucket that crosses the cap
      * (see {@link Guards#rowCapExceeded}). {@code cancelled} is polled per bucket and ends the scan early.
+     * Either way the result may hold at most {@code maxBuckets} non-empty buckets: a tiny BUCKET over a
+     * big range would otherwise build (and send) one entry per row.
      */
     static Histogram compute(CairoEngine engine, TableToken token, long lo, long hi, long width,
-                             String column, java.util.List<String> values, long maxRows,
+                             String column, java.util.List<String> values, long maxRows, long maxBuckets,
                              java.util.function.BooleanSupplier cancelled) {
         if (width <= 0 || hi < lo) {
             throw new IllegalArgumentException("need FROM <= TO and BUCKET > 0");
         }
         Histogram h = new Histogram();
+        h.maxBuckets = maxBuckets;
         long scanned = 0;
         try (TableReader r = engine.getReader(token)) {
             h.seqTxn = r.getSeqTxn();
@@ -172,6 +177,10 @@ final class Histogram {
         if (at >= 0 && buckets.getQuick(at) == bucket) {
             buckets.setQuick(at + 1, buckets.getQuick(at + 1) + n); // same bucket across partitions or pieces
         } else {
+            if (sz / 2 >= maxBuckets) {
+                throw new IllegalStateException("HISTOGRAM would return more than " + maxBuckets
+                        + " buckets (pubsub.histogram.max.buckets); widen BUCKET or narrow FROM/TO");
+            }
             buckets.add(bucket);
             buckets.add(n);
             for (int x = buckets.size() - 2; x > at + 2; x -= 2) { // keep ascending order

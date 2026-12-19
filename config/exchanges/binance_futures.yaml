@@ -1,0 +1,29 @@
+# Binance USD-M futures, public combined streams. WebSocket only (REST is blocked from this host).
+exchange: BINANCE_FUTURES
+display_name: Binance
+color: "#f0b90b"
+color_alt: "#f8dc7a"
+docs: https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-market-streams
+channels: [trades, books, liquidity]
+connection:
+  endpoints:
+    # Two routes (checked live 2026-12-19): the wrong route accepts a subscription and stays silent.
+    public: wss://fstream.binance.com/public/stream   # bookTicker, depth
+    market: wss://fstream.binance.com/market/stream   # aggTrade
+  # Docs (.../websocket-market-streams/Connect): 1024 streams per connection. 2 streams per symbol
+  # on the public route (bookTicker + depth20) -> at most 512 symbols; 200 is our choice.
+  max_symbols_per_connection: 200
+  messages_per_second: 10         # docs: 10 incoming messages per second, then disconnect
+  # Docs: the server pings every 3 minutes and expects a pong; a connection lives 24 h.
+  silence_timeout_s: 30           # our choice (bookTicker ticks many times a second)
+symbols:
+  - {match: "{base}-{quote}-PERP", native: "{base}{quote}", quote: USDT, contract: linear, unit: BASE}
+books:
+  levels: 20                      # docs: partial book depth 5 / 10 / 20 at 100 ms or 500 ms
+  whole_book: false
+  note: "Binance's WebSocket partial book is 20 levels per side (about 0.3 bp on BTC); a deeper book needs REST, which is blocked from this host."
+dashboard:
+  no_data_note: "no data received (REST is region blocked here; the WebSocket feed is down?)"
+health:
+  max_age_s: {trades: 60}
+fees_bps: {retail: 4.5, pro: 1.7}

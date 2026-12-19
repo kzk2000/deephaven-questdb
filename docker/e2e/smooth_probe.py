@@ -26,10 +26,13 @@ from deephaven import agg
 BBO_SYMS = ["BTC-USDC-PERP", "ETH-USDC-PERP", "BTC-USD", "ETH-USD"]
 os.makedirs("/data/storage/probe", exist_ok=True)
 sp_t, sp_meta, sp_lat, sp_gaps, sp_handles, sp_soak = {}, {}, {}, {}, [], []
+sp_stamp, sp_rxst = {}, {}  # writer stamp -> listener, receipt -> writer stamp (ms)
 sp_lock = threading.Lock()
 
 def _sp_listen(name, t):
     sp_lat[name] = []
+    sp_stamp[name] = []
+    sp_rxst[name] = []
     sp_gaps[name] = []
     last = [None]
     def on_update(update, is_replay):
@@ -37,14 +40,18 @@ def _sp_listen(name, t):
         if last[0] is not None:
             sp_gaps[name].append((now - last[0]) / 1e6)
         last[0] = now
-        a = update.added(cols=["receipt_timestamp"]).get("receipt_timestamp")
+        d = update.added(cols=["receipt_timestamp", "timestamp"])
+        a = d.get("receipt_timestamp")
         if a is None or len(a) == 0:
             return
         rx = a.astype("datetime64[ns]").astype(np.int64)
-        rx = rx[rx > 0]
-        if len(rx):
+        st = d["timestamp"].astype("datetime64[ns]").astype(np.int64)
+        m = rx > 0
+        if m.any():
             with sp_lock:
-                sp_lat[name].extend(((now - rx) / 1e6).tolist())
+                sp_lat[name].extend(((now - rx[m]) / 1e6).tolist())
+                sp_stamp[name].extend(((now - st[m]) / 1e6).tolist())
+                sp_rxst[name].extend(((st[m] - rx[m]) / 1e6).tolist())
     sp_handles.append(listen(t, on_update))
 
 def _sp_make(name, fn, hops=False):
@@ -113,7 +120,7 @@ def _sp_pct(v):
         return None
     a = np.array(v)
     return {"n": len(a), "p50": float(np.percentile(a, 50)), "p90": float(np.percentile(a, 90)),
-            "p99": float(np.percentile(a, 99)), "max": float(a.max())}
+            "p99": float(np.percentile(a, 99)), "p999": float(np.percentile(a, 99.9)), "max": float(a.max())}
 def _sp_gapstats(v):
     if not v:
         return None
@@ -126,6 +133,8 @@ _rep = {"elapsed_s": time.time() - sp_started, "meta": sp_meta, "lat": {}, "gaps
 with sp_lock:
     for k in sp_lat:
         _rep["lat"][k] = _sp_pct(sp_lat[k])
+        _rep.setdefault("lat_stamp", {})[k] = _sp_pct(sp_stamp[k])
+        _rep.setdefault("rx_stamp", {})[k] = _sp_pct(sp_rxst[k])
         _rep["gaps"][k] = _sp_gapstats(sp_gaps[k])
 for k, t in sp_t.items():
     if k.endswith("_hops"):
@@ -147,7 +156,7 @@ open("/data/storage/probe/report.json", "w").write(json.dumps(_rep, default=str)
 if SP_RESET:
     with sp_lock:
         for k in sp_lat:
-            sp_lat[k].clear(); sp_gaps[k].clear()
+            sp_lat[k].clear(); sp_gaps[k].clear(); sp_stamp[k].clear(); sp_rxst[k].clear()
     for k, t in sp_t.items():
         if k.endswith("_hops"):
             t.reset()

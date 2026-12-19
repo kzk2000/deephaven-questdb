@@ -6,6 +6,7 @@ Tables
   ingest_health   newest numbers per worker/channel; `status` flags workers that fall behind
   ingest_rates    total messages and rows per second per channel (10 s buckets)
   ingest_lag      worst event-loop lag and receipt delay per worker (10 s buckets)
+  ingest_configured  what config/feeds.yaml asks for: exchange, table, symbols, freshness limit
 Figures
   ingest_rates_fig, ingest_lag_fig
 
@@ -15,12 +16,31 @@ exchange timestamp -> our receipt (network + venue); it rises with venue load, n
 Rejections > 0: QuestDB refused rows (schema mismatch); see the cryptofeed logs.
 """
 
-from deephaven import agg
+import feeds_config
+from deephaven import agg, new_table
+from deephaven.column import double_col, int_col, string_col
 from deephaven.plot.figure import Figure
 from qdb_live import push_table
 
 LAG_WARN_MS = 50
 DELAY_WARN_MS = 1000
+
+_cfg = feeds_config.load()
+_limits = _cfg.freshness_limits()
+_rows = [
+    (v.name, _cfg.label(v.name), table, len(v.instruments), _limits[table, v.name])
+    for v in _cfg.venues
+    for table in _cfg.tables(v)
+]
+ingest_configured = new_table(
+    [
+        string_col("exchange", [r[0] for r in _rows]),
+        string_col("name", [r[1] for r in _rows]),
+        string_col("table", [r[2] for r in _rows]),
+        int_col("symbols", [r[3] for r in _rows]),
+        double_col("max_age_s", [float(r[4]) for r in _rows]),
+    ]
+)
 
 ingest_stats = push_table("ingest_stats", snapshot="2h", capacity=200_000)
 

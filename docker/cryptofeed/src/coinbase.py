@@ -20,8 +20,14 @@ Differences from upstream cryptofeed (2.4.0 Coinbase, ported to the 3.0 core):
 
 Targets cryptofeed 3.0.1; the Dockerfile asserts the installed version matches.
 
-Based on cryptofeed, Copyright (C) 2017-2026 Bryant Moscon - bmoscon@gmail.com
-Please see the cryptofeed LICENSE file for the terms and conditions associated with this software.
+This file is a derived work of cryptofeed (Coinbase exchange module), Copyright (C) 2017-2026
+Bryant Moscon - bmoscon@gmail.com, licensed AGPL-3.0-or-later (GNU Affero General Public License,
+version 3 or later) with the additional term under section 7(b) that derived works preserve and
+display this attribution:
+
+    "This product includes software developed by Bryant Moscon (https://github.com/bmoscon/cryptofeed)"
+
+See the LICENSE file of the cryptofeed package and docker/cryptofeed/NOTICE.
 """
 
 import logging

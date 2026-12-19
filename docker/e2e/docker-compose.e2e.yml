@@ -40,6 +40,7 @@ services:
       # a COPY of data/deephaven (run.sh prepare): the Deephaven editor writes files back
       - ${E2E_DIR:-/tmp/e2e}/data/deephaven:/data/storage
       - ./docker/deephaven/app.d:/app.d:ro
+      - ${E2E_CONFIG:-./config}:/config:ro   # tickers / exchange facts (lib/feeds_config.py)
   cryptofeed:
     container_name: e2e-cryptofeed
     image: e2e-cryptofeed:final
