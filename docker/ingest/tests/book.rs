@@ -352,3 +352,23 @@ fn kraken_checksum_depends_on_the_trailing_zeros_of_the_text() {
         Outcome::Resubscribe(Reason::Checksum)
     );
 }
+
+#[test]
+fn consecutive_seq_flags_a_jump() {
+    let mut book = Book::new(IncreasingSeq::consecutive(), Config::default());
+    book.apply_snapshot(&snapshot(
+        &levels(&[("99", "1")]),
+        &levels(&[("101", "1")]),
+        seq(100, None),
+        1,
+    ));
+    let bids = levels(&[("98", "1")]);
+    assert!(matches!(
+        book.apply_delta(&delta(&bids, &[], seq(101, None), 2)),
+        Outcome::Applied { .. }
+    ));
+    assert_eq!(
+        book.apply_delta(&delta(&bids, &[], seq(103, None), 3)),
+        Outcome::Resubscribe(Reason::Gap)
+    );
+}

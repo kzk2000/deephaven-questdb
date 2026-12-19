@@ -5,7 +5,7 @@
 //! | Coinbase `level2_batch`, Bitstamp, Binance `depth20`, Hyperliquid `l2Book` | [`NoCheck`] (snapshots, or no sequence documented) | see below |
 //! | OKX `books` | [`PrevEqualsLast`] on `prevSeqId` / `seqId` (the checksum field is deprecated, always 0) | <https://www.okx.com/docs-v5/en/#order-book-trading-market-data-ws-order-book-channel> |
 //! | Deribit `book.<instrument>.<interval>` | [`PrevEqualsLast`] on `prev_change_id` / `change_id` | <https://docs.deribit.com/subscriptions/orderbook/bookinstrument_nameinterval.md> |
-//! | Bybit `orderbook.<depth>.<symbol>` | [`IncreasingSeq`] on `u`; no gap rule or checksum is documented, `u == 1` and every `snapshot` reset the book | <https://bybit-exchange.github.io/docs/v5/websocket/public/orderbook> |
+//! | Bybit `orderbook.<depth>.<symbol>` | [`IncreasingSeq`] on `u` (strictly increasing; no gap rule or checksum is documented, `u == 1` and every `snapshot` reset the book) | <https://bybit-exchange.github.io/docs/v5/websocket/public/orderbook> |
 //! | Kraken `book` | [`ChecksumRule`] with [`kraken_checksum`]: CRC32 of the top 10 asks then top 10 bids as digit strings | <https://docs.kraken.com/exchange/guides/websockets/book-checksum-v2.md> |
 //!
 //! Binance diff streams (`U` / `u` / `pu`,
@@ -91,11 +91,23 @@ impl Integrity for PrevEqualsLast {
 }
 
 /// Update ids only grow (Bybit `u`). Bybit documents neither a step size nor a gap rule, only that
-/// a `snapshot` or `u == 1` replaces the book, so a delta whose id is not above the last one is
-/// ignored as stale and never a gap.
+/// a `snapshot` or `u == 1` replaces the book, so by default a delta whose id is not above the last
+/// one is ignored as stale and a jump is accepted. [`IncreasingSeq::consecutive`] also calls a jump
+/// a gap: on 1,812 recorded `orderbook.1000.BTCUSD` deltas `u` rose by exactly 1 every time, but
+/// that is observed, not promised.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IncreasingSeq {
     last: Option<u64>,
+    consecutive: bool,
+}
+
+impl IncreasingSeq {
+    pub fn consecutive() -> Self {
+        Self {
+            last: None,
+            consecutive: true,
+        }
+    }
 }
 
 impl Integrity for IncreasingSeq {
@@ -109,6 +121,7 @@ impl Integrity for IncreasingSeq {
         };
         match self.last {
             Some(last) if seq <= last => Verdict::Stale,
+            Some(last) if self.consecutive && seq != last + 1 => Verdict::Gap,
             _ => {
                 self.last = Some(seq);
                 Verdict::Apply

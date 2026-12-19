@@ -47,6 +47,8 @@ pub struct Pipeline<I> {
     liquidity: Option<LiquidityRows>,
     aggregated: AggBooks,
     ids: TradeIds,
+    /// Set by `reset`, cleared by the next snapshot: the frozen feed rule applies to it.
+    after_reset: bool,
 }
 
 impl<I: Integrity> Pipeline<I> {
@@ -71,6 +73,7 @@ impl<I: Integrity> Pipeline<I> {
                 .map(|interval| LiquidityRows::new(instrument, spec, interval)),
             aggregated: AggBooks::new(config.aggregated_max_age),
             ids: TradeIds::default(),
+            after_reset: false,
         }
     }
 
@@ -96,12 +99,15 @@ impl<I: Integrity> Pipeline<I> {
     /// `Some(reason)`: the book became invalid, resubscribe this symbol; nothing was published.
     pub fn snapshot(&mut self, event: &BookSnapshot<'_>, out: &mut Vec<Row>) -> Option<Reason> {
         let outcome = self.book.apply_snapshot(event);
-        self.after_apply(outcome, event.stamp, true, out)
+        let first_after_reset = std::mem::take(&mut self.after_reset);
+        // a snapshot that repeats the book as it was before the reset is not a new state
+        let repeated = first_after_reset && outcome == Outcome::Applied { changed: false };
+        self.after_apply(outcome, event.stamp, Some(repeated), out)
     }
 
     pub fn delta(&mut self, event: &BookDelta<'_>, out: &mut Vec<Row>) -> Option<Reason> {
         let outcome = self.book.apply_delta(event);
-        self.after_apply(outcome, event.stamp, false, out)
+        self.after_apply(outcome, event.stamp, None, out)
     }
 
     /// A snapshot of the venue's `sig_figs` aggregated book, native sizes; it only extends liquidity.
@@ -112,6 +118,7 @@ impl<I: Integrity> Pipeline<I> {
 
     /// The connection restarted: wait for a new snapshot and apply the frozen feed rule to it.
     pub fn reset(&mut self) {
+        self.after_reset = true;
         self.book.reset();
         if let Some(orderbook) = &mut self.orderbook {
             orderbook.on_reset();
@@ -150,7 +157,7 @@ impl<I: Integrity> Pipeline<I> {
         &mut self,
         outcome: Outcome,
         stamp: Stamp,
-        snapshot: bool,
+        snapshot: Option<bool>,
         out: &mut Vec<Row>,
     ) -> Option<Reason> {
         let changed = match outcome {
@@ -158,13 +165,17 @@ impl<I: Integrity> Pipeline<I> {
             Outcome::Ignored => return None,
             Outcome::Applied { changed } => changed,
         };
-        // a delta that changed nothing (a heartbeat) is not a new state; every snapshot is one
-        if !changed && !snapshot {
-            return None;
-        }
+        // A delta that changed nothing (a heartbeat) is not a new state. Every snapshot is one except
+        // the repeat of the book as it was before a reconnect (`snapshot == Some(true)`).
         let view = self.book.view()?;
-        if let Some(orderbook) = &mut self.orderbook {
+        if let Some(orderbook) = &mut self.orderbook
+            && (changed || snapshot.is_some())
+        {
+            // it applies the frozen feed rule itself
             out.extend(orderbook.on_book(&view, stamp));
+        }
+        if !changed && snapshot != Some(false) {
+            return None;
         }
         if let Some(liquidity) = &mut self.liquidity {
             out.extend(liquidity.on_book(&view, stamp, Some(&self.aggregated)));
