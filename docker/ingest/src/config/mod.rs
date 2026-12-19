@@ -169,6 +169,10 @@ pub struct BookFacts {
     pub levels: Option<u32>,
     pub whole_book: bool,
     pub note: String,
+    /// `books.depths`: the only depths the venue's channel accepts; empty when absent.
+    pub depths: Vec<u32>,
+    /// `books.aggregated_sig_figs`: extra price-aggregated books (`nSigFigs`); empty when absent.
+    pub aggregated_sig_figs: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -220,10 +224,22 @@ pub struct ExchangePlan {
 }
 
 impl ExchangePlan {
-    /// Whether the book of this exchange is maintained at all: for `orderbooks` rows, or for
-    /// liquidity rows when `orderbook_rows` is off (`INGEST_ORDERBOOKS=0`).
-    pub fn needs_books(&self, orderbook_rows: bool) -> bool {
-        self.channels.books.is_some() && (orderbook_rows || self.channels.liquidity)
+    /// Whether the book of `symbol` must be maintained: for an `orderbooks` row (when
+    /// `orderbook_rows` is on and the symbol is in `books.symbols`), or because liquidity is
+    /// computed from the book (`liquidity` and the symbol is a perpetual; `books:` is irrelevant).
+    pub fn needs_book(&self, symbol: &str, orderbook_rows: bool) -> bool {
+        let for_rows = orderbook_rows
+            && self
+                .channels
+                .books
+                .as_ref()
+                .is_some_and(|b| b.symbols.iter().any(|s| s == symbol));
+        let for_liquidity = self.channels.liquidity
+            && self
+                .symbols
+                .iter()
+                .any(|s| s.symbol == symbol && s.is_perp());
+        for_rows || for_liquidity
     }
 }
 
@@ -260,3 +276,76 @@ impl std::fmt::Display for ConfigError {
 }
 
 impl std::error::Error for ConfigError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exchange(books: bool, liquidity: bool) -> ExchangePlan {
+        let sym = |name: &str| SymbolPlan {
+            exchange: "X".into(),
+            symbol: name.into(),
+            base: "BTC".into(),
+            quote: "USDT".into(),
+            native: name.into(),
+            contract_type: ContractType::Linear,
+            size_unit: SizeUnit::Base,
+            contract_size: ContractSize::Fixed(1.0),
+            dashboards: vec![],
+        };
+        ExchangePlan {
+            name: "X".into(),
+            display_name: "X".into(),
+            color: String::new(),
+            color_alt: String::new(),
+            docs: String::new(),
+            offered: vec![],
+            connection: ConnectionFacts {
+                endpoints: vec![],
+                max_symbols_per_connection: 10,
+                messages_per_second: None,
+                messages_per_minute: None,
+                subscribes_per_hour: None,
+                ping_interval_s: None,
+                heartbeat_interval_s: None,
+                silence_timeout_s: 30.0,
+                instruments_url: None,
+            },
+            book_facts: BookFacts::default(),
+            stale_after_s: 15.0,
+            no_data_note: String::new(),
+            max_age_s: BTreeMap::new(),
+            fees_bps: vec![],
+            channels: ChannelSettings {
+                trades: true,
+                bbo: None,
+                books: books.then(|| BooksSettings {
+                    symbols: vec!["A-PERP".into()],
+                    depth: 20,
+                    interval_ms: 0,
+                }),
+                liquidity,
+            },
+            symbols: vec![sym("A-PERP"), sym("B-PERP")],
+        }
+    }
+
+    #[test]
+    fn needs_book_four_combinations() {
+        // books subset [A], liquidity on: rows only for A, liquidity for both
+        let e = exchange(true, true);
+        assert!(e.needs_book("A-PERP", true) && e.needs_book("B-PERP", true));
+        assert!(e.needs_book("A-PERP", false) && e.needs_book("B-PERP", false));
+        // books on, liquidity off: only A, and only with rows
+        let e = exchange(true, false);
+        assert!(e.needs_book("A-PERP", true) && !e.needs_book("B-PERP", true));
+        assert!(!e.needs_book("A-PERP", false));
+        // books off, liquidity on: all symbols, with or without rows
+        let e = exchange(false, true);
+        assert!(e.needs_book("A-PERP", true) && e.needs_book("B-PERP", false));
+        // neither
+        let e = exchange(false, false);
+        assert!(!e.needs_book("A-PERP", true) && !e.needs_book("B-PERP", false));
+        assert!(!e.needs_book("unknown", true));
+    }
+}
