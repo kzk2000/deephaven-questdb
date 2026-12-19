@@ -20,6 +20,7 @@ symbols:
   - {match: "{base}-{quote}-PERP", native: "{base}{quote}", quote: USDT, contract: linear, unit: BASE}
 books:
   levels: 20                      # docs: partial book depth 5 / 10 / 20 at 100 ms or 500 ms
+  depths: [5, 10, 20]             # the partial book streams accept exactly these depths
   whole_book: false
   note: "Binance's WebSocket partial book is 20 levels per side (about 0.3 bp on BTC); a deeper book needs REST, which is blocked from this host."
 dashboard:
