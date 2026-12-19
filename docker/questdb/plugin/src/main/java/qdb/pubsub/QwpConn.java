@@ -320,7 +320,7 @@ final class QwpConn implements Subscriber, SnapshotBuffer {
         if (HistogramQuery.matches(decoder.sql)) {
             requestId = rid;
             histogramJob = HistogramQuery.run(server.engine, securityContext, decoder.sql.toString(), rid,
-                    decoder.initialCredit, finiteSink, server.histogramPool, cfg.histogramMaxRows);
+                    decoder.initialCredit, finiteSink, server.histogramPool, cfg.histogramMaxRows, cfg.histogramMaxBuckets);
             return;
         }
         Subscribe req;
