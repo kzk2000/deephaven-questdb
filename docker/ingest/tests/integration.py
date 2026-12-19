@@ -219,6 +219,55 @@ def scenario_kill_questdb(env):
     during_outage(env, "QuestDB killed (SIGKILL)", hurt)
 
 
+def scenario_long_outage(env):
+    """QuestDB away for 90 s under load (longer than the 30 s stall rule): the sender keeps retrying, rows go
+    to the spool, nothing is discarded, nothing lost."""
+    env.reset()
+    sf = env.spool("long")
+    count = 40000  # 100 s at 400 rows/s
+    p = env.start_probe("stream", sf=sf, count=count, rate=400, status=os.path.join(env.tmp, "status"))
+    time.sleep(3)
+    env.docker("stop", "-t", "2", env.container)
+    time.sleep(90)
+    env.docker("start", env.container)
+    wait_up(env.addr)
+    out, _ = p.communicate(timeout=300)
+    env.run_probe("recover", sf=sf)
+    env.check(f"QuestDB away for 90 s: all {count} rows stored exactly once, stamps rising", count, count)
+    report(
+        "QuestDB away for 90 s: nothing discarded, the sender was never replaced for a stall",
+        [] if "DONE" in out and "discarded=0 " in out else [f"probe said: {out[-300:]}"],
+    )
+
+
+def scenario_long_outage_kill9(env):
+    """The same outage with kill -9 of the writer in the middle, then a restart of both: only the rows of the
+    last flush window may be missing."""
+    env.reset()
+    sf, status = env.spool("long9"), os.path.join(env.tmp, "status")
+    p = env.start_probe("stream", sf=sf, count=40000, rate=400, status=status)
+    time.sleep(3)
+    env.docker("stop", "-t", "2", env.container)
+    time.sleep(50)  # past the 30 s stall rule
+    _, published_before, _ = read_status(status)
+    p.kill()
+    p.wait()
+    sent, _, _ = read_status(status)
+    env.docker("start", env.container)
+    wait_up(env.addr)
+    env.run_probe("recover", sf=sf)
+    # While QuestDB is down the writer thread sleeps one reconnect backoff (up to ~375 ms) per drive turn, so the rows
+    # that arrive during that sleep are still in the queue when the process is killed: 400 ms of rows (160 at
+    # 400 rows/s) plus the flush window and the status file's lag.
+    env.check("QuestDB away 50 s, writer kill -9, restart of both: published rows stored, no hole or duplicate", published_before)
+    n = len(env.stored())
+    report(
+        "kill -9 during the outage lost at most one reconnect backoff of rows (about 400 ms)",
+        [] if sent - n <= 200 else [f"sent {sent}, stored {n}: {sent - n} missing"],
+        f"{sent - n} missing",
+    )
+
+
 def scenario_terminal(env):
     """Retype a column under the running writer: QuestDB rejects for good; fix it and the rows arrive."""
     env.reset()
@@ -314,6 +363,8 @@ def main():
         scenario_kill9(env)
         scenario_stop_start(env)
         scenario_kill_questdb(env)
+        scenario_long_outage(env)
+        scenario_long_outage_kill9(env)
         scenario_terminal(env)
         if a.python_questdb and a.fresh_questdb:
             wait_up(a.python_questdb)

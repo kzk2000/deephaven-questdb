@@ -71,6 +71,12 @@ pub struct Config {
     pub seed_per_instrument: u32,
     /// Sender replacement after a terminal rejection or a stall: first and longest wait.
     pub rebuild_backoff: (Duration, Duration),
+    /// Longest wait before replacing a sender after a refused or lost connection (a terminal rejection waits up to
+    /// `rebuild_backoff.1`).
+    pub connect_backoff_max: Duration,
+    /// Largest size of the spool on disk. When QuestDB stays away until it is full, publishing fails after
+    /// `sf_append_deadline` (30 s), rows wait in the batch, then the queue, then are dropped and counted `discarded`.
+    pub spool_max_bytes: u64,
     /// How long one connect may block the writer thread (the sender cannot connect in the background).
     pub connect_budget: Duration,
     /// Poll for acknowledgements this often while frames are unacknowledged, and this often when idle.
@@ -80,6 +86,8 @@ pub struct Config {
     pub stall_timeout: Duration,
     /// Shutdown: how long to wait for the last acknowledgements.
     pub close_timeout: Duration,
+    /// Shutdown: the whole stop is abandoned after this (the compose grace period is 30 s).
+    pub stop_timeout: Duration,
 }
 
 impl Config {
@@ -101,11 +109,14 @@ impl Config {
             seed_hours: 6,
             seed_per_instrument: 20_000,
             rebuild_backoff: (Duration::from_secs(1), Duration::from_secs(60)),
+            connect_backoff_max: Duration::from_secs(5),
+            spool_max_bytes: 2 << 30,
             connect_budget: Duration::from_secs(2),
             ack_poll: Duration::from_millis(10),
             idle_poll: Duration::from_millis(200),
             stall_timeout: Duration::from_secs(30),
             close_timeout: Duration::from_secs(5),
+            stop_timeout: Duration::from_secs(20),
         }
     }
 
@@ -113,12 +124,13 @@ impl Config {
     /// the sender itself and sleeps while idle (the background runner wakes up to 20,000 times a second).
     pub fn qwp_conf(&self) -> String {
         let mut conf = format!(
-            "ws::addr={};qwp_ws_progress=manual;sf_dir={};sender_id={};sf_durability=memory;\
+            "ws::addr={};qwp_ws_progress=manual;sf_dir={};sender_id={};sf_durability=memory;sf_max_total_bytes={};\
              reconnect_max_duration_millis={};reconnect_initial_backoff_millis=50;reconnect_max_backoff_millis=250;\
              connect_timeout=1000;",
             self.addr,
             self.sf_dir.display(),
             self.sender_id,
+            self.spool_max_bytes,
             self.connect_budget.as_millis()
         );
         if let Some(token) = &self.token {
