@@ -12,6 +12,12 @@ both ends. Only SELECT statements are sent. Per table it reports:
               time differences. Venues without trade ids (rx-... ids) are compared by count only.
   bbo         match by (symbol, exchange_timestamp): quote differences, rows only on one side.
   orderbooks  match by (symbol, exchange_timestamp): the top --depth levels per side, rows only on one side.
+  perps_liquidity  rows are matched by (symbol, second of exchange_timestamp; receipt second when it is NULL).
+              A pair with the same exchange_timestamp (+-1 us) was computed from the same book message: every
+              column (levels, mid, best bid / ask, spread_bps, reach, USD depth, slippage; NULL must be NULL on
+              both sides) must agree within a relative 1e-9 (--liq-tol), else it is a difference. A pair with
+              different exchange times was computed from different book states: only reported (median
+              relative difference per column group), not counted.
   latency     timestamp (the writer's stamp) - receipt_timestamp, and receipt - exchange time, per database.
 
 Rows within --edge seconds of the window ends are listed apart: the two services start and stop at slightly
@@ -28,7 +34,7 @@ import urllib.parse
 import urllib.request
 
 NS = 1_000_000_000
-TABLES = ("trades", "bbo", "orderbooks")
+TABLES = ("trades", "bbo", "orderbooks", "perps_liquidity")
 
 
 def parse_ns(text):
@@ -282,6 +288,69 @@ def book_equal(depth):
     return eq
 
 
+LIQ_GROUPS = (
+    ("levels", ("bid_levels", "ask_levels")),
+    ("mid/best", ("mid", "best_bid", "best_ask")),
+    ("spread", ("spread_bps",)),
+    ("reach", ("bid_reach_bps", "ask_reach_bps")),
+    ("depth", tuple(f"{s}_usd_{n}bp" for s in ("bid", "ask") for n in (1, 2, 3, 5, 10, 25, 50, 100))),
+    ("slippage", tuple(f"{s}_slip_bps_{n}" for s in ("buy", "sell") for n in ("10k", "50k", "100k", "250k", "500k", "1m", "5m"))),
+)
+LIQ_COLUMNS = tuple(c for _, cols in LIQ_GROUPS for c in cols)
+
+
+def compare_liquidity(rep, live, test, lo, hi, edge, tol):
+    rep.add("== perps_liquidity (matched per symbol and second)")
+    rep.add(f"rows: live {len(live)}, test {len(test)}")
+
+    def key(r):
+        t = r["exchange_timestamp"] if r["exchange_timestamp"] is not None else r["receipt_timestamp"]
+        return (r["symbol"], t // NS)
+
+    a, da = by_key(live, key)
+    b, db_ = by_key(test, key)
+    if da or db_:
+        rep.add(f"several rows in one second (kept the last): live {da}, test {db_}")
+    only_live = [k for k in a if k not in b]
+    only_test = [k for k in b if k not in a]
+    el = [k for k in only_live if edge_of(a[k]["receipt_timestamp"], lo, hi, edge)]
+    et = [k for k in only_test if edge_of(b[k]["receipt_timestamp"], lo, hi, edge)]
+    rep.add(f"only in live: {len(only_live) - len(el)} (+{len(el)} at the edge); "
+            f"only in test: {len(only_test) - len(et)} (+{len(et)} at the edge) (not counted: each side's "
+            f"1 s trigger and book arrival differ)")
+    same_state, other_state = [], []
+    for k in a:
+        if k in b:
+            x, y = a[k], b[k]
+            ex, ey = x["exchange_timestamp"], y["exchange_timestamp"]
+            (same_state if ex is not None and ey is not None and abs(ex - ey) <= 1000 else other_state).append(k)
+    rep.add(f"matched: {len(same_state)} from the same book message, {len(other_state)} from different book states")
+    bad = {}
+    first = None
+    for k in same_state:
+        x, y = a[k], b[k]
+        for c in LIQ_COLUMNS:
+            u, v = x.get(c), y.get(c)
+            if (u is None) != (v is None) or (u is not None and not same(u, v, tol)):
+                bad[c] = bad.get(c, 0) + 1
+                first = first or (k[0], fmt_ns(x["exchange_timestamp"]), c, u, v)
+        if x["contract_type"] != y["contract_type"]:
+            bad["contract_type"] = bad.get("contract_type", 0) + 1
+    rep.add(f"  same-book rows with a differing column: tol {tol:g}; columns: {bad or 'none'}"
+            + (f"; first {first}" if first else ""))
+    rep.diff(sum(bad.values()))
+    for name, cols in LIQ_GROUPS:
+        rel = []
+        for k in other_state:
+            for c in cols:
+                u, v = a[k].get(c), b[k].get(c)
+                if u is not None and v is not None:
+                    rel.append(abs(u - v) / max(1e-12, abs(u), abs(v)))
+        if rel:
+            rep.add(f"  different-book rows, {name}: median relative difference {pct(rel, .5):.3g}, "
+                    f"p90 {pct(rel, .9):.3g} over {len(rel)} values")
+
+
 def latency(rep, label, rows):
     stamp = [r["timestamp"] - r["receipt_timestamp"] for r in rows]
     venue = [r["receipt_timestamp"] - r["exchange_timestamp"] for r in rows if r.get("exchange_timestamp")]
@@ -303,6 +372,7 @@ def main(argv=None):
     p.add_argument("--margin", type=float, default=5.0, help="seconds cut off both ends of the default window")
     p.add_argument("--edge", type=float, default=2.0, help="seconds at the window ends where a missing row is not counted")
     p.add_argument("--depth", type=int, default=20, help="book levels compared per side")
+    p.add_argument("--liq-tol", type=float, default=1e-9, help="relative tolerance of perps_liquidity columns")
     p.add_argument("--tables", default=",".join(TABLES))
     a = p.parse_args(argv)
     live, test = Db(a.live, a.live_token), Db(a.test, a.test_token)
@@ -329,6 +399,8 @@ def main(argv=None):
                   "exchange_timestamp, receipt_timestamp",
         "bbo": "timestamp, symbol, bid, bid_size, ask, ask_size, exchange_timestamp, receipt_timestamp",
         "orderbooks": "timestamp, symbol, bids, asks, exchange_timestamp, receipt_timestamp",
+        "perps_liquidity": "timestamp, symbol, contract_type, " + ", ".join(LIQ_COLUMNS)
+                           + ", exchange_timestamp, receipt_timestamp",
     }
     data = {}
     for t in tables:
@@ -345,6 +417,8 @@ def main(argv=None):
 
         compare_timed(rep, f"orderbooks (top {depth}; conflated, rows are matched by exchange time)",
                       *data["orderbooks"], lo, hi, edge, book_equal(depth), True, state)
+    if "perps_liquidity" in data:
+        compare_liquidity(rep, *data["perps_liquidity"], lo, hi, edge, a.liq_tol)
     rep.add("== latency")
     for t, (lv, ts) in data.items():
         rep.add(f" {t}")
