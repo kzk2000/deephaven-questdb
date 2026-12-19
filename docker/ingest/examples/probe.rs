@@ -134,7 +134,8 @@ fn main() {
     }
     let snap = writer.stop();
     println!(
-        "DONE sent={count} accepted={} published={} unacked={} state={:?} terminals={} rebuilds={}",
+        "DONE sent={count} discarded={} accepted={} published={} unacked={} state={:?} terminals={} rebuilds={}",
+        snap.discarded(),
         snap.channel(ingest::writer::Channel::Trades).accepted,
         snap.published,
         snap.unacked,

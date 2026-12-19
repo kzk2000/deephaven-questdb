@@ -1,0 +1,5 @@
+exchanges/coinbase.yaml: symbols[0].contract_size: must be > 0, got 0
+exchanges/coinbase.yaml: books.levels: must be >= 1, got 0
+exchanges/coinbase.yaml: books.depths[1]: expected an integer, got float (2.5)
+exchanges/coinbase.yaml: books.depths[2]: must be 1..=
+exchanges/coinbase.yaml: books.aggregated_sig_figs[0]: must be 1..=255, got 300

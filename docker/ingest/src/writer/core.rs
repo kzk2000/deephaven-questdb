@@ -208,8 +208,14 @@ impl Core {
             self.past.reconnects += st.reconnects + 1;
             self.past.resent += st.resent;
         }
+        // a refused or lost connection retries soon; only a terminal rejection (a schema to fix) waits long
+        let cap = if state == State::Rejected {
+            self.cfg.rebuild_backoff.1
+        } else {
+            self.cfg.connect_backoff_max
+        };
         self.link = Link::Down {
-            retry_at: now + wait.unwrap_or(self.backoff),
+            retry_at: now + wait.unwrap_or(self.backoff.min(cap)),
         };
         if wait.is_none() {
             self.backoff = (self.backoff * 2).min(self.cfg.rebuild_backoff.1);
@@ -226,7 +232,7 @@ impl Core {
                 log::error!(
                     "QuestDB rejected data for good ({m}): every frame of every table fails on this connection. \
                      Replacing the sender in {:?}; the spool replays once the cause (a table's schema) is fixed",
-                    self.backoff
+                    self.backoff.min(self.cfg.rebuild_backoff.1)
                 );
                 self.go_down(now, State::Rejected);
             }
@@ -234,7 +240,7 @@ impl Core {
                 self.metrics.flush_error();
                 log::warn!(
                     "QuestDB connection failed: {e}; replacing the sender in {:?}",
-                    self.backoff
+                    self.backoff.min(self.cfg.connect_backoff_max)
                 );
                 self.go_down(now, State::Reconnecting);
             }
@@ -268,15 +274,17 @@ impl Core {
 
     fn after_status(&mut self, st: WireStatus, now: Instant) {
         let unacked = st.unacked();
-        let progressed = st.acked != self.last_acked || unacked == 0;
+        // The sender retries a lost connection by itself (QuestDB down): that is not a stall, the frames wait in
+        // the spool. Only a connection that is up and silent is.
+        let reconnecting =
+            st.reconnect_attempts > self.seen_attempts && st.reconnects == self.seen_reconnects;
+        let progressed = st.acked != self.last_acked || unacked == 0 || reconnecting;
         if progressed {
             self.last_progress = now;
             if st.acked != self.last_acked {
                 self.backoff = self.cfg.rebuild_backoff.0;
             }
         }
-        let reconnecting =
-            st.reconnect_attempts > self.seen_attempts && st.reconnects == self.seen_reconnects;
         if reconnecting {
             self.metrics.set_state(State::Reconnecting);
         } else if progressed || st.reconnects > self.seen_reconnects {
@@ -320,20 +328,21 @@ impl Core {
         let mut row_limit = usize::MAX;
         let mut failed = None;
         while done < self.pending.len() {
-            let used = fill_frame(
+            let (used, skipped) = fill_frame(
                 wire.as_mut(),
                 &self.instruments,
                 &self.pending[done..],
                 row_limit,
-                &self.metrics,
             );
             let rows = wire.frame_rows();
             if rows == 0 {
+                skipped.iter().for_each(|c| self.metrics.unsendable(*c));
                 done += used; // everything in this stretch was unsendable
                 continue;
             }
             match wire.publish() {
                 Ok(()) => {
+                    skipped.iter().for_each(|c| self.metrics.unsendable(*c));
                     self.metrics.frame();
                     done += used;
                 }
@@ -344,6 +353,7 @@ impl Core {
                     } else {
                         // one row alone does not fit: skip it
                         log::error!("a row does not fit a QWP frame and is skipped: {m}");
+                        skipped.iter().for_each(|c| self.metrics.unsendable(*c));
                         if let Some(s) = self.pending.get(done) {
                             self.metrics.unsendable(Channel::of(&s.row.data));
                         }
@@ -393,34 +403,35 @@ impl Core {
     }
 }
 
-/// Fill the connection's open frame from `rows`; returns how many rows it consumed (published or skipped as
-/// unsendable). Stops at the frame cap or `row_limit`.
+/// Fill the connection's open frame from `rows`; returns how many rows it consumed (in the frame, or skipped as
+/// unsendable) and the tables of the skipped ones. The caller counts the skipped only once the stretch is settled:
+/// a frame that is thrown away and refilled would count them twice. Stops at the frame cap or `row_limit`.
 fn fill_frame(
     wire: &mut dyn Wire,
     instruments: &Instruments,
     rows: &[Stamped],
     row_limit: usize,
-    metrics: &Metrics,
-) -> usize {
+) -> (usize, Vec<Channel>) {
     let cap = wire.frame_cap();
     let mut used = 0;
+    let mut skipped = Vec::new();
     while used < rows.len() && wire.frame_rows() < row_limit {
         let s = &rows[used];
         let channel = Channel::of(&s.row.data);
         let Some(instrument) = instruments.get(s.row.instrument) else {
-            metrics.unsendable(channel);
+            skipped.push(channel);
             used += 1;
             continue;
         };
         if wire.append(instrument, s).is_err() {
-            metrics.unsendable(channel);
+            skipped.push(channel);
             used += 1;
             continue;
         }
         if wire.frame_len() > cap {
             wire.rewind_row();
             if wire.frame_rows() == 0 {
-                metrics.unsendable(channel); // alone it is over the cap
+                skipped.push(channel); // alone it is over the cap
                 used += 1;
                 continue;
             }
@@ -428,7 +439,7 @@ fn fill_frame(
         }
         used += 1;
     }
-    used
+    (used, skipped)
 }
 
 #[cfg(test)]
@@ -449,6 +460,7 @@ mod tests {
         acked: Option<u64>,
         connects: usize,
         connect_errors: VecDeque<WireError>,
+        attempts: u64,
     }
 
     const ROW_BYTES: usize = 100;
@@ -469,6 +481,9 @@ mod tests {
             self.open.len()
         }
         fn append(&mut self, _: &Instrument, row: &Stamped) -> Result<(), WireError> {
+            if row.row.exchange_time == Some(-1) {
+                return Err(WireError::Other("unencodable".into()));
+            }
             self.open.push(row.clone());
             Ok(())
         }
@@ -500,6 +515,7 @@ mod tests {
             let frames = w.as_ref().map_or(0, |w| w.frames.len() as u64);
             WireStatus {
                 published: frames.checked_sub(1),
+                reconnect_attempts: w.as_ref().map_or(0, |w| w.attempts),
                 acked: w.and_then(|w| w.acked),
                 ..WireStatus::default()
             }
@@ -878,5 +894,80 @@ mod tests {
         f.core.shutdown(f.t0 + ms(1));
         assert_eq!(stamps(&f).len(), 2);
         assert_eq!(f.core.metrics.state(), State::Stopped);
+    }
+
+    #[test]
+    fn a_sender_that_keeps_reconnecting_is_not_a_stalled_one() {
+        let mut f = fixture(FlushPolicy::WhenIdle, 100);
+        let id = f.id;
+        f.core.accept(quote(id));
+        f.core.tick(f.t0); // published, QuestDB then goes away: nothing is acknowledged
+        for s in 1..=120u64 {
+            f.world.lock().unwrap().attempts = s; // one more reconnect attempt every second
+            f.core.tick(f.t0 + Duration::from_secs(s));
+        }
+        assert!(
+            f.core.is_up(),
+            "a 2 minute outage must not replace the sender"
+        );
+        assert_eq!(f.core.metrics.snapshot().stalls, 0);
+        // rows keep reaching the spool, nothing piles up in the batch
+        f.core.accept(quote(id));
+        f.core.tick(f.t0 + Duration::from_secs(121));
+        assert_eq!(f.core.pending_len(), 0);
+        // the attempts stop and the frames stay unacknowledged: now it is a stall
+        f.core.tick(f.t0 + Duration::from_secs(125));
+        f.core.tick(f.t0 + Duration::from_secs(160));
+        assert_eq!(f.core.metrics.snapshot().stalls, 1);
+    }
+
+    #[test]
+    fn plain_connection_failures_retry_within_five_seconds_terminal_ones_wait_longer() {
+        let mut f = fixture(FlushPolicy::WhenIdle, 100);
+        let mut now = f.t0;
+        {
+            let mut w = f.world.lock().unwrap();
+            for _ in 0..8 {
+                w.connect_errors
+                    .push_back(WireError::Other("refused".into()));
+            }
+        }
+        f.core.go_down(now, State::Reconnecting);
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            let Link::Down { retry_at } = f.core.link else {
+                unreachable!("expected down")
+            };
+            waits.push(retry_at - now);
+            now = retry_at;
+            f.core.tick(now); // the connect fails again
+        }
+        let secs: Vec<u64> = waits.iter().map(Duration::as_secs).collect();
+        assert!(secs.iter().all(|s| *s <= 5), "{secs:?}");
+        assert_eq!(secs[..4], [1, 2, 4, 5]);
+    }
+
+    #[test]
+    fn rows_skipped_in_a_frame_that_is_halved_are_counted_once() {
+        let mut f = fixture(FlushPolicy::WhenIdle, 100);
+        let id = f.id;
+        for i in 0..8 {
+            let mut r = quote(id);
+            if i == 1 {
+                r.exchange_time = Some(-1); // cannot be encoded
+            }
+            f.core.accept(r);
+        }
+        f.world
+            .lock()
+            .unwrap()
+            .publish_errors
+            .push_back(WireError::TooLarge("x".into()));
+        f.core.tick(f.t0);
+        assert_eq!(f.core.pending_len(), 0);
+        assert_eq!(
+            f.core.metrics.snapshot().channel(Channel::Bbo).unsendable,
+            1
+        );
     }
 }

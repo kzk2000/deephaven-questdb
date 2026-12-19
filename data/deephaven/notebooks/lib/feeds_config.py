@@ -346,6 +346,29 @@ class _Checker:
             return default
         return v
 
+    def integer(self, key, default=None, minimum=0, required=False):
+        """A whole number >= minimum (20.0 counts, 20.5 does not)."""
+        v = self.get(key, (int, float), default, required, "an integer")
+        if isinstance(v, float):
+            if not v.is_integer():
+                self.err(key, f"expected an integer, got float ({v!r})")
+                return default
+            v = int(v)
+        if v is not default and v < minimum:
+            self.err(key, f"must be >= {minimum}, got {v!r}")
+            return default
+        return v
+
+    def integers(self, key, maximum):
+        """A list of whole numbers from 1 to maximum."""
+        for n, item in enumerate(self.get(key, list, None, label="a list") or ()):
+            if isinstance(item, bool) or not isinstance(item, int):
+                self.err(
+                    f"{key}[{n}]", f"expected an integer, got {type(item).__name__} ({item!r})"
+                )
+            elif not 1 <= item <= maximum:
+                self.err(f"{key}[{n}]", f"must be 1..={maximum}, got {item}")
+
     def strings(self, key, allowed=None, required=False):
         v = self.get(key, list, None, required, "a list")
         out = []
@@ -396,6 +419,9 @@ def _rule(raw, c: _Checker, n: int) -> Rule | None:
     if isinstance(size, str) and size != FROM_INSTRUMENTS:
         r.err("contract_size", f"{size!r} must be a number or {FROM_INSTRUMENTS}")
         return None
+    if not isinstance(size, str) and size <= 0:
+        r.err("contract_size", f"must be > 0, got {size!r}")
+        return None
     if None in (match, native, quote, contract, unit):
         return None
     for key, text in (("match", match), ("native", native)):
@@ -430,9 +456,7 @@ def _exchange(path: Path, errors: list) -> Exchange | None:
     for key, url in endpoints.items():
         if not (isinstance(url, str) and url.startswith(("wss://", "ws://"))):
             cc.err(f"endpoints.{key}", "expected a ws:// or wss:// URL")
-    per_conn = cc.get("max_symbols_per_connection", int, required=True)
-    if per_conn is not None and per_conn < 1:
-        cc.err("max_symbols_per_connection", "must be >= 1")
+    per_conn = cc.integer("max_symbols_per_connection", minimum=1, required=True)
     for key in (
         "messages_per_second",
         "messages_per_minute",
@@ -461,11 +485,11 @@ def _exchange(path: Path, errors: list) -> Exchange | None:
         c.err("symbols", f"two rules match {key!r}")
 
     bc = c.sub("books")
-    levels = bc.get("levels", int)
+    levels = bc.integer("levels", minimum=1)
     whole = bc.get("whole_book", bool, False)
     note = bc.get("note", str, "")
-    bc.get("depths", list)
-    bc.get("aggregated_sig_figs", list)
+    bc.integers("depths", 2**32 - 1)
+    bc.integers("aggregated_sig_figs", 255)
     bc.finish()
 
     dc = c.sub("dashboard")
@@ -567,7 +591,7 @@ def _venue(raw, n: int, exchanges: dict, defaults: dict, errors: list) -> Venue 
     bbo_raw = c.get("bbo", (bool, dict), False, label="true, false or {conflate_ms: N}")
     books_raw = c.get("books", (bool, dict), False, label="true, false or a mapping")
     liquidity = c.get("liquidity", bool, False)
-    per_conn = c.get("max_symbols_per_connection", int)
+    per_conn = c.integer("max_symbols_per_connection", minimum=1)
     c.finish()
     if ex is None:
         return None
@@ -586,8 +610,8 @@ def _venue(raw, n: int, exchanges: dict, defaults: dict, errors: list) -> Venue 
     for on, channel in (
         (trades, "trades"),
         (liquidity, "liquidity"),
-        (bbo_raw, "bbo"),
-        (books_raw, "books"),
+        (bbo_raw is not False, "bbo"),
+        (books_raw is not False, "books"),
     ):
         if on and channel not in ex.channels:
             c.err(channel, f"{ex.name} has no {channel} channel")
@@ -595,23 +619,18 @@ def _venue(raw, n: int, exchanges: dict, defaults: dict, errors: list) -> Venue 
         c.err("liquidity", "only perpetual contracts have liquidity rows")
 
     bbo = None
-    if bbo_raw:
+    if bbo_raw is not False:  # an empty mapping switches it on with the defaults
         b = _Checker({} if bbo_raw is True else bbo_raw, "feeds.yaml", errors, f"venues[{n}].bbo.")
-        bbo = b.number(
-            "conflate_ms",
-            (defaults.get("bbo") or {}).get("conflate_ms", 0),
-            minimum=0,
-            strict=False,
-        )
+        bbo = b.integer("conflate_ms", (defaults.get("bbo") or {}).get("conflate_ms", 0))
         b.finish()
     books = None
-    if books_raw:
+    if books_raw is not False:
         b = _Checker(
             {} if books_raw is True else books_raw, "feeds.yaml", errors, f"venues[{n}].books."
         )
         dbooks = defaults.get("books") or {}
-        depth = b.number("depth", dbooks.get("depth", 20), minimum=1, strict=False)
-        interval = b.number("interval_ms", dbooks.get("interval_ms", 50), minimum=0, strict=False)
+        depth = b.integer("depth", dbooks.get("depth", 20), minimum=1)
+        interval = b.integer("interval_ms", dbooks.get("interval_ms", 50))
         subset = b.strings("symbols")
         b.finish()
         for k, s in enumerate(subset):
@@ -646,7 +665,7 @@ def _build(directory: Path, xdir: Path) -> FeedsConfig:
     for key, fields in (("books", ("depth", "interval_ms")), ("bbo", ("conflate_ms",))):
         sc = dc.sub(key)
         for f in fields:
-            sc.number(f, minimum=0, strict=False)
+            sc.integer(f, minimum=1 if f == "depth" else 0)
         sc.finish()
     stats = dc.number("stats_seconds", 10)
     hc = dc.sub("health")

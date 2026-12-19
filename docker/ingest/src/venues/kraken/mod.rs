@@ -47,7 +47,8 @@ use compact_str::format_compact;
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use std::fmt;
-use wire::{AckResult, Elem, Envelope, Levels, RawTicker, RawTrade, each, number, rfc3339};
+use super::iso::parse_ns;
+use wire::{AckResult, Elem, Envelope, Levels, RawTicker, RawTrade, each, number};
 
 pub struct Kraken;
 
@@ -409,7 +410,7 @@ impl<'de> Elem<'de> for TickerElem<'_> {
 
 fn stamp(timestamp: Option<&str>, receipt: Nanos) -> Stamp {
     Stamp {
-        exchange: timestamp.and_then(rfc3339),
+        exchange: timestamp.and_then(parse_ns),
         receipt,
     }
 }

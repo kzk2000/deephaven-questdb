@@ -14,6 +14,7 @@ use crate::sql::Sql;
 use crate::time::SharedClock;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{
     Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError, sync_channel,
 };
@@ -74,6 +75,8 @@ impl fmt::Display for StartError {
 impl std::error::Error for StartError {}
 
 pub struct Writer {
+    stop: Arc<AtomicBool>,
+    stop_timeout: Duration,
     feed: Feed,
     metrics: Arc<Metrics>,
     thread: Option<JoinHandle<()>>,
@@ -124,6 +127,8 @@ impl Writer {
         );
 
         let (tx, rx) = sync_channel(cfg.queue_capacity);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_timeout = cfg.stop_timeout;
         let mut core = Core::new(
             cfg,
             instruments,
@@ -136,9 +141,14 @@ impl Writer {
         core.attach(wire, Instant::now());
         let thread = std::thread::Builder::new()
             .name("writer".into())
-            .spawn(move || run(core, &rx))
+            .spawn({
+                let stop = Arc::clone(&stop);
+                move || run(core, &rx, &stop)
+            })
             .map_err(StartError::Thread)?;
         Ok(Self {
+            stop,
+            stop_timeout,
             feed: Feed {
                 tx,
                 metrics: Arc::clone(&metrics),
@@ -173,11 +183,26 @@ impl Writer {
         self.metrics.snapshot()
     }
 
+    /// Raise the stop flag (the loop sees it in every branch, also when the queue is full) and wait for the thread,
+    /// but never longer than `stop_timeout`: a stuck connect must not outlast the container's grace period.
     fn shut(&mut self) {
-        if let Some(thread) = self.thread.take() {
-            let _ = self.feed.tx.send(Msg::Stop);
-            let _ = thread.join();
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = self.feed.tx.try_send(Msg::Stop); // only wakes the thread; a full queue wakes it anyway
+        let end = Instant::now() + self.stop_timeout;
+        while !thread.is_finished() {
+            if Instant::now() >= end {
+                log::error!(
+                    "the writer did not stop within {:?}; leaving it (published rows stay in the spool)",
+                    self.stop_timeout
+                );
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
+        let _ = thread.join();
     }
 }
 
@@ -188,9 +213,9 @@ impl Drop for Writer {
 }
 
 /// The writer thread: block on the queue, take what is there, let the core decide.
-fn run(mut core: Core, rx: &Receiver<Msg>) {
+fn run(mut core: Core, rx: &Receiver<Msg>, stop_flag: &AtomicBool) {
     let mut stop = false;
-    while !stop {
+    while !stop && !stop_flag.load(Ordering::SeqCst) {
         let now = Instant::now();
         if core.has_room() {
             let wait = core.next_deadline(now).saturating_duration_since(now);
@@ -219,7 +244,23 @@ fn run(mut core: Core, rx: &Receiver<Msg>) {
         core.tick(Instant::now());
         core.metrics.set_pending(core.pending_len());
     }
+    // what is still queued goes into the last batch, as far as it has room
+    let mut unread = 0usize;
+    while let Ok(msg) = rx.try_recv() {
+        if let Msg::Row(row) = msg {
+            core.metrics.queue_out();
+            if core.has_room() {
+                core.accept(row);
+            } else {
+                unread += 1;
+            }
+        }
+    }
     core.shutdown(Instant::now());
+    let lost = core.pending_len() + unread;
+    if lost > 0 {
+        log::error!("{lost} rows were not published at shutdown ({unread} never left the queue)");
+    }
 }
 
 /// Hand a message to the core; true for `Stop`.
@@ -294,5 +335,57 @@ mod tests {
         drop(rx);
         assert!(!feed.send(quote()));
         assert_eq!(metrics.snapshot().discarded(), 1);
+    }
+
+    #[test]
+    fn stop_is_seen_while_the_batch_is_full_and_the_queue_is_full() {
+        use super::super::wire::Wire;
+        // a connector that never connects: the batch fills, then the queue
+        struct Never;
+        impl Connector for Never {
+            fn connect(&mut self) -> Result<Box<dyn Wire>, WireError> {
+                Err(WireError::Other("down".into()))
+            }
+        }
+        let q = quote();
+        let mut cfg = Config::new("x:1", "/tmp/unused", "t");
+        cfg.max_pending = 5;
+        cfg.queue_capacity = 8;
+        cfg.stop_timeout = Duration::from_secs(5);
+        let (tx, rx) = sync_channel(cfg.queue_capacity);
+        let metrics = Arc::new(Metrics::default());
+        let core = Core::new(
+            cfg.clone(),
+            Arc::new(Instruments::default()),
+            Stamper::new(crate::time::system()),
+            TradeGuard::new(0, 10),
+            Arc::clone(&metrics),
+            Box::new(Never),
+            Instant::now(),
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || run(core, &rx, &stop)
+        });
+        let feed = Feed {
+            tx,
+            metrics: Arc::clone(&metrics),
+        };
+        for _ in 0..100 {
+            feed.send(q.clone());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let began = Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        let _ = feed.tx.try_send(Msg::Stop);
+        while !handle.is_finished() && began.elapsed() < Duration::from_secs(4) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            handle.is_finished(),
+            "the writer thread did not see the stop flag"
+        );
+        let _ = handle.join();
     }
 }
