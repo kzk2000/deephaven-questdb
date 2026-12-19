@@ -9,8 +9,7 @@ instead of one per node. Each node keeps about 1 KB on local disk per remote par
 `SELECT tier_status()` answers "cold storage is not enabled". Local Parquet needs only a policy
 (`ALTER TABLE t SET STORAGE POLICY(TO PARQUET 1 DAY)`, see [STORAGE_POLICY.md](STORAGE_POLICY.md));
 the remote stages need `make cold-up` first (below). Code: `docker/questdb/plugin/src/main/java/qdb/tier/`
-plus the patch's `RemotePartitions`. In 10.2.0 the WAL-table `TO PARQUET` step goes through
-QuestDB's own compaction job (`tryRequestParquetConversion`); the remote stages are unchanged.
+plus the patch's `RemotePartitions`.
 
 ```sql
 ALTER TABLE trades SET STORAGE POLICY(TO PARQUET 1 DAY, TO REMOTE 7 DAYS, DROP REMOTE 1 YEAR);
@@ -153,10 +152,11 @@ conditional writes (`If-None-Match` / `If-Match`), which turns the lease and the
 updates into compare-and-swap. On stores that ignore them (rclone's server, some gateways), the
 agent reads the lease back after a 2-second pause, so two contenders settle on one leader.
 
-## Tested (2026-10-22, QuestDB 10.0.1 + questdb-patches, outside Docker; `plugin/test/tier/`)
+## Tests (`plugin/test/tier/`)
 
-All checks below were run with two nodes, then three, sharing one bucket (rclone's S3 server)
-through a read-only rclone mount. `e2e.py` passed 61 of 61 checks in 3 consecutive runs:
+`e2e.py` runs the checks below with two nodes, then three, sharing one bucket (rclone's S3 server) through a
+read-only rclone mount; how to run it: [test/tier/README.md](plugin/test/tier/README.md). It passed on every
+QuestDB version the patch was rebased onto, last on 10.3.0 (2026-12-14).
 
 - **Policy:** syntax, validation and `SHOW CREATE TABLE` round-trip. The policy reaches the other
   node through the bucket.
@@ -187,14 +187,12 @@ through a read-only rclone mount. `e2e.py` passed 61 of 61 checks in 3 consecuti
   the table the other follower refused.
 - **Guard:** `TO REMOTE` is rejected on a node without cold storage.
 
-`stress.py`: for 90 s, about 2,800 inserts went to both nodes, a third of them late rows into old
-(remote) partitions, while the agents cycled. Row counts and values were exact on both nodes, no
-table was suspended, and the 13 remote partitions converged on both. The storage-policy checks
-(`questdb-patches/test/storage_policy.sh`) pass 31 of 31 on the same build.
+`stress.py` inserts into both nodes for 90 s, a third of the rows late into old (remote) partitions, while the
+agents cycle: row counts and values stay exact on both nodes and no table is suspended (10.2.0, 2026-12-05: 2,284
+inserts, 761 late, 27,364 rows identical on both nodes).
 
-**Not run in that 10.0.1-era session (historical):** the Docker build and `docker-compose.cold.yml`
-(no registry or Maven access there; the image and the in-image tests ran later, see "Current
-validation"), real AWS/MinIO, and cold storage with `qdb.acl` on.
+Not tested: real AWS S3 / MinIO, and cold storage together with `qdb.acl`. These are bounded test results, not
+proof against all failures.
 
 ## Differences from Enterprise and limits
 
@@ -214,16 +212,7 @@ validation"), real AWS/MinIO, and cold storage with `qdb.acl` on.
 - **Cold storage needs the patched QuestDB** (`QUESTDB_FLAVOR=patched`, the default). With
   `QUESTDB_FLAVOR=stock` and `QDB_TIER_ENABLED=true`, the server refuses to start.
 
-## Current validation and data-loss fix
+## `DROP REMOTE` never drops data that was not uploaded
 
-The October 26 review fixed the case where an already-expired local partition
-could be dropped before upload. `DROP REMOTE` now requires a verified remote
-partition with no pending adoption; expired local data goes through upload and
-adoption before a later cycle can drop it. This does not replace local TTL.
-
-On the 10.2.0 test image (2026-12-05) `e2e.py` passed (ALL PASSED, 302 s) and `stress.py` passed
-(2,284 inserts, 761 late into old partitions, 27,364 rows exact on both nodes, A == B).
-On the 10.1.0 image, 61 functional checks passed, followed by a stress run with
-3,263 inserts (1,087 late writes), equal values and exactly 28,343 rows on both
-nodes. These are bounded test results, not proof against all failures. The
-October 2026 review report that summarized the evidence is retired (see `docs/history/README.md`).
+`DROP REMOTE` requires a verified remote partition with no pending adoption: a local partition that is already past
+the drop age goes through upload and adoption before a later cycle can drop it. It does not replace local TTL.

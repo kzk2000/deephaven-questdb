@@ -1,10 +1,8 @@
 # Multi-tenant mode: single sign-on, a Deephaven server per user
 
-The current custom images are `questdb-pubsub:10.3.0` and `deephaven-qdb:43.1`.
-See [current architecture and validation](../../docs/CURRENT_STATUS.md) for the complete
-stack and known gaps. The tenant stack is not running by default and its volumes were removed
-(2026-12-05); the commands here describe a normal installation, and parts of this README
-describe past test deployments (marked as such).
+The tenant stack replaces the base stack: the same QuestDB and ingest, with sign-in, access control and one
+Deephaven container per user in place of the shared anonymous server
+([architecture](../../docs/architecture.md#base-and-tenant-modes)).
 
 ```
 browser ─▶ traefik :8000 ─┬─ dh.localhost           ─▶ portal         ┐ every request: forward-auth
@@ -62,29 +60,16 @@ make tenants-down                   # stop all deployments from this checkout; r
 
 ## Shared notebooks
 
-The File Explorer's `notebooks/shared/` directory is a read-only mount of the
-repository scripts. It contains six main entry points:
-
-- `perps_dashboard.py`: liquidity, prices, basis and flow.
-- `ingest_dashboard.py`: worker health and ingestion metrics.
-- `trades_live_push.py`: recent trades through Java push.
-- `orderbooks_live.py`: live order books through the Java TableDataService.
-- `trades_chart_live.py`: TradingView charts.
-- `crossarb_dashboard.py`: cross-exchange arbitrage board.
-
-`examples/portal_publish_demo.py` is the synthetic dashboard used for the publishing walkthrough below.
-
-`examples/` contains static snapshots and alternate trade-table demos. `lib/`
-contains support modules, available by their existing import names (`qdb`,
-`qdb_live`, `qdb_feed`, etc.). Run a dashboard from the File Explorer or with:
+The File Explorer's `notebooks/shared/` directory is a read-only mount of the repository's notebooks
+([list](../../data/deephaven/notebooks/README.txt), [guide](../../docs/notebooks.md)); `lib/` modules are
+importable by name (`qdb`, `qdb_live`, `qdb_feed`, ...). Run a dashboard from the File Explorer or with:
 
 ```python
 exec(open('/data/storage/notebooks/shared/perps_dashboard.py').read())
 ```
 
-Save your own scripts outside `shared/`; they live in `dhdata-<user>`. Refresh the
-File Explorer after repository updates, and reopen relocated example files.
-Restarting a server preserves files but loses the live session's variables.
+Save your own scripts outside `shared/`; they live in the volume `dhdata-<user>`. Restarting a server keeps the
+files but loses the live session's variables.
 
 ## Okta (or any OIDC provider) instead of Keycloak
 
@@ -160,7 +145,7 @@ in the portal. One tool registry (`tools.py`) serves both entry points:
 - Not exposed: other users' servers or files, admin actions, QuestDB writes. Code Claude runs has the same
   power as code the user types in the Code Studio (the user's own container and grants), and every tool call
   is logged with its outcome (`tool <chat|mcp> <user> <tool> ... -> ok|error|unknown-tool|bad-arguments|exception ...`, arguments cut to 80 characters).
-- Tests: the full portal suite is `python -m unittest discover -s docker/portal/test` (96 test methods in 7 files at 2026-12-19: audit fixes, audit portal, security, rotation, preview, publishing, claude; no Docker; `test_preview` needs `npm ci && npm run build` in `frontend/`). `test/spoof_checks.sh <user>` checks header spoofing against a running tenants stack and exits 1 on any failure. `test_claude.py` alone covers OAuth, MCP protocol, tools and chat. Bad input to the portal's JSON endpoints returns 400. App keys rotate only when a user loses access, asynchronously, and the sweep retries (`rotate_pending`).
+- Bad input to the portal's JSON endpoints returns 400.
 
 ## Published apps (persistent queries for Community)
 
@@ -261,7 +246,7 @@ A user (or Claude, `app_publish`) publishes a notebook as an always-on app; view
 
 The other `PORTAL_*` variables are described where they are used (setup, apps, Claude, MCP); the full list with defaults is `docker/portal/config.py`.
 
-## Hardening (audit 2026-12)
+## Hardening
 
 | Check | Behaviour |
 | --- | --- |
@@ -279,14 +264,16 @@ and the push gateway). A user disabled in the IdP only (not through `sso-user.sh
 which offboards at once. The IDE link carries the server key as `/ide/?psk=` (also in browser history; the patch has no
 header path): it is per server, rotated on restart (a stopped server is recreated when it starts), kept out of the portal log, and the page sends `Referrer-Policy: no-referrer`.
 
-## Tested (2026-10-17, stand-in images built from the same releases; not re-run on QuestDB 10.2.0 / Deephaven 43.1)
+## Tests
 
-Sign-in via Keycloak (users in `qdb-quant`, `qdb-research`, `qdb-marketing`, `qdb-admin`, none):
-own server opens, others' 403, admin opens all, no-group user gets "no access"; per-group QuestDB
-reads inside the servers (quant all, research `trades` only, marketing nothing); forged identity
-headers ignored from outside and refused from inside the Docker network; group added in
-Keycloak → new token in the running server; `disable` → sign-in refused, server stopped;
-sign-out ends access. Scripts: `docker/portal/test/`.
+- Unit tests, no Docker: `python -m unittest discover -s docker/portal/test` (`test_preview` needs
+  `npm ci && npm run build` in `frontend/` first; `test_claude.py` covers OAuth, the MCP protocol, tools and chat).
+- Against a running tenant stack: `test/spoof_checks.sh <user>` (header spoofing, exits 1 on any failure) and
+  `test/e2e_sso.py` (browser sign-in). The access matrix to re-check after an upgrade: own server opens, others'
+  403, admin opens all, a user without a `qdb-*` group gets "no access"; per-group QuestDB reads inside the servers;
+  forged identity headers ignored from outside and refused from inside the Docker network; a group added in
+  Keycloak reaches the running server as a new token; `disable` refuses sign-in and stops the server; a grant
+  revoked mid-stream ends the stream; an expired token cannot reconnect.
 
 ## Data Workspace preview
 
@@ -319,19 +306,6 @@ connect to QuestDB or any external feed.
 6. Save edits to the personal notebook and publish the same app name to create
    a new version. The existing app remains frozen until that publish. Publishing
    currently redeploys the app and can interrupt its viewers.
-
-In the October 2026 local review deployment (no longer running; its volumes were removed
-2026-12-05) this example was published by `ops` as `synthetic-market-demo`, shared with
-signed-in users, at `http://dh.localhost:8000/apps/synthetic-market-demo`. The personal
-workspace URL `http://ops.dh.localhost:8000/iframe/widget/?name=demo_dashboard` is the editable
-workspace output; it is separate from the published app URL.
-
-End-to-end verification (October 2026) executed the notebook in the personal workspace, checked
-its table row counts, submitted the actual publishing form, and verified both
-Plotly charts and both populated tables in the published Deephaven iframe.
-A startup race found during this check was repaired: a successful notebook receipt
-no longer reports the app as running while Docker health is still starting,
-because Traefik has not yet made that container routable.
 
 For an app you own, **Publish update** opens the publishing form with its app name,
 current source notebook, title, and existing viewers prefilled. Review those values
