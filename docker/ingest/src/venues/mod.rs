@@ -33,6 +33,7 @@ pub mod testkit;
 
 use crate::book::BookView;
 use crate::book::rules::{Integrity, Verdict};
+use crate::config::BookFacts;
 use crate::derive::liquidity::Pair;
 use crate::derive::pipeline::PipelineConfig;
 use crate::events::{BookDelta, BookSnapshot, Marks, QuoteEvent, TradeEvent};
@@ -138,6 +139,8 @@ pub struct Connection {
     pub url: String,
     pub members: Vec<Member>,
     pub limits: Limits,
+    /// `books:` of the exchange file (levels, aggregated sig figs, depths): facts the adapter must not hard-code.
+    pub book_facts: BookFacts,
     /// `options:` of the venue block in feeds.yaml, parsed by the adapter.
     pub options: Map<String, Value>,
     pub instruments: Arc<Instruments>,
@@ -161,7 +164,7 @@ pub trait Adapter: Send + Sync {
     }
 
     /// Venue specifics of the derivation (book depth kept, crossed rules, buffering before a REST snapshot).
-    fn tune(&self, config: PipelineConfig) -> PipelineConfig {
+    fn tune(&self, config: PipelineConfig, _facts: &BookFacts) -> PipelineConfig {
         config
     }
 
