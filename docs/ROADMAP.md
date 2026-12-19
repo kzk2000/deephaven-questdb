@@ -19,8 +19,6 @@ Open work only. Finished work is described in the guides ([index](README.md)); g
   recovered ([QuestDB plugin, Limits](../docker/questdb/plugin/README.md#limits)).
 - A principal with any insert grant can make ingestion auto-create an empty table of any name (same section).
 - A snapshot runs on the single pub/sub thread: a very large one delays other subscribers for the length of its scan.
-- Ingest: the end-to-end latency and CPU of the Rust service have not been measured against the previous ingest
-  (`docker/e2e/latency_run.sh`, [docker/e2e](../docker/e2e/README.md)).
 - Portal: app-key rotation, runtime revocation and an external Claude / MCP session have unit coverage only; an
   established data stream outlives browser logout.
 - Live venue data is checked by the health check per venue and table, not per instrument.

@@ -144,7 +144,7 @@ def test_build_specs_only_for_symbols_the_venue_lists():
 
 
 def test_hyperliquid_perps_are_linear_base_coin_despite_the_usd_suffix():
-    # cryptofeed calls them BTC-USD-PERP; inferring "inverse" from that suffix would divide a
+    # the venue calls them BTC-USD-PERP; inferring "inverse" from that suffix would divide a
     # base-coin size by the price
     venue = perps.VENUES["hyperliquid"]
     specs = perps.build_specs(venue, available=["BTC-USD-PERP", "ETH-USD-PERP", "DOGE-USD-PERP"])

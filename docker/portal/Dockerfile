@@ -1,13 +1,13 @@
 # Multi-tenant entry point (portal.py + the Claude modules). pydeephaven runs Claude's code in a
 # user's Deephaven session; it must match the server version (deephaven-qdb:43.1).
-FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS frontend
+FROM node:26.15.0-alpine@sha256:df75aada7d777a1df91caffb68473c444bd6c9704280d878e6d66b4f638a58d3 AS frontend
 WORKDIR /frontend
 COPY frontend/package*.json ./
 RUN npm ci --no-audit --no-fund
 COPY frontend/ ./
 RUN npm run build
 
-FROM node:26.15.0-alpine@sha256:86e5f875d14818ce8131f24a3e8936c20694140045b8f03b645e60534852424e AS ide
+FROM node:26.15.0-alpine@sha256:df75aada7d777a1df91caffb68473c444bd6c9704280d878e6d66b4f638a58d3 AS ide
 RUN apk add --no-cache git
 WORKDIR /ide
 # Match the frontend bundled with deephaven-qdb:43.1 exactly.

@@ -24,7 +24,7 @@ for d in sys.argv[1:]:
     v, p, c = (json.load(open(f"{d}/{n}.json")) for n in ("visible", "probe", "cpu"))
     print(
         f"== {d}  window {c['seconds']:.0f}s  cpu(cores) qdb {c['e2e-questdb']} dh {c['e2e-deephaven']} "
-        f"ingest {c.get('e2e-ingest', c.get('e2e-cryptofeed'))}  poll {v['_poll_interval_ms']} ms"
+        f"ingest {c['e2e-ingest']}  poll {v['_poll_interval_ms']} ms"
     )
     print("   ms p50/p90/p99/p99.9/max")
     for t, (tds, push) in TAB.items():

@@ -5,7 +5,6 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 rand() { python3 -c "import secrets;print(secrets.token_urlsafe(${1:-32}))"; }
 touch .env
-docker/portal/env-migrate.sh .env      # CRYPTOFEED_TOKEN of an older .env becomes INGEST_TOKEN
 add() { grep -q "^$1=" .env || { echo "$1=$2" >> .env; echo "  .env: $1 set"; }; }
 add COMPOSE_PROFILES keycloak                 # the bundled identity provider; remove to use Okta & co
 add QDB_JWT_SECRET "$(rand)"                  # QuestDB verifies user/service tokens with it
