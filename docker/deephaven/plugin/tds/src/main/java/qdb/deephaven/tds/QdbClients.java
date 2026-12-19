@@ -8,8 +8,6 @@ import qdb.deephaven.common.QdbToken;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /**
@@ -19,16 +17,13 @@ import java.util.function.Consumer;
 final class QdbClients {
     private final String host;
     private final int queryPort, pubsubPort;
-    private final ArrayBlockingQueue<QwpQueryClient> idle;
-    private final AtomicInteger open = new AtomicInteger();
-    private final int max;
+    private final ClientPool<QwpQueryClient> pool;
 
     QdbClients(String host, int queryPort, int pubsubPort, int poolSize) {
         this.host = host;
         this.queryPort = queryPort;
         this.pubsubPort = pubsubPort;
-        this.max = poolSize;
-        this.idle = new ArrayBlockingQueue<>(poolSize);
+        this.pool = new ClientPool<>(poolSize, () -> connect(host, queryPort));
     }
 
     private static QwpQueryClient connect(String host, int port) {
@@ -41,28 +36,11 @@ final class QdbClients {
         return c;
     }
 
-    private QwpQueryClient borrow() throws InterruptedException {
-        QwpQueryClient c = idle.poll();
-        if (c != null) {
-            return c;
-        }
-        if (open.incrementAndGet() <= max) {
-            try {
-                return connect(host, queryPort);
-            } catch (RuntimeException e) {
-                open.decrementAndGet();
-                throw e;
-            }
-        }
-        open.decrementAndGet();
-        return idle.take();
-    }
-
     /** runs {@code sql} on a pooled client, batches to {@code sink}; a failing client is dropped */
     void query(String sql, Consumer<QwpColumnBatch> sink) throws IOException {
         QwpQueryClient c;
         try {
-            c = borrow();
+            c = pool.borrow();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IOException(e);
@@ -73,27 +51,16 @@ final class QdbClients {
             ok = true;
         } finally {
             if (ok) {
-                idle.offer(c);
+                pool.release(c);
             } else {
-                open.decrementAndGet();
-                try {
-                    c.close();
-                } catch (Throwable ignored) {
-                }
+                pool.discard(c);
             }
         }
     }
 
     /** closes the pooled connections (those borrowed right now close when their query ends and fails or is dropped) */
     void close() {
-        QwpQueryClient c;
-        while ((c = idle.poll()) != null) {
-            open.decrementAndGet();
-            try {
-                c.close();
-            } catch (Throwable ignored) {
-            }
-        }
+        pool.close();
     }
 
     /** a query on the pub/sub port (HISTOGRAM) on its own connection */
