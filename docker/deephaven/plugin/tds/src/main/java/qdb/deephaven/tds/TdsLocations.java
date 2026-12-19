@@ -99,6 +99,7 @@ final class TdsLocations {
     static final class Location extends AbstractTableLocation {
         private final Source src;
         private long published = -1;
+        private volatile io.deephaven.engine.table.impl.locations.TableDataException failure;
 
         Location(TableKey tk, TableLocationKey key, Source src) {
             super(tk, key, true);
@@ -111,6 +112,15 @@ final class TdsLocations {
                 published = size;
                 handleUpdate(RowSetFactory.flat(size), System.currentTimeMillis());
             }
+        }
+
+        /**
+         * the table can never grow again: listeners (the Deephaven table) get the failure now, a table that
+         * subscribes later (first use after the failure) gets it when it activates
+         */
+        void fail(Exception cause) {
+            failure = new io.deephaven.engine.table.impl.locations.TableDataException(cause.getMessage(), cause);
+            activationFailed(TOKEN, failure);
         }
 
         @Override
@@ -145,6 +155,11 @@ final class TdsLocations {
 
         @Override
         protected void activateUnderlyingDataSource() {
+            var f = failure;
+            if (f != null) {
+                activationFailed(TOKEN, f);
+                return;
+            }
             publish(src.size());
             activationSuccessful(TOKEN);
         }

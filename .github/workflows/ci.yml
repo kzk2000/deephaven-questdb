@@ -236,6 +236,8 @@ jobs:
           cd docker/cryptofeed/src
           python -c "import init_questdb_tables as i; i.init_tables('localhost')"
       - name: cryptofeed integration and simulation tests
+        env:
+          QDB_TEST_ALLOW_DEFAULT_PORTS: "1"  # CI's throwaway QuestDB on the default ports
         run: python -m pytest docker/cryptofeed/tests/integration docker/cryptofeed/tests/simulation -q -rs
       - name: qdb.pubsub checks
         env:

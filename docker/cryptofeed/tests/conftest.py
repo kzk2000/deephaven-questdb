@@ -30,6 +30,34 @@ TEST_HOST = os.environ.get("QUESTDB_TEST_HOST", "localhost")
 TEST_PORT = int(os.environ.get("QUESTDB_TEST_PORT", "9000"))
 
 
+# the stack's published QuestDB ports: tests that write there write to the live database
+LIVE_PORTS = (8812, 9000, 9009, 9010)
+
+
+def refuses_live_target(host, port, allow=None):
+    """Message when `host:port` looks like the live QuestDB (default ports on this machine) and
+    QDB_TEST_ALLOW_DEFAULT_PORTS is not 1 (CI's throwaway QuestDB), else None."""
+    allow = os.environ.get("QDB_TEST_ALLOW_DEFAULT_PORTS") if allow is None else allow
+    if allow == "1" or port not in LIVE_PORTS:
+        return None
+    if host not in ("localhost", "127.0.0.1", "::1", "questdb"):
+        return None
+    return (
+        f"refusing to run the integration / simulation tests against {host}:{port}: these are "
+        "the live stack's ports and the tests create and drop tables there. Point "
+        "QUESTDB_TEST_HOST / QUESTDB_TEST_PORT at a disposable QuestDB (make pytest-integration), "
+        "or set QDB_TEST_ALLOW_DEFAULT_PORTS=1 if the server on that port is disposable."
+    )
+
+
+def pytest_collection_modifyitems(config, items):
+    """Stop before any write when integration / simulation tests are selected for the live port."""
+    if any({"integration", "simulation"} & set(Path(str(i.fspath)).parts) for i in items):
+        message = refuses_live_target(TEST_HOST, TEST_PORT)
+        if message:
+            pytest.exit(message, returncode=2)
+
+
 @pytest.fixture
 def questdb_host():
     """QuestDB host for testing"""

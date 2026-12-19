@@ -285,6 +285,7 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
 | `pubsub.max.pending.rows` | 2,000,000 | per subscriber; beyond it the subscriber is cut off |
 | `pubsub.histogram.threads` | 1 | worker threads for filtered `HISTOGRAM` scans (off the pub/sub thread) |
 | `pubsub.histogram.max.rows` | 50,000,000 | rows one filtered `HISTOGRAM` may read; over it the query fails naming this setting (0 = no cap) |
+| `pubsub.histogram.max.buckets` | 1,000,000 | non-empty buckets one `HISTOGRAM` may return; over it the query fails naming this setting |
 | `pubsub.max.snapshot.rows` | 5,000,000 | cap per SNAPSHOT; in practice `pubsub.max.pending.rows` (2,000,000) bites first, because the whole snapshot is buffered for the subscriber before the first frame is sent (the scan stops there) |
 | `pubsub.max.batch.rows` | 65,536 | rows per RESULT_BATCH frame |
 | `pubsub.send.buffer.bytes` | 4 MiB | per connection; one frame must fit |
@@ -336,8 +337,10 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
 - **Separate port.** QuestDB's HTTP dispatcher cannot park a query and wake it on an external
   event. A never-ending result would therefore pin a network worker on port 9000.
 - **Grants file** (`QDB_ACL_GRANTS_FILE`) is hot-reloaded on change; REST, QWP and the :9010 port share one `AclSecurityContext` through QuestDB's `FactoryProvider` hook, and `/settings` is read-only.
+  A change reaches open connections too: :9000 within about a second or two (:8812 uses the same context, not tested), :9010 at the next query (live streams by the
+  server's timer). Exception: an `admin` principal keeps its rights on an open :9000 / :8812 connection until it reconnects.
 - **Version lock.** The plugin uses internal, unstable APIs. Rebuild for every QuestDB upgrade,
-  and compile it against each new tag (`docker compose build questdb`; there is no CI).
+  and compile it against each new tag (`docker compose build questdb`; CI builds the image and runs the pub/sub and ACL checks).
 
 ## Limits (v1)
 

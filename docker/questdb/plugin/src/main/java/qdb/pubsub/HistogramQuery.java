@@ -45,7 +45,7 @@ final class HistogramQuery {
      * comes back through the returned job ({@link #deliver}); null = already answered (or failed).
      */
     static HistogramJob run(CairoEngine engine, SecurityContext security, String sql, long rid, long initialCredit,
-                            Sink sink, java.util.concurrent.Executor pool, long maxRows) {
+                            Sink sink, java.util.concurrent.Executor pool, long maxRows, long maxBuckets) {
         String text = sql.trim().replaceAll(";$", "").trim();
         TableToken token;
         Subscribe filter = null;
@@ -84,7 +84,7 @@ final class HistogramQuery {
         if (filter == null) {
             Histogram h;
             try {
-                h = Histogram.compute(engine, token, lo, hi, width);
+                h = Histogram.compute(engine, token, lo, hi, width, maxBuckets);
             } catch (Throwable e) {
                 sink.error(rid, QwpConstants.STATUS_PARSE_ERROR, "HISTOGRAM failed: " + e.getMessage());
                 return null;
@@ -100,7 +100,7 @@ final class HistogramQuery {
         try {
             pool.execute(() -> {
                 try {
-                    job.complete(Histogram.compute(engine, tok, l, u, w, column, values, maxRows, job::isCancelled));
+                    job.complete(Histogram.compute(engine, tok, l, u, w, column, values, maxRows, maxBuckets, job::isCancelled));
                 } catch (Throwable e) {
                     job.fail("HISTOGRAM failed: " + e.getMessage());
                 }

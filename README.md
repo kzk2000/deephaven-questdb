@@ -67,8 +67,14 @@ make test
 ```
 
 Open **http://localhost:10000** for Deephaven and **http://localhost:9000** for
-QuestDB. The base stack uses anonymous Deephaven access and publishes database
-ports on the host; it is intended for a trusted development environment.
+QuestDB. The base stack uses anonymous Deephaven access (arbitrary Python) and
+unauthenticated QuestDB REST, so Deephaven (10000) and QuestDB REST / QWP / ILP / pub/sub
+(9000, 9009, 9010) are published on **this machine only** (`127.0.0.1`). To reach them from
+elsewhere on purpose, set `BIND_ADDRESS=0.0.0.0` (all addresses, only behind a firewall you
+trust) in the shell or in a `.env` file next to `docker-compose.yml`. A single address, such as
+the Tailscale one, REPLACES `127.0.0.1`: `localhost`, `make health` and the Makefile's other
+targets then stop reaching the stack. The Postgres wire port 8812 (admin / quest)
+stays published on all addresses, on purpose.
 
 Run the main dashboard in the Deephaven console:
 
@@ -190,7 +196,8 @@ Storage policies and cold storage are **off by default**: no table has a policy 
 | `make build`, `make up` | Build and start the default base deployment |
 | `make down`, `make tenants-down` | Stop all Compose projects from this checkout, including personal/app containers; retain data |
 | `make ps`, `make logs`, `make test` | Base status, logs and health/data checks |
-| `make pytest` | Pinned Python suite; some tests need a running QuestDB |
+| `make pytest` | Pinned Python unit suite (no QuestDB) |
+| `make pytest-integration` | Integration and simulation tests; need a disposable QuestDB (`QUESTDB_TEST_PORT`), refuse the live ports |
 | `python -m unittest discover -s docker/portal/test` | Portal tests (79 `test_` methods in 6 files at 2026-12-13) |
 | `make health` | Health check (`scripts/health_check.py`): feed freshness per venue, ingest counters, WAL lag, views, write amp, disk, push probe; one line per problem, exit 1. `--json`, `--webhook URL` (POST only when unhealthy), `--set key=value` thresholds |
 | `make backup` | Consistent copy of `data/questdb` into `backups/questdb-<timestamp>.tar` (gitignored) |
@@ -269,3 +276,16 @@ and the CI jobs (counts go stale; at 2026-12-13 the portal suite has 79 test met
 - [Deephaven Java plugin](docker/deephaven/plugin/README.md)
 - [Storage policies](docker/questdb/STORAGE_POLICY.md) and [cold storage](docker/questdb/COLD_STORAGE.md)
 - [Historical records](docs/history/README.md)
+
+## License
+
+The repository's own code is MIT ([LICENSE](LICENSE)), with one exception: the ingest service in
+`docker/cryptofeed/` installs and builds on cryptofeed 3.0.1, which is licensed **AGPL-3.0-or-later**
+(with an additional attribution term), and its dependency order_book 1.2.1 is **GPL-3.0-or-later**.
+`src/coinbase.py` (which replaces cryptofeed's Coinbase module) and the Binance, Bybit, OKX and
+perps feed modules are derived from cryptofeed, so the MIT licence does not cover them as a
+combined work with it; whether and how the copyleft terms reach users of a deployment is not
+decided here (see [docker/cryptofeed/NOTICE](docker/cryptofeed/NOTICE)). The other components
+(Deephaven plugins, QuestDB plugin, portal, notebooks) do not use cryptofeed.
+
+> This product includes software developed by Bryant Moscon (https://github.com/bmoscon/cryptofeed)

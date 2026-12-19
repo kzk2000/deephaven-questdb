@@ -54,6 +54,18 @@ def push_table(
     return Table(j_table=_QuestDb.ring(host, port, table_name, snapshot, int(capacity), where))
 
 
+def push_close(table_name, symbols=None, symbol_column="symbol"):
+    """Close this notebook's push subscriptions of `table_name` made with the same `symbols` filter (None =
+    unfiltered); subscriptions of other notebooks with another filter keep running. Returns how many closed."""
+    where = None
+    if symbols:
+        vals = [symbols] if isinstance(symbols, str) else list(symbols)
+        where = _QuestDb.symbolFilter(
+            symbol_column, jpy.array("java.lang.String", [str(v) for v in vals])
+        )
+    return int(_QuestDb.close(table_name, where))
+
+
 def push_live(table_name):
     """True while a push subscription of `table_name` is live. One that stopped for good (the
     table's schema changed: a column dropped or retyped; logged as ERROR) is closed: a notebook
@@ -81,6 +93,12 @@ class TdsTable(Table):
         return json.loads(self._j_tds.statsJson())
 
 
+def tds_close(table_name):
+    """Fail and release the TDS tables of `table_name` (their stream, fold timer and QWP pool stop; the Deephaven
+    tables built on them fail with "closed"). The next `tds_table` call starts a new one. Returns how many."""
+    return int(jpy.get_type("qdb.deephaven.tds.QuestDbTds").closeTable(table_name))
+
+
 def tds_table(
     table_name,
     history_seconds=600,
@@ -105,11 +123,14 @@ def tds_table(
     settle_ms: 0 by default (every table is stamped by the one writer, in commit order). A safety net raises it
         (up to settle_cap_ms, logged) when rows keep arriving late.
     symbols: only these values of `symbol_column` (filtered in QuestDB: stream, history counts, pages).
-    progress: ask for PROGRESS markers (cold page reads stop waiting as soon as the stream caught up; ignored
-        by a plugin without them).
+    progress: ask for PROGRESS markers (cold page reads stop waiting as soon as the stream caught up; an older
+        plugin without them fails the start).
     key_horizon_seconds: how far back late upserts can be decided (DEDUP tables); older ones fail the table
         with a "resync" error.
-    Needs `qdb-deephaven-tds.jar`. Returns the same table on a re-run. `.stats()` gives size, late_rows,
+    Needs `qdb-deephaven-tds.jar`. Returns the same table on a re-run with the same arguments (every option is
+    part of the key: other options start another instance, kept until `tds_close(table_name)`); a table that
+    failed for good (dropped / recreated table, too many late rows) fails in Deephaven and the next call starts
+    a new one. QuestDB access control: the token of QDB_TOKEN / QDB_TOKEN_FILE is sent on every connection. `.stats()` gives size, late_rows,
     unattributed, unresolved_keys, lag_ms, settle_ms, ... as a dict. Further keyword arguments are passed to
     QuestDbTds as options (e.g. page_size=65536, or stream_watermark=False only for a comparison)."""
     Long = jpy.get_type("java.lang.Long")

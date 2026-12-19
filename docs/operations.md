@@ -70,7 +70,7 @@ cancel each other; third-party actions are pinned by SHA, `actions/*` by major; 
 and `pip-audit` jobs are pinned; `.github/dependabot.yml` proposes weekly grouped bumps; base images are pinned as
 `tag@sha256` in every Dockerfile, and `docker/deephaven/Dockerfile` also checks the Maven jar sha256
 (`QDB_CLIENT_SHA256`, bump with the version). `QUESTDB_TEST_HOST` / `QUESTDB_TEST_PORT` redirect the
-`integration` and `simulation` suites (default localhost:9000). `hub_multiwal.py` and `snapshot_limit.py` stay
+`integration` and `simulation` suites; on the default ports they refuse to run unless `QDB_TEST_ALLOW_DEFAULT_PORTS=1` (`make pytest` is unit only, `make pytest-integration` needs a disposable QuestDB). `hub_multiwal.py` and `snapshot_limit.py` stay
 manual.
 
 ## Health check (`make health`, `scripts/health_check.py`)

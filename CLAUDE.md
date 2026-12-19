@@ -12,7 +12,9 @@ QuestDB -> QWP queries :9000 (static, polled) + qdb.pubsub push :9010 -> Deephav
 Optional: portal + Traefik + oauth2-proxy (docker-compose.tenants.yml), cold tier (docker-compose.cold.yml)
 ```
 
-Postgres wire :8812 stays exposed by QuestDB (admin/quest), kept on purpose for external SQL tools and future services; no client in this repo uses it today. Services `deephaven`,
+Host ports: 9000, 9009, 9010 and Deephaven 10000 are published on `127.0.0.1` only (anonymous Deephaven and
+unauthenticated REST); `BIND_ADDRESS=0.0.0.0` opens them on purpose (a single ip REPLACES localhost, so `make health` etc. fail). Postgres wire :8812
+stays exposed on all addresses by QuestDB (admin/quest), kept on purpose for external SQL tools and future services; no client in this repo uses it today. Services `deephaven`,
 `questdb`, `cryptofeed` on network `quest_ntw`; limits, JVM options and QuestDB env: [docs/operations.md](docs/operations.md).
 `./data/deephaven` = `/data/storage` (notebooks on PYTHONPATH), `./data/questdb` = QuestDB data (gitignored).
 
@@ -88,7 +90,8 @@ window functions. `ingest_stats` is the only DAY table. Per-table notes: [docs/o
 ## How to run
 
 - First run: `make rebuild`, wait ~30 s, `make test`. Deephaven http://localhost:10000, QuestDB http://localhost:9000.
-- Wrong timestamp type on tables: `make build_with_drop`. Format: `make format`. Tests: `make pytest`.
+- Wrong timestamp type on tables: `make build_with_drop`. Format: `make format`. Tests: `make pytest` (unit); `make pytest-integration` needs a
+  disposable QuestDB (`QUESTDB_TEST_PORT`) and refuses the live ports.
 
 ## Invariants
 

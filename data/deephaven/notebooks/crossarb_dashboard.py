@@ -156,7 +156,9 @@ with _ca_persist.open():
     _ca_book_syms = ca_lib.book_symbols()
     if _ca_registry.get("book_syms") != _ca_book_syms:
         if "books_q" in _ca_registry:
-            qdb_live._QuestDb.close("orderbooks")  # only this notebook subscribes to orderbooks
+            qdb_live.push_close(
+                "orderbooks", symbols=_ca_registry.get("book_syms")
+            )  # the old filter: only ours
             del _ca_registry["books_q"]
         _ca_registry["book_syms"] = _ca_book_syms
     if "books_q" not in _ca_registry:
@@ -179,7 +181,9 @@ with _ca_persist.open():
     _ca_bbo_syms = ca_lib.bbo_symbols()
     if _ca_registry.get("bbo_syms") != _ca_bbo_syms:
         if "bbo_q" in _ca_registry:
-            qdb_live._QuestDb.close("bbo")  # only this notebook subscribes to bbo
+            qdb_live.push_close(
+                "bbo", symbols=_ca_registry.get("bbo_syms")
+            )  # the old filter: only ours
             del _ca_registry["bbo_q"]
         _ca_registry["bbo_syms"] = _ca_bbo_syms
     if "bbo_q" not in _ca_registry:

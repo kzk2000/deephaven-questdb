@@ -309,11 +309,17 @@ ok(
     "HISTOGRAM unknown symbol counts 0 (total row keeps seq_txn)",
 )
 got, end = hist_where("WHERE px IN ('1')")
-ok(end not in (None, "ended") and not got, f"HISTOGRAM WHERE on a non-SYMBOL column rejected ({end})")
+ok(
+    end not in (None, "ended") and not got,
+    f"HISTOGRAM WHERE on a non-SYMBOL column rejected ({end})",
+)
 got, end = hist_where("WHERE nosuchcol IN ('A')")
 ok(end not in (None, "ended") and not got, f"HISTOGRAM WHERE on an unknown column rejected ({end})")
 got, end = hist_where("WHERE sym IN (A)")
-ok(end not in (None, "ended") and not got, f"HISTOGRAM WHERE with a malformed list rejected ({end})")
+ok(
+    end not in (None, "ended") and not got,
+    f"HISTOGRAM WHERE with a malformed list rejected ({end})",
+)
 got, end = hist_where("")
 ok(
     norm_buckets(got) == sql_buckets("true") and end == "ended",
@@ -328,9 +334,7 @@ BASELINE_S = 10.0  # bystander gap measured without a HISTOGRAM first
 HT, HT2 = "ps_hist", "ps_hist_top"
 for tbl in (HT, HT2):
     sql(f"drop table if exists {tbl}")
-sql(
-    f"create table {HT} (ts timestamp, sym symbol, id long) timestamp(ts) partition by hour wal"
-)
+sql(f"create table {HT} (ts timestamp, sym symbol, id long) timestamp(ts) partition by hour wal")
 # QDB_HIST_ROWS: fewer rows on a small host (same 3.3 h span, so still 4-5 hourly partitions)
 N = int(os.environ.get("QDB_HIST_ROWS", "4000000"))
 STEP = 12_000_000_000 // N  # 4M rows: one per 3 ms
@@ -427,9 +431,27 @@ if HIST_CAP:
     )
     # the unfiltered query is not capped (it never reads rows)
     got, end = hist_rows(HT, hlo, hhi, hw, "")
-    ok(sum(r["n"] for r in got if r["bucket"] is None) == N and end == "ended", "unfiltered HISTOGRAM unaffected by the cap")
+    ok(
+        sum(r["n"] for r in got if r["bucket"] is None) == N and end == "ended",
+        "unfiltered HISTOGRAM unaffected by the cap",
+    )
 else:
     print("SKIP  over-cap check (set QDB_HIST_CAP to the server's pubsub.histogram.max.rows)")
+
+# bucket cap (pubsub.histogram.max.buckets, default 1,000,000; QDB_HIST_BUCKET_CAP names the server's):
+# a tiny BUCKET over rows that all fall in different buckets must be refused, not built and sent
+BUCKET_CAP = int(os.environ.get("QDB_HIST_BUCKET_CAP", "1000000"))
+if N > BUCKET_CAP:
+    for clause in ("", "WHERE sym IN ('A', 'B', 'C', 'D')"):
+        got, end = hist_rows(HT, hlo, hhi, 1000, clause)  # 1000 ticks (1 us) < the 3 ms row spacing
+        ok(
+            not got and end not in (None, "ended") and "pubsub.histogram.max.buckets" in end,
+            f"HISTOGRAM {'WHERE ' if clause else 'unfiltered '}with more buckets than the cap rejected ({end})",
+        )
+    got, end = hist_rows(HT, hlo, hhi, hw, "")
+    ok(end == "ended" and len(got) > 1, "HISTOGRAM with a sane BUCKET still answers")
+else:
+    print("SKIP  bucket-cap check (needs more rows than QDB_HIST_BUCKET_CAP)")
 
 # column added mid-partition (column top), then a symbol value that appears only after earlier data
 sql(f"create table {HT2} (ts timestamp, a symbol, id long) timestamp(ts) partition by hour wal")
@@ -449,14 +471,20 @@ t2lo, t2hi, t2w = b2, b2 + 10_000 * 1_000_000, 900_000_000
 for col, vals in [("b", "('X')"), ("b", "('X', 'Y')"), ("a", "('A')")]:
     got, end = hist_rows(HT2, t2lo, t2hi, t2w, f"WHERE {col} IN {vals}")
     want = sql_hist(HT2, t2lo, t2hi, t2w, f"{col} in {vals}")
-    ok(norm_buckets(got) == want and end == "ended", f"column top: HISTOGRAM WHERE {col} IN {vals} = SQL ({sum(want.values())} rows)")
+    ok(
+        norm_buckets(got) == want and end == "ended",
+        f"column top: HISTOGRAM WHERE {col} IN {vals} = SQL ({sum(want.values())} rows)",
+    )
 # a symbol value added after the first query is found by the next one
 got, end = hist_rows(HT2, t2lo, t2hi, t2w, "WHERE b IN ('LATE')")
 ok(norm_buckets(got) == {} and end == "ended", "unknown symbol counts 0 before it exists")
 sql(f"insert into {HT2} values (cast({b2} + 9999 * 1000000 as timestamp), 'A', 99999, 'LATE')")
 wait_applied(HT2)
 got, end = hist_rows(HT2, t2lo, t2hi, t2w, "WHERE b IN ('LATE')")
-ok(sum(norm_buckets(got).values()) == 1 and end == "ended", "a symbol added after the data is counted by the next query")
+ok(
+    sum(norm_buckets(got).values()) == 1 and end == "ended",
+    "a symbol added after the data is counted by the next query",
+)
 for tbl in (HT, HT2):
     sql(f"drop table if exists {tbl}")
 
@@ -509,9 +537,14 @@ ok(
     "marker rows carry NULL data columns",
 )
 applied = one(f"select writerTxn from wal_tables() where name = '{PT}'")
-ok(rows and rows[-1][TX] >= applied, f"marker txn {rows[-1][TX] if rows else None} >= applied {applied}")
+ok(
+    rows and rows[-1][TX] >= applied,
+    f"marker txn {rows[-1][TX] if rows else None} >= applied {applied}",
+)
 # filtered out: transactions for a symbol the subscriber does not follow move the marker, no data rows
-flt = Stream(f"SUBSCRIBE {PT} WHERE sym IN ('A') PROGRESS 5000")  # long idle: only txn movement can emit
+flt = Stream(
+    f"SUBSCRIBE {PT} WHERE sym IN ('A') PROGRESS 5000"
+)  # long idle: only txn movement can emit
 time.sleep(0.5)
 flt.read(quiet=0.3)
 before = max([r[TX] for r in flt.rows] or [0])
@@ -536,9 +569,15 @@ for r in mixed.rows:
         seen_max_marker = max(seen_max_marker, r[TX])
     elif r[TX] <= seen_max_marker:
         bad += 1  # a data row behind a marker that already claimed its txn
-ok(sum(1 for r in mixed.rows if r[OP] != 4 and r["id"] >= 1000) == 20, "all 20 rows delivered with markers on")
+ok(
+    sum(1 for r in mixed.rows if r[OP] != 4 and r["id"] >= 1000) == 20,
+    "all 20 rows delivered with markers on",
+)
 ok(bad == 0, f"no data row arrives after a marker that covers it ({bad})")
-ok(not any(r[OP] == 4 for r in plain.rows + plain.read(quiet=0.5)), "plain subscription: no markers")
+ok(
+    not any(r[OP] == 4 for r in plain.rows + plain.read(quiet=0.5)),
+    "plain subscription: no markers",
+)
 # rate limit: a txn burst does not produce one marker per txn
 burst = Stream(f"SUBSCRIBE {PT} WHERE sym IN ('Z') PROGRESS 60000")
 time.sleep(0.5)

@@ -36,6 +36,8 @@ import threading
 import time
 import urllib.parse
 
+from httputil import load_json
+
 ACCESS_TTL = 3600
 REFRESH_TTL = 30 * 86400
 CODE_TTL = 600
@@ -174,10 +176,8 @@ class OAuthServer:
 
     # ---------------------------------------------------------------- persistence
     def _load(self):
-        try:
-            with open(self.state_path) as f:
-                d = json.load(f)
-        except (OSError, ValueError):
+        d = load_json(self.state_path, {})
+        if not isinstance(d, dict):
             d = {}
         d.setdefault("clients", {})
         d.setdefault("grants", {})

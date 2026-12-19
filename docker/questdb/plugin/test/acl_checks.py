@@ -293,9 +293,9 @@ ok(
 k, v = Stream("SUBSCRIBE acl_a SNAPSHOT ALL", jwt("alice", exp_in=-120)).wait("ROWS", 10)
 ok(k == "END", f"expired token refused ({v})")
 k, v = Stream("SUBSCRIBE acl_b SNAPSHOT ALL", alice).wait("ROWS", 10)
-ok(k == "END" and v != "ended", f"alice: SUBSCRIBE acl_b denied ({v})")
+ok(k == "END" and "denied" in str(v), f"alice: SUBSCRIBE acl_b denied ({v})")
 k, v = Stream("SUBSCRIBE acl_a SNAPSHOT ALL", quant).wait("ROWS", 10)
-ok(k == "END" and v != "ended", f"quant (some columns): SUBSCRIBE needs every column ({v})")
+ok(k == "END" and "denied" in str(v), f"quant (some columns): SUBSCRIBE needs every column ({v})")
 k, v = Stream("HISTOGRAM acl_a FROM 0 TO 4000000000000000 BUCKET 86400000000", quant).wait(
     "ROWS", 10
 )
@@ -307,7 +307,7 @@ ok(k == "ROWS", f"quant: HISTOGRAM WHERE on a granted column allowed ({k} {v})")
 k, v = Stream(
     "HISTOGRAM acl_a FROM 0 TO 4000000000000000 BUCKET 86400000000 WHERE secret IN ('1')", quant
 ).wait("ROWS", 10)
-ok(k == "END" and v != "ended", f"quant: HISTOGRAM WHERE on an ungranted column denied ({v})")
+ok(k == "END" and "denied" in str(v), f"quant: HISTOGRAM WHERE on an ungranted column denied ({v})")
 s = Stream("SUBSCRIBE acl_a SNAPSHOT ALL", alice)
 k, v = s.wait("ROWS", 10)
 ok(k == "ROWS", f"alice: SUBSCRIBE acl_a streams ({k} {v})")
@@ -324,7 +324,9 @@ ok(
 ok(not allowed("select * from acl_a", alice), "revoked: REST denied too")
 
 print("--- stream outlives neither its token nor its group")
-grants("user:alice select acl_a\ngroup:quant select acl_a\nuser:feeder insert acl_b\nuser:ops admin\n")
+grants(
+    "user:alice select acl_a\ngroup:quant select acl_a\nuser:feeder insert acl_b\nuser:ops admin\n"
+)
 short = jwt("alice", exp_in=8)
 s = Stream("SUBSCRIBE acl_a SNAPSHOT ALL", short)
 k, v = s.wait("ROWS", 10)
@@ -343,7 +345,98 @@ ok(k == "ROWS", f"group member streams through the group grant ({k} {v})")
 t0 = time.time()
 grants("user:alice select acl_a\nuser:feeder insert acl_b\nuser:ops admin\n")  # group line removed
 k, v = s.wait("END", 15)
-ok(k == "END" and v != "ended", f"group grant removed: stream ends in {time.time() - t0:.1f} s ({v})")
+ok(
+    k == "END" and "denied" in str(v),
+    f"group grant removed: stream ends in {time.time() - t0:.1f} s ({v})",
+)
+
+print("--- an open :9010 connection is rechecked on every new query (expiry, revoke)")
+HIST = "HISTOGRAM acl_a FROM 0 TO 4000000000000000 BUCKET 86400000000"
+GRANT_ALICE = "user:alice select acl_a\nuser:feeder insert acl_b\nuser:ops admin\n"
+
+
+def attempt(db, statement, wait=6):
+    """Runs one statement on an open connection: 'rows' (a result arrived), 'error: <text>', or
+    'open' (still streaming without a row after `wait` s; the caller drops the connection)."""
+    out = queue.Queue()
+
+    def run():
+        try:
+            with db.query(statement) as r:
+                for _ in r.iter_arrow():
+                    out.put("rows")
+                    return
+            out.put("rows")
+        except Exception as e:  # noqa: BLE001
+            out.put(f"error: {e}")
+
+    threading.Thread(target=run, daemon=True).start()
+    try:
+        return out.get(timeout=wait)
+    except queue.Empty:
+        return "open"
+
+
+grants(GRANT_ALICE)
+db = questdb.connect(f"ws::addr={PUBSUB};token={jwt('alice', exp_in=600)};")
+ok(
+    all(attempt(db, HIST) == "rows" for _ in range(3)),
+    "valid token: repeated queries on one connection work",
+)
+# expiry: HISTOGRAM and SUBSCRIBE on connections opened with a short-lived token
+db_h = questdb.connect(f"ws::addr={PUBSUB};token={jwt('alice', exp_in=8)};")
+db_s = questdb.connect(f"ws::addr={PUBSUB};token={jwt('alice', exp_in=8)};")
+ok(attempt(db_h, HIST) == "rows", "before expiry: HISTOGRAM answered")
+time.sleep(10)
+r = attempt(db_h, HIST)
+ok(
+    r.startswith("error") and "expired" in r,
+    f"after expiry: HISTOGRAM on the open connection refused ({r})",
+)
+r = attempt(db_s, "SUBSCRIBE acl_a SNAPSHOT ALL")
+ok(
+    r.startswith("error") and "expired" in r,
+    f"after expiry: SUBSCRIBE on the open connection refused ({r})",
+)
+# revoke: the grant is removed while the connection stays open; a later grant is picked up too
+db_h = questdb.connect(f"ws::addr={PUBSUB};token={jwt('alice', exp_in=600)};")
+db_s = questdb.connect(f"ws::addr={PUBSUB};token={jwt('alice', exp_in=600)};")
+ok(attempt(db_h, HIST) == "rows", "before revoke: HISTOGRAM answered")
+grants("user:feeder insert acl_b\nuser:ops admin\n")
+r = attempt(db_h, HIST)
+ok(
+    r.startswith("error") and "denied" in r,
+    f"after revoke: HISTOGRAM on the open connection refused ({r})",
+)
+r = attempt(db_s, "SUBSCRIBE acl_a SNAPSHOT ALL")
+ok(
+    r.startswith("error") and "denied" in r,
+    f"after revoke: SUBSCRIBE on the open connection refused ({r})",
+)
+grants(GRANT_ALICE)
+ok(attempt(db_h, HIST) == "rows", "grant restored: the same connection answers again")
+
+print("--- :9000 QWP connection after a revoke (A15)")
+ok(isinstance(qwp_rows("select * from acl_a", alice), int), "fresh connection: alice select acl_a")
+conn = questdb.connect(f"ws::addr={QWP};token={alice};")
+
+
+def qwp_on(db, q):
+    try:
+        with db.query(q) as r:
+            return sum(rb.num_rows for rb in r.iter_arrow())
+    except Exception as e:  # noqa: BLE001
+        return str(e)
+
+
+ok(
+    isinstance(qwp_on(conn, "select * from acl_a"), int),
+    "open connection: select acl_a before revoke",
+)
+grants("user:feeder insert acl_b\nuser:ops admin\n")
+r = qwp_on(conn, "select * from acl_a")
+ok(not isinstance(r, int), f"open :9000 QWP connection after revoke: select acl_a denied ({r})")
+grants(GRANT_ALICE)
 
 sql("drop table if exists acl_a", basic=ADMIN)
 sql("drop table if exists acl_b", basic=ADMIN)

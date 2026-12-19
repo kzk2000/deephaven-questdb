@@ -184,6 +184,17 @@ class Docker:
             if e.status != 404:
                 raise
 
+    def remove_managed(self, name):
+        """Force-remove a container the portal created (it carries our labels). One that someone else
+        created under the same name is left alone: PermissionError."""
+        c = self.inspect(name)
+        if c is None:
+            return
+        labels = (c.get("Config") or {}).get("Labels") or {}
+        if not any(k.startswith(LABEL + ".") for k in labels):
+            raise PermissionError(f"a container named {name} exists that the portal did not create")
+        self.remove(name)
+
     def stop(self, name):
         """Stop a container (10 s grace); already stopped or gone is fine."""
         try:

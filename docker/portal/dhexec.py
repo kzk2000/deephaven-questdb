@@ -179,6 +179,10 @@ class Executor:
 
     PENDING_TTL = 3600  # seconds a timed-out run's result stays fetchable
     PENDING_MAX = 256  # runs kept in all; the oldest go first
+    PER_USER = (
+        2  # runs of one user in flight (running or queued); more would starve the shared pool
+    )
+    MAX_TIMEOUT = 600
 
     def __init__(self, timeout=120):
         self.timeout = timeout
@@ -187,14 +191,37 @@ class Executor:
         )
         self._pending = {}  # run_id -> (user, future, path, created); see _sweep
         self._plock = threading.Lock()
+        self._inflight = {}  # user -> runs submitted and not finished (guarded by _plock)
+
+    def _release(self, user):
+        with self._plock:
+            n = self._inflight.get(user, 0) - 1
+            if n > 0:
+                self._inflight[user] = n
+            else:
+                self._inflight.pop(user, None)
 
     def run(self, user, mode, code="", arg=None, timeout=None):
+        timeout = min(max(timeout or self.timeout, 1), self.MAX_TIMEOUT)
+        with self._plock:
+            if self._inflight.get(user, 0) >= self.PER_USER:
+                return {
+                    "ok": False,
+                    "error": f"{self.PER_USER} runs of yours are still in progress (one may be stuck); "
+                    "wait for them, or restart your server to stop them",
+                }
+            self._inflight[user] = self._inflight.get(user, 0) + 1
         run_id = f"{int(time.time())}-{secrets.token_hex(4)}"
         path = f"{RESULT_DIR}/{run_id}.json"
         script = build_script(mode, code, arg, path)
-        fut = self._pool.submit(self._execute, user, script, path)
         try:
-            res = fut.result(timeout=timeout or self.timeout)
+            fut = self._pool.submit(self._execute, user, script, path)
+        except BaseException:
+            self._release(user)
+            raise
+        fut.add_done_callback(lambda _f: self._release(user))
+        try:
+            res = fut.result(timeout=timeout)
         except concurrent.futures.TimeoutError:
             with self._plock:
                 self._sweep()
@@ -203,7 +230,7 @@ class Executor:
                 "ok": True,
                 "status": "running",
                 "run_id": run_id,
-                "message": f"still running after {timeout or self.timeout} s; ask for run_result('{run_id}') later",
+                "message": f"still running after {timeout} s; ask for run_result('{run_id}') later",
             }
         res["run_id"] = run_id
         return res
