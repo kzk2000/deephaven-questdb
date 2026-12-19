@@ -2,8 +2,7 @@
 # Ingest and QuestDB kill tests on the e2e stack, one each. After each (WAIT s): per table rows kept arriving, 0 duplicate
 # keys over the window around the kill (trades: exchange,symbol,trade_id; others: exchange,symbol,receipt_timestamp),
 # ingest_stats rejections/discarded growth, and trade-id continuity (Binance aggTrade + Coinbase match ids) for
-# the window: a missing id while the ingest stayed connected to the venue = an acknowledged row lost. With the
-# old Python image (baseline-cryptofeed.yml) the same kinds work.
+# the window: a missing id while the ingest stayed connected to the venue = an acknowledged row lost.
 #   docker/e2e/resilience.sh [kinds...]   kinds: qdb_restart qdb_kill ingest_kill graceful
 Q=http://127.0.0.1:39000; DC=(docker compose -p e2e -f docker-compose.yml -f docker/e2e/docker-compose.e2e.yml ${E2E_COMPOSE_EXTRA:+-f "$E2E_COMPOSE_EXTRA"})
 WAIT=${WAIT:-90}; ID=docker/e2e/idgaps.py

@@ -8,8 +8,7 @@ disk. What is ingested is `config/feeds.yaml`; how each exchange works is `confi
 
 Each configured exchange needs an adapter in `src/venues/`. A configured exchange without one makes `ingest run` log
 `exchange X: no adapter in this build (known: ...)` and exit with code 2 before any connection; a wrong adapter
-setting in the exchange file is a start error too. The live stack needs all eight adapters before the switch
-([operations.md](../../docs/operations.md#switching-from-the-python-ingest-to-the-rust-ingest)).
+setting in the exchange file is a start error too.
 
 ## Data flow
 

@@ -7,8 +7,6 @@
 #                                         receipt -> stamp, so receipt -> stamp -> visible/listener splits)
 #   CPU of e2e-questdb / e2e-deephaven / e2e-ingest (cgroup cpu.stat delta over the window) and host load
 # Output: $E2E_DIR/res/latency/<label>/{probe.json,visible.json,cpu.json,load.txt}; `latency_report.py <dir>...` prints tables.
-# Rust service vs the old Python image: the same script and container name (e2e-ingest) for both; the old image comes
-# in through E2E_COMPOSE_EXTRA=docker/e2e/baseline-cryptofeed.yml (needs its image and feeds file, see that file).
 # Browser display: only the crossarb tile has a probe (docker/e2e/crossarb_speed.sh); there is none per table.
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 1
@@ -16,7 +14,8 @@ LABEL=${1:?label}; SECS=${2:-600}; WARM=${3:-120}
 E2E_DIR=${E2E_DIR:?E2E_DIR}; OUT=$E2E_DIR/res/latency/$LABEL; mkdir -p "$OUT"
 PYDH=(uv run -q --no-project --with questdb==6.1.0 --with pyarrow==26.0.0 --with pandas --with pydeephaven==43.1.0 --with numpy python)
 Q=http://127.0.0.1:39000
-cg() { docker exec "$1" sh -c 'cat /sys/fs/cgroup/cpu.stat' | awk '/^usage_usec/{print $2}'; }
+# read on the host: the ingest image has no shell
+cg() { awk '/^usage_usec/{print $2}' "/sys/fs/cgroup/system.slice/docker-$(docker inspect -f '{{.Id}}' "$1").scope/cpu.stat"; }
 loadavg() { awk '{print $1}' /proc/loadavg; }
 "${PYDH[@]}" docker/e2e/smooth_probe.py start --port 39100 || exit 1
 sleep "$WARM"
