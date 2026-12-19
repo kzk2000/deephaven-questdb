@@ -9,7 +9,7 @@ the Dockerfiles, compose files and `constraints.txt` files are the authoritative
 |---|---|---|
 | QuestDB | `questdb-pubsub:10.3.0` (`docker/questdb`) | Built from source with the storage-policy patch, plus the `qdb.pubsub` / `qdb.acl` / `qdb.tier` plugin jar |
 | Deephaven | `deephaven-qdb:43.1` (`docker/deephaven`) | `ghcr.io/deephaven/server-ui:43.1` plus the `qdb-deephaven-{common,push,tds}` jars, the QuestDB Java client 1.3.13 and the notebooks' Python packages |
-| Ingest | `rust-ingest:dev` (`docker/ingest`, Rust 1.95) | Exchange feeds, order books, the one writer (questdb-rs 7.3.0, QWP over WebSocket), schema, spool |
+| Ingest | `questdb-ingest:latest` (`docker/ingest`, Rust 1.95) | Exchange feeds, order books, the one writer (questdb-rs 7.3.0, QWP over WebSocket), schema, spool |
 | Portal (tenant mode) | `qdb-portal` (`docker/portal`), pydeephaven 43.1.0 | Per-user Deephaven containers, notebook tools, published apps, Claude chat / MCP |
 | Traefik, oauth2-proxy, Keycloak + PostgreSQL (tenant mode) | `traefik:v3.6`, `v7.12.0`, 26.4, 17 | Routing, OIDC browser sessions, optional bundled identity provider |
 | rclone (cold tier) | 1.71.1 | Local S3-compatible stand-in for development |

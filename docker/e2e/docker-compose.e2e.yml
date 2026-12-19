@@ -3,8 +3,8 @@
 # docker/e2e/run.sh; the live containers (questdb, deephaven, ingest) are never referenced.
 #   docker compose -p e2e -f docker-compose.yml -f docker/e2e/docker-compose.e2e.yml ...
 # Needs Compose >= 2.24 (!override). E2E_DIR (default /tmp/e2e) holds data/.
-# The ingest image is NOT built here (`build: !reset null`): an e2e build would retag the live rust-ingest:dev.
-# Build it yourself (make build / docker build) or name another with E2E_INGEST_IMAGE.
+# The ingest image is NOT built here (`build: !reset null`): a build would use the base file's live tag.
+# Build rust-ingest:dev yourself (docker build -t rust-ingest:dev docker/ingest) or name another with E2E_INGEST_IMAGE.
 services:
   questdb:
     container_name: e2e-questdb

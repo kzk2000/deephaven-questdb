@@ -11,8 +11,8 @@ the live containers, and the scripts that take a port refuse the live ones.
 | Deephaven | `e2e-deephaven` | 39100 | 2 CPUs, 6 GB (`-Xmx4g`) |
 | ingest | `e2e-ingest` | | 1.5 CPUs, 1 GB |
 
-The ingest image is not built by this project: `E2E_INGEST_IMAGE` (default `rust-ingest:dev`, built by `make build`)
-must exist, so an e2e build can never retag the live image. It reads the same `config/` as the live stack (`E2E_CONFIG`
+The ingest image is not built by this project: `E2E_INGEST_IMAGE` (default `rust-ingest:dev`, the tag of test builds: `docker build -t rust-ingest:dev docker/ingest`)
+must exist; the project never builds it and never uses the live `questdb-ingest:latest` unless you name it. It reads the same `config/` as the live stack (`E2E_CONFIG`
 selects another folder).
 
 `Dockerfile.questdb` takes the patched QuestDB runtime from the already built `questdb-pubsub` image and adds the

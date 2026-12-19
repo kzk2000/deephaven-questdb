@@ -195,7 +195,7 @@ against a disposable QuestDB long enough to compare (`docker/ingest/tests/compar
 **Before** (any time before the stop):
 
 1. `make backup` (QuestDB stays up). Keep the tar until the switch is verified.
-2. `docker compose build ingest`: builds `rust-ingest:dev`, a new image name; nothing running is touched.
+2. `docker compose build ingest`: builds `questdb-ingest:latest`, a new image name; nothing running is touched.
 3. `make check-config`, then `make check-config ARGS=--online`: both without errors, data for every symbol you expect.
 4. Note the old image for the way back: `docker image ls | grep cryptofeed`. Do not run `docker image prune` or
    `make clean` until the switch is verified.

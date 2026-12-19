@@ -20,9 +20,9 @@ prepare() {  # copies of everything the stack would write to
   cp -R data/deephaven "$E2E_DIR/data/deephaven"
 }
 build() {  # ~10-15 min, 3 cores: deephaven pip + plugin, questdb jar only. The ingest image is never built here: an e2e
-  # build would retag the live rust-ingest:dev, so it must exist already (make build) or be named by E2E_INGEST_IMAGE
+  # build would tag the live questdb-ingest:latest, so rust-ingest:dev must exist already or E2E_INGEST_IMAGE names another
   img=${E2E_INGEST_IMAGE:-rust-ingest:dev}
-  docker image inspect "$img" >/dev/null 2>&1 || { echo "ingest image $img not found: build it first (make build)"; return 1; }
+  docker image inspect "$img" >/dev/null 2>&1 || { echo "ingest image $img not found: docker build -t $img docker/ingest"; return 1; }
   gate; nice -n 15 "${DC[@]}" build questdb deephaven
 }
 up() { "${DC[@]}" up -d; for _ in $(seq 60); do grep -q dataset <<<"$(q "select 1")" && break; sleep 5; done; sleep 60; }

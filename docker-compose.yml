@@ -100,7 +100,7 @@ services:
     stop_grace_period: 30s
     build:
       context: docker/ingest
-    image: rust-ingest:dev
+    image: questdb-ingest:latest
     environment:
       QUESTDB_HOST: questdb
       QUESTDB_PORT: 9000
