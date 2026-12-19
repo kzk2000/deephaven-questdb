@@ -27,12 +27,12 @@ for mode in ${MODES:-INGEST_ORDERBOOKS=0 INGEST_ORDERBOOKS=1}; do
   ob=on; [ "$mode" = INGEST_ORDERBOOKS=0 ] && ob=off
   gate; since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
   for _ in 1 2 3 4 5 6; do  # a recreate during a load pause fails on the questdb healthcheck: retry until the env is applied
-    env "$mode" "${DC[@]}" up -d --force-recreate cryptofeed >/dev/null 2>&1
-    docker exec e2e-cryptofeed env 2>/dev/null | grep -qx "$mode" && break; sleep 15
+    env "$mode" "${DC[@]}" up -d --force-recreate ingest >/dev/null 2>&1
+    docker exec e2e-ingest env 2>/dev/null | grep -qx "$mode" && break; sleep 15
   done
-  docker update --cpus=1.5 e2e-cryptofeed >/dev/null; echo "  container env: $(docker exec e2e-cryptofeed env | grep -E '^INGEST_ORDERBOOKS=' | tr '\n' ' ')"
+  docker update --cpus=1.5 e2e-ingest >/dev/null; echo "  container env: $(docker exec e2e-ingest env | grep -E '^INGEST_ORDERBOOKS=' | tr '\n' ' ')"
   sleep "$SETTLE"
-  echo "$mode: orderbooks 60s=$(q "select count() from orderbooks where timestamp>dateadd('s',-60,now())") trades 60s=$(q "select count() from trades where timestamp>dateadd('s',-60,now())") bbo 60s=$(q "select count() from bbo where timestamp>dateadd('s',-60,now())") liquidity 60s=$(q "select count() from perps_liquidity where timestamp>dateadd('s',-60,now())") shared_writer_procs=$(docker exec e2e-cryptofeed sh -c 'ps aux | grep -c "[s]hared_writer"')"
+  echo "$mode: orderbooks 60s=$(q "select count() from orderbooks where timestamp>dateadd('s',-60,now())") trades 60s=$(q "select count() from trades where timestamp>dateadd('s',-60,now())") bbo 60s=$(q "select count() from bbo where timestamp>dateadd('s',-60,now())") liquidity 60s=$(q "select count() from perps_liquidity where timestamp>dateadd('s',-60,now())") ingest_running=$(docker inspect -f "{{.State.Running}}" e2e-ingest)"
   uv run -q --no-project --with questdb==6.1.0 --with pyarrow==26.0.0 python scripts/health_check.py --url "$Q" --orderbooks $ob 2>&1 | sed 's/^/  health: /' | head -8
   dash "$since"
 done

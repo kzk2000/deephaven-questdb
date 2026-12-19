@@ -1,5 +1,5 @@
 #!/bin/bash
-# Fresh disposable e2e stack for a latency run: down (project e2e only), wipe the QuestDB data + spool volume, copy
+# Fresh disposable e2e stack for a latency run: down (project e2e only), wipe the QuestDB data (`down -v` removes the spool volume), copy
 # the notebooks, up. Same state at the start of every run, so builds compare.
 #   E2E_DIR=<dir> E2E_COMPOSE_EXTRA=<images.yml> [NOTEBOOKS_FROM=<dir with data/deephaven>] docker/e2e/latency_stack.sh
 set -uo pipefail
