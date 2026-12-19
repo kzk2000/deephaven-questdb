@@ -8,7 +8,7 @@
 Q=http://127.0.0.1:39000; DC=(docker compose -p e2e -f docker-compose.yml -f docker/e2e/docker-compose.e2e.yml ${E2E_COMPOSE_EXTRA:+-f "$E2E_COMPOSE_EXTRA"})
 WAIT=${WAIT:-90}; ID=docker/e2e/idgaps.py
 q() { curl -sG "$Q/exec" --data-urlencode "query=$1" | python3 -c 'import sys,json;d=json.load(sys.stdin);print(d["dataset"][0][0] if "dataset" in d and d["dataset"] else d.get("error"))'; }
-up_ing() { for _ in 1 2 3 4 5 6; do "${DC[@]}" up -d "$@" ingest >/dev/null 2>&1; [ "$(docker inspect -f "{{.State.Running}}" e2e-ingest)" = true ] && return; sleep 10; done; echo "  ingest did not start"; }
+up_ing() { for _ in 1 2 3 4 5 6; do "${DC[@]}" up -d ingest >/dev/null 2>&1; [ "$(docker inspect -f "{{.State.Running}}" e2e-ingest)" = true ] && return; sleep 10; done; echo "  ingest did not start"; }
 up_q() { for _ in 1 2 3 4 5 6; do "${DC[@]}" up -d questdb >/dev/null 2>&1; [ "$(docker inspect -f "{{.State.Running}}" e2e-questdb)" = true ] && return; sleep 10; done; echo "  questdb did not start"; }
 gate() { while [ "$(awk '{print int($1)}' /proc/loadavg)" -ge 12 ]; do sleep 10; done; }
 check() {  # $1 label, $2 kill time (epoch s)
