@@ -1,7 +1,7 @@
 # Configuration test data
 
 Shared by the Python reader (`data/deephaven/notebooks/lib/feeds_config.py`, tests in
-`docker/cryptofeed/tests/unit/test_feeds_config.py`) and the Rust loader, so the two cannot drift.
+`tests/notebooks/test_feeds_config.py`) and the Rust loader, so the two cannot drift.
 
 Every case is a directory with a `feeds.yaml`. Its exchange files are the directory's own
 `exchanges/*.yaml` when it has that folder, else the shipped `config/exchanges/`.
