@@ -89,7 +89,6 @@ def main():
     # resume with SINCE: nothing lost
     total = sum(sent.values())
     sub2 = questdb.connect(f"ws::addr={HOST}:{PUBSUB_PORT};")
-    first = {s: v[0] for s, v in seen.items()}
     got = {s: set(v) for s, v in seen.items()}
     time.sleep(1)
     with sub2.query(f"SUBSCRIBE {T} SNAPSHOT ALL") as r:
