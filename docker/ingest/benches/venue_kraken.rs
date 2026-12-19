@@ -1,6 +1,6 @@
 //! ns per frame of the Kraken adapter: parse a recorded frame into events (the context does nothing).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use ingest::config::BookFacts;
 use ingest::derive::liquidity::Pair;
 use ingest::derive::pipeline::PipelineConfig;
@@ -9,6 +9,7 @@ use ingest::instrument::InstrumentId;
 use ingest::venues::kraken::KRAKEN;
 use ingest::venues::testkit::spot_connection;
 use ingest::venues::{Adapter, Ctx, Stream, Streams};
+use std::hint::black_box;
 
 #[derive(Default)]
 struct Null(u64);

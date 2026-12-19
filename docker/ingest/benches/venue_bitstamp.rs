@@ -1,6 +1,6 @@
 //! ns per frame of the Bitstamp adapter (a trade, and an order_book snapshot of 100 levels per side): parse a recorded frame into events (the context does nothing).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, criterion_group, criterion_main};
 use ingest::config::BookFacts;
 use ingest::derive::liquidity::Pair;
 use ingest::derive::pipeline::PipelineConfig;
@@ -9,6 +9,7 @@ use ingest::instrument::InstrumentId;
 use ingest::venues::bitstamp::BITSTAMP;
 use ingest::venues::testkit::spot_connection;
 use ingest::venues::{Adapter, Ctx, Stream, Streams};
+use std::hint::black_box;
 
 #[derive(Default)]
 struct Null(u64);
