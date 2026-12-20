@@ -9,14 +9,20 @@ export PYTHONDONTWRITEBYTECODE := 1
 
 .PHONY: help backup restore restore-drill build build_with_drop up down restart clean rebuild ps logs logs-dh logs-qdb logs-ingest test pytest test-ingest check-config health urls format lock-deephaven cold-up cold-down
 
+# $(call confirm,<word>): asks for <word> (FORCE=1 skips the question); a missing or other answer stops make
+define confirm
+if [ "$(FORCE)" = "1" ]; then exit 0; fi; read -p "Type '$(1)' to continue: " REPLY; \
+if [ "$$REPLY" != "$(1)" ]; then echo "Cancelled"; exit 1; fi
+endef
+
 help:
 	@echo "Deephaven-QuestDB Development Commands"
 	@echo ""
 	@echo "Setup:"
 	@echo "  make build            - Build all Docker images"
-	@echo "  make build_with_drop  - Stop the ingest, drop QuestDB tables and build images (make up recreates them)"
+	@echo "  make build_with_drop  - Stop the ingest, DROP the market-data tables and views in QuestDB, build images (asks; FORCE=1 skips)"
 	@echo "  make up               - Start all services"
-	@echo "  make rebuild          - Clean build and start (recommended for first setup)"
+	@echo "  make rebuild          - Remove the compose volumes (ingest spool), build without cache, start (asks; FORCE=1 skips)"
 	@echo "  make cold-up          - Start with cold storage (S3 bucket, docker/questdb/COLD_STORAGE.md)"
 	@echo ""
 	@echo "Management:"
@@ -35,7 +41,7 @@ help:
 	@echo "  make logs-ingest - Show the ingest service logs"
 	@echo ""
 	@echo "Testing:"
-	@echo "  make test      - Smoke test of the running stack (containers, tables, row counts)"
+	@echo "  make test      - Smoke test of the running stack (containers, tables, row counts); exits 1 when a check fails"
 	@echo "  make urls      - Show all service URLs"
 	@echo ""
 	@echo "Development:"
@@ -52,8 +58,12 @@ build:
 # Drop the market-data tables and the views over them, then build the images. The ingest is stopped first:
 # a running one would write into the dropped names and QuestDB would auto-create them with MICROSECOND
 # timestamps. `make up` starts it again; it creates the tables and views (TIMESTAMP_NS) before it accepts
-# rows. ingest_stats stays.
+# rows. ingest_stats stays. Asks first; FORCE=1 skips the question.
 build_with_drop:
+	@echo "WARNING: this stops the ingest and DROPS from the running QuestDB (all their rows, unrecoverable without a backup):"
+	@echo "         tables trades, orderbooks, bbo, perps_liquidity and the views orderbooks_1s, perps_trades_10s,"
+	@echo "         perps_liquidity_1m. ingest_stats and the ingest spool stay; run 'make backup' first if you want a copy."
+	@$(call confirm,drop)
 	@echo "Stopping the ingest, dropping QuestDB tables..."
 	@docker compose stop ingest
 	@drop() { curl -fsS -G http://localhost:9000/exec --data-urlencode "query=DROP $$1 IF EXISTS $$2" >/dev/null; }; \
@@ -87,10 +97,13 @@ up:
 down:
 	python3 -B scripts/stack_down.py
 
-# Clean build and start (recommended for first setup)
+# Clean build and start (first setup). Asks first; FORCE=1 skips the question.
 # `down -v` removes the compose named volumes (the ingest spool: rows QuestDB has not yet
 # acknowledged) but not ./data/questdb, which is a bind mount. `make backup` first if in doubt.
 rebuild:
+	@echo "WARNING: this stops all services, removes the compose volumes (the ingest spool: rows QuestDB has not yet"
+	@echo "         acknowledged), builds every image without cache and starts the stack. data/questdb is kept."
+	@$(call confirm,rebuild)
 	@echo "Stopping services..."
 	docker compose down -v
 	@echo ""
@@ -145,7 +158,7 @@ backup:
 		else curl -fsS -G "$(QDB_URL)/exec" --data-urlencode "query=$$1" >/dev/null; fi; }; \
 	released=0; release() { if [ $$released = 0 ]; then released=1; echo "CHECKPOINT RELEASE"; sql "CHECKPOINT RELEASE"; fi; }; \
 	echo "CHECKPOINT CREATE"; sql "CHECKPOINT CREATE"; trap release EXIT; \
-	rc=0; tar -C data/questdb -cf "$$out.part" . || rc=$$?; \
+	rc=0; tar -C data/questdb --exclude='./.pre-restore-*' -cf "$$out.part" . || rc=$$?; \
 	release; \
 	if [ $$rc -gt 1 ]; then echo "tar failed ($$rc)"; exit $$rc; fi; \
 	if [ $$rc = 1 ]; then echo "note: tar saw files change while reading (expected: WAL apply keeps appending during the checkpoint; a restore (_restore) truncates every table to its checkpointed state)"; fi; \
@@ -204,22 +217,22 @@ logs-ingest:
 	docker compose logs --tail=100 -f ingest
 
 # Smoke test of the RUNNING stack: containers, QuestDB and Deephaven answer, tables and views exist, row
-# counts. Not a test suite: `make pytest` (Python), `make test-ingest` (Rust), `make health` (thresholds).
+# counts. Runs every check, then exits 1 if any failed. Not a test suite: `make pytest` (Python), `make test-ingest` (Rust), `make health` (thresholds).
 test:
 	@echo "Checking service health..."
 	@docker compose ps
 	@echo ""
-	@echo "Testing connectivity..."
-	@curl -fsS "http://localhost:9000/exec?query=SELECT%201" >/dev/null 2>&1 && echo "✓ QuestDB responding" || echo "✗ QuestDB not ready"
-	@curl -s http://localhost:10000 >/dev/null && echo "✓ Deephaven responding" || echo "✗ Deephaven not ready"
-	@echo ""
-	@echo "Testing tables..."
-	@curl -s "http://localhost:9000/exec?query=SELECT%20count%28%2A%29%20FROM%20trades" 2>/dev/null | grep -q "count" && echo "✓ trades table exists" || echo "✗ trades table not ready"
-	@curl -s "http://localhost:9000/exec?query=SELECT%20count%28%2A%29%20FROM%20orderbooks" 2>/dev/null | grep -q "count" && echo "✓ orderbooks table exists" || echo "✗ orderbooks table not ready"
-	@curl -s "http://localhost:9000/exec?query=SELECT%20count%28%2A%29%20FROM%20orderbooks_1s" 2>/dev/null | grep -q "count" && echo "✓ orderbooks_1s view exists" || echo "✗ orderbooks_1s view not ready"
-	@echo ""
-	@echo "Table row counts:"
-	@python3 -c "import json, urllib.parse, urllib.request as u; q = lambda t: json.load(u.urlopen('http://localhost:9000/exec?query=' + urllib.parse.quote('SELECT count() FROM ' + t)))['dataset'][0][0]; [print(f'  {t:<14} {q(t):>9} rows') for t in ('trades', 'orderbooks', 'orderbooks_1s')]" 2>/dev/null || echo "  (row count query failed - is QuestDB up?)"
+	@fail=0; ok() { echo "✓ $$1"; }; bad() { echo "✗ $$1"; fail=$$((fail + 1)); }; \
+	echo "Testing connectivity..."; \
+	if curl -fsS "http://localhost:9000/exec?query=SELECT%201" >/dev/null 2>&1; then ok "QuestDB responding"; else bad "QuestDB not ready"; fi; \
+	if curl -s http://localhost:10000 >/dev/null; then ok "Deephaven responding"; else bad "Deephaven not ready"; fi; \
+	echo ""; echo "Testing tables..."; \
+	for t in trades orderbooks orderbooks_1s; do \
+		if curl -s "http://localhost:9000/exec?query=SELECT%20count%28%2A%29%20FROM%20$$t" 2>/dev/null | grep -q "count"; then ok "$$t exists"; else bad "$$t not ready"; fi; \
+	done; \
+	echo ""; echo "Table row counts:"; \
+	if ! python3 -c "import json, urllib.parse, urllib.request as u; q = lambda t: json.load(u.urlopen('http://localhost:9000/exec?query=' + urllib.parse.quote('SELECT count() FROM ' + t)))['dataset'][0][0]; [print(f'  {t:<14} {q(t):>9} rows') for t in ('trades', 'orderbooks', 'orderbooks_1s')]" 2>/dev/null; then bad "row count query failed - is QuestDB up?"; fi; \
+	echo ""; if [ $$fail -gt 0 ]; then echo "$$fail check(s) failed"; exit 1; fi; echo "all checks passed"
 
 # Python unit tests (no QuestDB). Tool and library versions are pinned so the result does not
 # depend on what is latest today.
