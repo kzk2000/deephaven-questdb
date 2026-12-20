@@ -17,7 +17,7 @@ use crate::config::{self, ExchangePlan, Plan};
 use crate::schema;
 use crate::sql::{SqlClient, SqlConfig};
 use crate::time::{self, SharedClock};
-use crate::transport::{ConnStats, Sink, Task, Timing, run as run_connection, stop_channel};
+use crate::transport::{ConnStats, Sink, Task, Timing, stop_channel, supervise};
 use crate::venues::{Adapter, Member, Registry, Stream};
 use crate::writer::{self, Writer};
 use std::collections::HashMap;
@@ -171,15 +171,30 @@ fn spawn_tasks(
             stats,
             timing: Timing::default(),
         };
-        handles.push(rt.spawn(run_connection(task, stop.clone())));
+        handles.push(rt.spawn(supervise(task, stop.clone())));
     }
     (handles, all)
+}
+
+/// Name of the threads that run the connections.
+const FEED_THREADS: &str = "feeds";
+
+/// A panic on any thread but the connections' (which [`supervise`] restarts) ends the process: a service without its
+/// writer or its health thread looks alive and is not. Docker starts it again; the spool keeps the published rows.
+fn abort_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        if std::thread::current().name() != Some(FEED_THREADS) {
+            std::process::abort();
+        }
+    }));
 }
 
 fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .thread_name("feeds")
+        .thread_name(FEED_THREADS)
         .enable_all()
         .build()
 }
@@ -193,6 +208,7 @@ pub fn run(env: &Env, registry: &Registry) -> i32 {
             return EXIT_CONFIG;
         }
     };
+    abort_on_panic();
     let Ok(rt) = runtime() else {
         log::error!("cannot start the async runtime");
         return 1;
@@ -492,13 +508,13 @@ fn spawn_health(
     std::thread::Builder::new()
         .name("health".into())
         .spawn(move || {
-            let mut rejected = None;
+            let mut watch = report::WriterHealth::default();
             loop {
                 let now = clock.now_ns();
                 // not the stats lock: a slow SQL write there must not make the service look dead
                 let text = reporter
                     .try_lock()
-                    .map_or_else(|_| format!("ok {now}"), |r| r.health(&mut rejected, now));
+                    .map_or_else(|_| format!("ok {now}"), |r| r.health(&mut watch, now));
                 let tmp = path.with_extension("tmp");
                 if std::fs::write(&tmp, &text)
                     .and_then(|()| std::fs::rename(&tmp, &path))

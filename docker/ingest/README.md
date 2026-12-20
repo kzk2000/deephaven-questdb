@@ -34,7 +34,7 @@ writer means few, large commits, and one stamp counter means rows reach the tabl
 | `instrument`, `rows` | the instrument (stored name, venue name, contract type, size unit and size) and one row type per market-data table; sizes are in base coin |
 | `decimal`, `events`, `book`, `derive` | exact decimals, normalised venue events, the order book with each venue's integrity rule (sequence, checksum, crossed book), and the rows derived from it: `orderbooks` (top levels, conflated, the last state is never lost), `bbo`, `perps_liquidity`, size conversion. No clock inside: every call gets the time |
 | `venues/<name>` | one adapter per exchange: its frames to events, its subscribe messages, its integrity rule (eight adapters: `coinbase`, `kraken`, `bitstamp`, `okx`, `deribit`, `hyperliquid`, `binance_futures`, `bybit`) |
-| `transport` | connections: connect timeout, backoff 1 s to 60 s with jitter (reset only by live data), watchdog from `silence_timeout_s`, subscribe pacing from the exchange file, `TCP_NODELAY`. A failing venue or refused symbol never stops another one |
+| `transport` | connections: connect timeout, backoff 1 s to 30 s with jitter (reset only by live data), restart of a connection whose code panicked, watchdog from `silence_timeout_s`, subscribe pacing from the exchange file, `TCP_NODELAY`. A failing venue or refused symbol never stops another one |
 | `writer` | the only QWP sender: stamp, replay guard, batching, flush policy, spool, recovery after rejection or a dead connection, start sequence, bounded stop |
 | `schema` | creates what is missing, alters only what differs |
 | `stats`, `sql`, `time` | `ingest_stats` rows, the HTTP SQL client, the clock |
@@ -124,6 +124,9 @@ Rows reach QuestDB exactly once for every row that reached the spool or QuestDB.
   running and rows wait in memory (100,000 rows), then in the queue (65,536 rows); beyond that new rows are dropped
   and counted in `ingest_stats.discarded` of their channel. The same happens when the spool is full or QuestDB stays
   away until it is.
+- **A full spool disk** recovers by itself once QuestDB answers: the writer keeps 16 MiB in reserve next to the spool
+  (`reserve.bin`), gives it up to send the old frames first, and takes new rows when the reserve is back. If something
+  else fills the disk, free space there. While rows only wait in memory for over a minute the container is `unhealthy`.
 - **A dead connection** with frames outstanding and no acknowledgement for 30 s is replaced.
 - Measured with `tests/integration.py` against a disposable QuestDB (`kill -9` of the writer, QuestDB stopped and
   killed, terminal rejection and recovery): every stored id 1..M, no hole, no duplicate, stamps strictly rising
@@ -132,7 +135,7 @@ Rows reach QuestDB exactly once for every row that reached the spool or QuestDB.
 ## Spool
 
 `QUESTDB_SF_DIR` (default `/var/spool/qdb`, volume `ingest-spool`) holds `sf-*` files for frames QuestDB has not
-acknowledged, plus lock files that always stay. An empty spool (no `sf-*` file) means everything published has been
+acknowledged, plus lock files and `reserve.bin` (16 MiB kept for a full disk) that always stay. An empty spool (no `sf-*` file) means everything published has been
 confirmed; deleting the volume then loses nothing.
 The files are in the subdirectory `ingest` (the sender id); a clean stop with QuestDB up leaves only `.lock` files.
 `make rebuild` and `make clean` delete the volume.

@@ -207,17 +207,44 @@ impl Reporter {
         write(sql, now, &rows)
     }
 
-    /// `ok` unless the writer has been rejected for good for over five minutes (a wrong schema nobody fixed).
-    /// A QuestDB outage alone is `ok`: the spool holds the rows.
-    pub fn health(&self, rejected_since: &mut Option<Nanos>, now: Nanos) -> String {
-        match self.metrics.state() {
-            WriterState::Rejected => {
-                let since = *rejected_since.get_or_insert(now);
-                if now - since > 300_000_000_000 {
-                    return "bad writer rejected for over 5 minutes".into();
+    /// What the health file says; see [`WriterHealth`].
+    pub fn health(&self, watch: &mut WriterHealth, now: Nanos) -> String {
+        watch.judge(&self.metrics.snapshot(), now)
+    }
+}
+
+/// Judges the writer over time. A QuestDB outage alone is `ok`: the rows go to the spool. Not `ok`: rejected for good
+/// for over five minutes (a wrong schema nobody fixed), or rows waiting in memory for over a minute without one
+/// reaching the spool (its disk is full or not writable): a restart now would lose them.
+#[derive(Default)]
+pub struct WriterHealth {
+    rejected_since: Option<Nanos>,
+    /// Since when rows wait, and the published count then.
+    stuck_since: Option<(Nanos, u64)>,
+}
+
+impl WriterHealth {
+    fn judge(&mut self, snap: &crate::writer::Snapshot, now: Nanos) -> String {
+        const SECOND: Nanos = 1_000_000_000;
+        if snap.state == WriterState::Rejected {
+            let since = *self.rejected_since.get_or_insert(now);
+            self.stuck_since = None;
+            if now - since > 300 * SECOND {
+                return "bad writer rejected for over 5 minutes".into();
+            }
+            return format!("ok {now}");
+        }
+        self.rejected_since = None;
+        match self.stuck_since {
+            Some((since, published)) if snap.pending > 0 && snap.published == published => {
+                if now - since > 60 * SECOND {
+                    return format!(
+                        "bad {} rows wait in memory, none reached the spool for over a minute",
+                        snap.pending
+                    );
                 }
             }
-            _ => *rejected_since = None,
+            _ => self.stuck_since = (snap.pending > 0).then_some((now, snap.published)),
         }
         format!("ok {now}")
     }
@@ -254,6 +281,27 @@ mod tests {
     use super::*;
     use crate::instrument::{ContractType, Instrument, SizeUnit};
     use crate::venues::{Stream, Streams};
+
+    #[test]
+    fn rows_that_never_reach_the_spool_are_unhealthy_and_an_outage_is_not() {
+        const S: Nanos = 1_000_000_000;
+        let snap = |pending, published| {
+            let mut s = crate::writer::Snapshot::default();
+            (s.state, s.pending, s.published) = (WriterState::Reconnecting, pending, published);
+            s
+        };
+        let mut w = WriterHealth::default();
+        // QuestDB away, the spool takes the rows
+        for t in 0..40 {
+            assert!(w.judge(&snap(3, t as u64), t * 5 * S).starts_with("ok"));
+        }
+        // the spool takes nothing any more
+        let mut w = WriterHealth::default();
+        assert!(w.judge(&snap(10, 7), 0).starts_with("ok"));
+        assert!(w.judge(&snap(500, 7), 60 * S).starts_with("ok"));
+        assert!(w.judge(&snap(900, 7), 65 * S).starts_with("bad 900 rows"));
+        assert!(w.judge(&snap(2, 950), 70 * S).starts_with("ok"));
+    }
 
     #[test]
     fn health_file_must_be_fresh_and_ok() {

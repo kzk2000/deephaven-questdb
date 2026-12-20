@@ -5,12 +5,13 @@
 //! ```
 //!
 //! * Receipt time is read right after the frame is read, before any parsing.
-//! * Backoff 1 s .. 60 s with jitter, reset only when the connection saw live data (a trade, quote, delta or
+//! * Backoff 1 s .. 30 s with jitter, reset only when the connection saw live data (a trade, quote, delta or
 //!   heartbeat; a snapshot is not live data).
 //! * Watchdog: no live data for `silence_timeout` reconnects. Pongs and acks do not count.
 //! * Subscribe messages leave at the exchange's `messages_per_second`.
 //! * A book that becomes invalid is reset and resubscribed alone, with its own backoff; the others go on.
-//! * A failing or silent connection never touches another connection: every task is independent.
+//! * A failing or silent connection never touches another connection: every task is independent. Also when the code of
+//!   one panics: [`supervise`] starts that connection again.
 
 mod backoff;
 mod core;
@@ -61,7 +62,7 @@ pub struct Timing {
 
 impl Default for Timing {
     fn default() -> Self {
-        let (min, max) = (Duration::from_secs(1), Duration::from_secs(60));
+        let (min, max) = (Duration::from_secs(1), Duration::from_secs(30));
         Self {
             connect_timeout: Duration::from_secs(10),
             send_timeout: Duration::from_secs(5),
@@ -74,6 +75,7 @@ impl Default for Timing {
 }
 
 /// Everything one connection task needs.
+#[derive(Clone)]
 pub struct Task {
     pub adapter: &'static dyn Adapter,
     pub connection: Connection,
@@ -100,6 +102,36 @@ enum Exit {
     Stop,
     /// Ended by the venue, the network or a request; `live` says whether data had flowed.
     Ended(String),
+}
+
+/// [`run`], started again when it panics (a bug in an adapter, say): the exchange comes back, the others never notice.
+pub async fn supervise(task: Task, stop: watch::Receiver<bool>) {
+    let name = format!("{} {}", task.connection.exchange, task.connection.endpoint);
+    let (min, max) = task.timing.backoff;
+    let mut backoff = Backoff::new(min, max, task.clock.now_ns().unsigned_abs());
+    let mut stopping = stop.clone();
+    loop {
+        let began = Instant::now();
+        match tokio::spawn(run(task.clone(), stop.clone())).await {
+            Err(e) if e.is_panic() => {}
+            _ => return,
+        }
+        if began.elapsed() > max * 2 {
+            backoff.reset();
+        }
+        let delay = backoff.next_delay();
+        log::error!(
+            "{name}: the connection's code panicked (a bug, see above); starting it again in {delay:?}"
+        );
+        task.stats
+            .error("the connection's code panicked; restarted");
+        task.stats.reconnects.fetch_add(1, Relaxed);
+        task.stats.set_state(LinkState::Backoff);
+        tokio::select! {
+            () = stopped(&mut stopping) => return,
+            () = sleep(delay) => {}
+        }
+    }
 }
 
 /// Runs until `stop` is set. Reconnects forever.
