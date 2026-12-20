@@ -3,9 +3,9 @@
 # own data dir), check it recovers and answers, then remove everything. Never touches the live
 # stack. Same steps as `make restore` (untar as root, touch _restore, start), via `docker run`.
 #   scripts/restore_drill.sh backups/questdb-<ts>.tar[.gz]
-# Env: DRILL_DIR (default /tmp/qdb-restore-drill), DRILL_NAME (qdb-restore-drill),
+# The throwaway server is published on 127.0.0.1 only. Env: DRILL_DIR (default /tmp/qdb-restore-drill), DRILL_NAME (qdb-restore-drill),
 #      DRILL_PORT_BASE (39000: http=+0, pg=+812, pubsub=+10), QDB_IMAGE (questdb-pubsub:10.3.0),
-#      DRILL_KEEP=1 keeps container + data dir.
+#      DRILL_KEEP=1 keeps container + data dir, DRILL_TRIES (180) = how many 2 s waits for the server to answer.
 set -euo pipefail
 BACKUP=${1:?usage: restore_drill.sh backups/questdb-<ts>.tar[.gz]}
 test -f "$BACKUP" || { echo "no such file: $BACKUP"; exit 2; }
@@ -26,19 +26,26 @@ $unpack "$BACKUP" | docker run --rm -i --user 0 -v "$DIR":/var/lib/questdb --ent
   'set -e; tar -xf - -C /var/lib/questdb; touch /var/lib/questdb/_restore'
 echo "unpacked in $(( $(date +%s) - t0 )) s"
 docker run -d --name "$NAME" -v "$DIR":/var/lib/questdb \
-  -p $B:9000 -p $((B+10)):9010 -p $((B+812)):8812 \
+  -p 127.0.0.1:$B:9000 -p 127.0.0.1:$((B+10)):9010 -p 127.0.0.1:$((B+812)):8812 \
   -e QDB_CAIRO_WRITER_DATA_APPEND_PAGE_SIZE=1M -e QDB_SHARED_NETWORK_WORKER_COUNT=2 \
   -e QDB_SHARED_WRITE_WORKER_COUNT=4 -e QDB_SHARED_QUERY_WORKER_COUNT=4 \
   -e QDB_WAL_APPLY_WORKER_COUNT=2 -e QDB_MAT_VIEW_REFRESH_WORKER_COUNT=1 \
   -e QDB_TELEMETRY_ENABLED=false -e QDB_TELEMETRY_DISABLE_COMPLETELY=true \
   -e QDB_LOG_SQL_QUERY_PROGRESS_EXE=false -e QDB_LOG_W_STDOUT_LEVEL=ERROR \
   "$IMG" >/dev/null
-for _ in $(seq 1 180); do
-  curl -fsS -G "localhost:$B/exec" --data-urlencode "query=select 1" >/dev/null 2>&1 && break
+answered=0
+for _ in $(seq 1 "${DRILL_TRIES:-180}"); do
+  if curl -fsS -G "127.0.0.1:$B/exec" --data-urlencode "query=select 1" >/dev/null 2>&1; then answered=1; break; fi
+  [ "$(docker inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" = true ] || break # the container died: no point waiting
   sleep 2
 done
+if [ "$answered" != 1 ]; then
+  echo "FAILED: the restored QuestDB did not answer on 127.0.0.1:$B (waited for up to ${DRILL_TRIES:-180} tries of 2 s) (container $NAME)" >&2
+  docker logs --tail 20 "$NAME" >&2 2>&1 || true
+  exit 1
+fi
 echo "server answering after $(( $(date +%s) - t0 )) s (total since start of drill)"
-export Q_HTTP="localhost:$B" Q_PUBSUB="localhost:$((B+10))"
+export Q_HTTP="127.0.0.1:$B" Q_PUBSUB="127.0.0.1:$((B+10))"
 rc=0
 python3 -I - <<'PY' || rc=1
 import json, os, urllib.parse, urllib.request, sys

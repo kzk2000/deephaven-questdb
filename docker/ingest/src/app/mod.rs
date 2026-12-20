@@ -2,7 +2,8 @@
 //!
 //! Order of a start (nothing is skipped, nothing starts before its predecessor succeeded): environment and plan ->
 //! schema (retried until QuestDB answers) -> instruments and contract sizes -> writer (retried) -> connections ->
-//! reporter and health threads. SIGTERM stops the connections first, then the writer (bounded 20 s by itself).
+//! reporter and view threads (the health thread runs from the first second). SIGTERM stops the connections first,
+//! then the writer; the whole stop is bounded at 27 s.
 
 mod build;
 mod env;
@@ -19,11 +20,11 @@ use crate::sql::{SqlClient, SqlConfig};
 use crate::time::{self, SharedClock};
 use crate::transport::{ConnStats, Sink, Task, Timing, stop_channel, supervise};
 use crate::venues::{Adapter, Member, Registry, Stream};
-use crate::writer::{self, Writer};
+use crate::writer::{self, Metrics, Writer};
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Exit codes of `run`: 0 clean stop, 2 configuration, 3 schema, 4 graceful stop on purpose because an instrument
@@ -68,12 +69,18 @@ fn fetch_once(
         .map(|list| list.into_iter().collect())
 }
 
-/// The instrument list at start: a few tries.
+/// Tries and timeout of the instrument list at start. The list is fetched before the writer and any connection start,
+/// so a slow venue delays all the others by at most `TRIES * LIST_TIMEOUT` plus the pauses; what fails here is
+/// asked for again in the background ([`recover`]).
+const LIST_TRIES: u64 = 2;
+const LIST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The instrument list at start: two tries with a short timeout.
 fn fetch_sizes(ex: &ExchangePlan, adapter: &'static dyn Adapter) -> Result<Sizes, String> {
     let url = ex.connection.instruments_url.clone().unwrap_or_default();
     let mut last = String::new();
-    for attempt in 1..=5u64 {
-        let got = fetch_once(ex, adapter, Duration::from_secs(20));
+    for attempt in 1..=LIST_TRIES {
+        let got = fetch_once(ex, adapter, LIST_TIMEOUT);
         match got {
             Ok(list) => return Ok(list),
             Err(e) => {
@@ -82,7 +89,9 @@ fn fetch_sizes(ex: &ExchangePlan, adapter: &'static dyn Adapter) -> Result<Sizes
                     ex.name
                 );
                 last = e;
-                std::thread::sleep(Duration::from_secs(attempt));
+                if attempt < LIST_TRIES {
+                    std::thread::sleep(Duration::from_secs(attempt));
+                }
             }
         }
     }
@@ -176,6 +185,9 @@ fn spawn_tasks(
     (handles, all)
 }
 
+/// The whole stop (feeds, runtime, writer) ends within this, inside the container's `stop_grace_period` of 30 s.
+const STOP_BUDGET: Duration = Duration::from_secs(27);
+
 /// Name of the threads that run the connections.
 const FEED_THREADS: &str = "feeds";
 
@@ -209,6 +221,16 @@ pub fn run(env: &Env, registry: &Registry) -> i32 {
         }
     };
     abort_on_panic();
+    let halt = Arc::new(AtomicBool::new(false));
+    // From the first second on: while the service waits for QuestDB the health file says so and is refreshed, so
+    // that a slow QuestDB start does not make the container `unhealthy` (after `report::START_LIMIT` it does).
+    let writer_metrics: Arc<OnceLock<Arc<Metrics>>> = Arc::new(OnceLock::new());
+    let health = spawn_health(
+        env,
+        Arc::clone(&writer_metrics),
+        Arc::clone(&time::system()),
+        Arc::clone(&halt),
+    );
     let Ok(rt) = runtime() else {
         log::error!("cannot start the async runtime");
         return 1;
@@ -265,11 +287,13 @@ pub fn run(env: &Env, registry: &Registry) -> i32 {
             }
         }
     };
+    // From here a SIGTERM takes the normal way out below, which stops the writer; before, nothing was taken yet
+    let _ = writer_metrics.set(writer.metrics());
+    running.store(true, Ordering::SeqCst);
     let sink: Arc<dyn Sink> = Arc::new(writer.feed());
     let (handles, stats) = spawn_tasks(&rt, &built, &sink, &clock, &stop_rx);
     drop(sink);
 
-    let halt = Arc::new(AtomicBool::new(false));
     let disabled: Vec<_> = built
         .disabled
         .iter()
@@ -282,24 +306,10 @@ pub fn run(env: &Env, registry: &Registry) -> i32 {
         writer.metrics(),
         Arc::clone(&built.instruments),
     );
-    let reporter = Arc::new(std::sync::Mutex::new(reporter));
     let threads = [
-        spawn_stats(
-            env,
-            &plan,
-            Arc::clone(&reporter),
-            Arc::clone(&clock),
-            Arc::clone(&halt),
-        ),
-        spawn_health(
-            env,
-            Arc::clone(&reporter),
-            Arc::clone(&clock),
-            Arc::clone(&halt),
-        ),
+        spawn_stats(env, &plan, reporter, Arc::clone(&clock), Arc::clone(&halt)),
         spawn_view_refresh(env, Arc::clone(&clock), Arc::clone(&halt)),
     ];
-    running.store(true, Ordering::SeqCst);
     log::info!("running");
     // detached on purpose: a request in flight must not hold up the stop; the process exit ends it
     let restart = Arc::new(AtomicBool::new(false));
@@ -323,10 +333,11 @@ pub fn run(env: &Env, registry: &Registry) -> i32 {
     });
     rt.shutdown_timeout(Duration::from_secs(1));
     halt.store(true, Ordering::SeqCst);
-    let snapshot = writer.stop();
-    for t in threads.into_iter().flatten() {
-        let _ = t.join();
-    }
+    // the writer gets what is left of the stop budget: the whole stop ends inside the container's grace period
+    let snapshot = writer.stop_within(STOP_BUDGET.saturating_sub(began.elapsed()));
+    // the stats, views and health threads are not waited for: one may sit in an HTTP request to a QuestDB that
+    // does not answer (30 s), and they hold nothing that must be written; the process exit ends them
+    drop((threads, health));
     log::info!(
         "stopped after {:.1} s: {} rows published, {} discarded, writer {}",
         began.elapsed().as_secs_f64(),
@@ -473,7 +484,7 @@ fn spawn_view_refresh(
 fn spawn_stats(
     env: &Env,
     plan: &Plan,
-    reporter: Arc<std::sync::Mutex<Reporter>>,
+    mut reporter: Reporter,
     clock: SharedClock,
     halt: Arc<AtomicBool>,
 ) -> Option<std::thread::JoinHandle<()>> {
@@ -486,11 +497,8 @@ fn spawn_stats(
             while pause(&halt, next.saturating_duration_since(Instant::now())) {
                 next += every;
                 let now = clock.now_ns();
-                let result = reporter.lock().map(|mut r| r.write(&sql, now));
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => log::warn!("ingest_stats not written: {e}"),
-                    Err(_) => log::error!("stats reporter lock poisoned"),
+                if let Err(e) = reporter.write(&sql, now) {
+                    log::warn!("ingest_stats not written: {e}");
                 }
             }
         })
@@ -498,9 +506,12 @@ fn spawn_stats(
         .ok()
 }
 
+/// Writes the health file every 5 s from the writer's own counters: it takes no lock the stats thread holds, which a
+/// QuestDB that hangs keeps for the length of its HTTP timeout. Before the writer exists ([`OnceLock`] unset) the file
+/// says `starting`.
 fn spawn_health(
     env: &Env,
-    reporter: Arc<std::sync::Mutex<Reporter>>,
+    metrics: Arc<OnceLock<Arc<Metrics>>>,
     clock: SharedClock,
     halt: Arc<AtomicBool>,
 ) -> Option<std::thread::JoinHandle<()>> {
@@ -509,12 +520,9 @@ fn spawn_health(
         .name("health".into())
         .spawn(move || {
             let mut watch = report::WriterHealth::default();
+            let began = Instant::now();
             loop {
-                let now = clock.now_ns();
-                // not the stats lock: a slow SQL write there must not make the service look dead
-                let text = reporter
-                    .try_lock()
-                    .map_or_else(|_| format!("ok {now}"), |r| r.health(&mut watch, now));
+                let text = watch.beat(metrics.get().map(|m| &**m), began.elapsed(), clock.now_ns());
                 let tmp = path.with_extension("tmp");
                 if std::fs::write(&tmp, &text)
                     .and_then(|()| std::fs::rename(&tmp, &path))

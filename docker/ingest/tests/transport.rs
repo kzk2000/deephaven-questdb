@@ -12,7 +12,7 @@ use ingest::venues::{Stream, Streams};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use support::dummy::DUMMY;
+use support::dummy::{DUMMY, DUMMY_SNAPSHOTS, Dummy};
 use support::fake::{Fake, Mode};
 
 #[derive(Default)]
@@ -62,6 +62,7 @@ fn timing() -> Timing {
         tick: Duration::from_millis(50),
         backoff: (Duration::from_millis(20), Duration::from_millis(100)),
         resubscribe: (Duration::from_millis(50), Duration::from_millis(200)),
+        book_snapshot: Duration::from_millis(400),
     }
 }
 
@@ -73,7 +74,17 @@ struct Run {
 }
 
 fn start(url: &str, symbols: &[(&str, &str)], mps: Option<f64>) -> Run {
-    let mut connection = spot_connection("DUMMY", symbols, Streams::of(&Stream::ALL));
+    start_with(&DUMMY, Streams::of(&Stream::ALL), url, symbols, mps)
+}
+
+fn start_with(
+    adapter: &'static Dummy,
+    streams: Streams,
+    url: &str,
+    symbols: &[(&str, &str)],
+    mps: Option<f64>,
+) -> Run {
+    let mut connection = spot_connection("DUMMY", symbols, streams);
     url.clone_into(&mut connection.url);
     connection.limits.silence_timeout = Duration::from_millis(300);
     connection.limits.messages_per_second = mps;
@@ -84,16 +95,11 @@ fn start(url: &str, symbols: &[(&str, &str)], mps: Option<f64>) -> Run {
         };
     }
     let ids: Vec<_> = connection.members.iter().map(|m| m.id).collect();
-    let stats = Arc::new(ConnStats::new(
-        "DUMMY",
-        "public",
-        Streams::of(&Stream::ALL),
-        &ids,
-    ));
+    let stats = Arc::new(ConnStats::new("DUMMY", "public", streams, &ids));
     let sink = Arc::new(Collect::default());
     let (stop, rx) = stop_channel();
     let task = Task {
-        adapter: &DUMMY,
+        adapter,
         connection,
         sink: Arc::clone(&sink) as Arc<dyn Sink>,
         clock: time::system(),
@@ -347,5 +353,114 @@ async fn a_venue_resend_reaches_the_sink_for_the_writer_guard_to_drop() {
         sorted.len() < ids.len()
     })
     .await;
+    r.finish().await;
+}
+
+#[tokio::test]
+async fn a_book_that_gets_no_snapshot_is_asked_for_again_with_a_backoff() {
+    let fake = Fake::start(Mode::NoSnapshot).await;
+    let r = start(&fake.url, &[("BTC-USD", "BTC"), ("ETH-USD", "ETH")], None);
+    until("three subscribes of each book", || {
+        fake.shared.subs_of("BTC") >= 3 && fake.shared.subs_of("ETH") >= 3
+    })
+    .await;
+    assert!(r.stats.book_errors.load(Relaxed) >= 4);
+    assert_eq!(
+        r.stats.reconnects.load(Relaxed),
+        0,
+        "the socket is not touched"
+    );
+    assert!(r.sink.trades() > 0, "the feed is live while the books wait");
+    r.finish().await;
+}
+
+#[tokio::test]
+async fn a_late_snapshot_ends_the_waiting_after_one_new_request() {
+    let fake = Fake::start(Mode::LateSnapshot).await;
+    let r = start(&fake.url, &[("BTC-USD", "BTC")], None);
+    until("book rows", || r.sink.books() >= 1).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(fake.shared.subs_of("BTC"), 2, "asked once more, then quiet");
+    assert_eq!(r.stats.book_errors.load(Relaxed), 1);
+    r.finish().await;
+}
+
+#[tokio::test]
+async fn a_book_channel_of_snapshots_only_is_not_asked_again() {
+    let fake = Fake::start(Mode::NoSnapshot).await;
+    let r = start_with(
+        &DUMMY_SNAPSHOTS,
+        Streams::of(&Stream::ALL),
+        &fake.url,
+        &[("BTC-USD", "BTC")],
+        None,
+    );
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(fake.shared.subs_of("BTC"), 1);
+    assert_eq!(r.stats.book_errors.load(Relaxed), 0);
+    r.finish().await;
+}
+
+#[tokio::test]
+async fn an_instrument_without_a_book_stream_is_not_watched() {
+    let fake = Fake::start(Mode::NoSnapshot).await;
+    let r = start_with(
+        &DUMMY,
+        Streams::of(&[Stream::Trades]),
+        &fake.url,
+        &[("BTC-USD", "BTC")],
+        None,
+    );
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(fake.shared.subs_of("BTC"), 1);
+    assert_eq!(r.stats.book_errors.load(Relaxed), 0);
+    r.finish().await;
+}
+
+#[tokio::test]
+async fn a_symbol_the_venue_refused_is_not_asked_again() {
+    let fake = Fake::start(Mode::RefuseSubscribe).await;
+    let r = start(&fake.url, &[("BTC-USD", "BTC")], None);
+    until("the refusal", || r.stats.refused.load(Relaxed) >= 1).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert_eq!(fake.shared.subs_of("BTC"), 1);
+    assert_eq!(r.stats.book_errors.load(Relaxed), 0);
+    assert!(r.stats.symbols[0].1.refused.load(Relaxed));
+    r.finish().await;
+}
+
+#[tokio::test]
+async fn a_refusal_is_forgotten_when_the_symbol_delivers_data() {
+    let fake = Fake::start(Mode::Normal).await;
+    let r = start(&fake.url, &[("BTC-USD", "BTC")], None);
+    r.stats.symbols[0].1.refused.store(true, Relaxed);
+    until("data clears the flag", || {
+        !r.stats.symbols[0].1.refused.load(Relaxed)
+    })
+    .await;
+    r.finish().await;
+}
+
+#[tokio::test]
+async fn subscribes_waiting_in_the_paced_outbox_do_not_start_the_clock() {
+    let fake = Fake::start(Mode::NoSnapshot).await;
+    let syms = [
+        ("A-USD", "A"),
+        ("B-USD", "B"),
+        ("C-USD", "C"),
+        ("D-USD", "D"),
+    ];
+    // 2 per second: the last subscribe leaves 1.5 s after the first, far beyond the 400 ms limit
+    let r = start(&fake.url, &syms, Some(2.0));
+    until("the fourth subscribe", || {
+        fake.shared.subs.lock().expect("subs").len() >= 4
+    })
+    .await;
+    assert_eq!(
+        fake.shared.subs_of("A"),
+        1,
+        "A was not asked again while D waited to leave"
+    );
+    assert_eq!(r.stats.book_errors.load(Relaxed), 0);
     r.finish().await;
 }

@@ -39,3 +39,18 @@ def test_deephaven_image_uses_constraints_and_a_pinned_base():
     assert re.search(r"^ARG DEEPHAVEN_IMAGE=ghcr\.io/deephaven/server-ui:\d+\.\d+$", dh, re.M)
     assert re.search(r"^FROM \$\{DEEPHAVEN_IMAGE\}", dh, re.M)
     assert "-c /tmp/constraints.txt" in dh
+
+
+def test_third_party_images_are_pinned_by_digest():
+    """Images pulled from a registry carry `tag@sha256:...` (the tag stays for people); locally built ones do not."""
+    local = ("qdb-portal:", "deephaven-qdb:", "questdb-pubsub:", "questdb-ingest:")
+    seen = 0
+    for path in ROOT.glob("docker-compose*.yml"):
+        for image in re.findall(r"^\s+image:\s*(\S+)\s*$", path.read_text(), re.M):
+            if image.startswith(local) or "${" in image:
+                continue
+            seen += 1
+            assert re.fullmatch(r"[\w./-]+:[\w.-]+@sha256:[0-9a-f]{64}", image), (
+                f"{path.name}: {image}"
+            )
+    assert seen >= 5, "no third-party images found: the scan is wrong"

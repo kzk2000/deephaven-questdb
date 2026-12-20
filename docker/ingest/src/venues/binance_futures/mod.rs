@@ -72,6 +72,10 @@ impl Adapter for BinanceFutures {
         "BINANCE_FUTURES"
     }
 
+    fn snapshots_only(&self) -> bool {
+        true
+    }
+
     fn streams(&self) -> Streams {
         Streams::of(&[Stream::Trades, Stream::Books])
     }

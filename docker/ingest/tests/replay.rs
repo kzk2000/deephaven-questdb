@@ -40,11 +40,59 @@ fn read(path: &str) -> Vec<Value> {
 
 /// The frame's JSON text, or `None` for a marker line or a non-JSON frame (pong).
 fn frame(line: &Value) -> Option<Value> {
-    serde_json::from_str(line.get("text")?.as_str()?).ok()
+    serde_json::from_str(&quote_decimals(line.get("text")?.as_str()?)).ok()
+}
+
+/// The text of the frame with every number that has a fraction or an exponent put in quotes. `serde_json::Value`
+/// (as the shipped binary builds it, without `arbitrary_precision`) turns such a number into an `f64` and loses the
+/// text the checksums need (`0.00022420`); as a string it stays as the venue sent it. Whole numbers stay numbers.
+fn quote_decimals(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() + 16);
+    let (mut i, mut in_string) = (0, false);
+    while i < bytes.len() {
+        let c = bytes[i];
+        if in_string {
+            out.push(c);
+            if c == b'\\' {
+                i += 1;
+                if let Some(&next) = bytes.get(i) {
+                    out.push(next);
+                }
+            } else if c == b'"' {
+                in_string = false;
+            }
+            i += 1;
+        } else if c == b'"' {
+            in_string = true;
+            out.push(c);
+            i += 1;
+        } else if c == b'-' || c.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len()
+                && matches!(bytes[i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+            {
+                i += 1;
+            }
+            let token = &bytes[start..i];
+            let decimal = token.iter().any(|b| matches!(b, b'.' | b'e' | b'E'));
+            if decimal {
+                out.push(b'"');
+            }
+            out.extend_from_slice(token);
+            if decimal {
+                out.push(b'"');
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap_or_default()
 }
 
 fn num(value: &Value) -> Decimal {
-    // numbers keep their text (serde_json arbitrary_precision); strings are venue strings
+    // decimals are strings (see `quote_decimals`), whole numbers are numbers
     match value {
         Value::String(s) => d(s),
         other => d(&other.to_string()),

@@ -155,7 +155,13 @@ def dir_size(path):
     if not path.exists():
         return None
     try:
-        out = subprocess.run(["du", "-sk", str(path)], capture_output=True, text=True, timeout=120)
+        # .pre-restore-*: the old database `make restore` moves aside, not data of the running one
+        out = subprocess.run(
+            ["du", "-sk", "--exclude=.pre-restore-*", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
         return int(out.stdout.split()[0]) * 1024
     except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
         return None
@@ -195,6 +201,51 @@ def probe_pubsub(addr, timeout, table="bbo"):
     return {"ok": False, "detail": f"no batch within {timeout} s", "seconds": took}
 
 
+COUNTERS = ("rejections", "discarded", "resent")
+
+
+def counter_growth(rows):
+    """Growth of the cumulative `ingest_stats` counters per worker / channel over `rows` (oldest first).
+
+    The counters start at 0 with each ingest process, so max - min over a window shows growth that
+    predates a restart. Sum the increases between consecutive rows instead; a value below the one
+    before is a restart and counts from 0 (everything it holds happened since the restart).
+    Returns one dict per worker / channel: the three counters, `lag_p99_ms` (mean) and `last` (parsed)."""
+    groups = {}
+    for r in rows:
+        g = groups.setdefault(
+            (r["worker"], r.get("channel")),
+            {
+                "worker": r["worker"],
+                "channel": r.get("channel"),
+                "prev": {},
+                "lags": [],
+                "last": None,
+            }
+            | dict.fromkeys(COUNTERS, None),
+        )
+        for k in COUNTERS:
+            v = r.get(k)
+            if v is None:
+                continue
+            before = g["prev"].get(k)
+            if before is None:
+                g[k] = g[k] or 0  # the first row of the window is the baseline
+            else:
+                g[k] += v - before if v >= before else v
+            g["prev"][k] = v
+        if r.get("loop_lag_p99_ms") is not None:
+            g["lags"].append(r["loop_lag_p99_ms"])
+        g["last"] = parse_ts(r["timestamp"])
+    out = []
+    for g in groups.values():
+        lags = g.pop("lags")
+        g.pop("prev")
+        g["lag_p99_ms"] = sum(lags) / len(lags) if lags else None
+        out.append(g)
+    return out
+
+
 def collect(base, cfg, pubsub_addr=None, data_dir=DATA_DIR):
     """Everything the evaluation needs, from QuestDB, the filesystem and (optionally) :9010."""
     rest = Rest(base)
@@ -207,14 +258,12 @@ def collect(base, cfg, pubsub_addr=None, data_dir=DATA_DIR):
         )
         snap["latest"][table] = {r["exchange"]: parse_ts(r["timestamp"]) for r in rows}
     win = int(cfg["counter_window_min"])
-    snap["counters"] = rest.rows(
-        "select worker, channel, max(rejections) - min(rejections) rejections, "
-        "max(discarded) - min(discarded) discarded, max(resent) - min(resent) resent, "
-        "avg(loop_lag_p99_ms) lag_p99_ms, max(timestamp) last "
-        f"from ingest_stats where timestamp > dateadd('m', -{win}, now()) group by worker, channel"
+    snap["counters"] = counter_growth(
+        rest.rows(
+            "select worker, channel, rejections, discarded, resent, loop_lag_p99_ms, timestamp "
+            f"from ingest_stats where timestamp > dateadd('m', -{win}, now()) order by timestamp"
+        )
     )
-    for r in snap["counters"]:
-        r["last"] = parse_ts(r["last"])
     snap["wal"] = [
         {
             "name": r["name"],

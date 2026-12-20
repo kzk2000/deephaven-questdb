@@ -45,12 +45,20 @@ pub struct Core {
     last_flush: Option<Instant>,
     // acknowledgement watch
     last_acked: Option<u64>,
+    /// The first status of this sender was read: `last_acked` is its baseline.
+    baselined: bool,
     last_progress: Instant,
     unacked: u64,
     seen_attempts: u64,
     seen_reconnects: u64,
     past: Past,
     last_status: WireStatus,
+    /// QuestDB did not answer while frames waited: the sender is kept, rows go to the spool. Cleared on progress.
+    hung: bool,
+    /// A terminal rejection came and no acknowledgement has advanced since: the state stays `Rejected` through the
+    /// rebuilds, so that the health rule sees one long rejection.
+    rejecting: bool,
+    next_probe: Option<Instant>,
 }
 
 impl Core {
@@ -76,12 +84,16 @@ impl Core {
             backoff,
             last_flush: None,
             last_acked: None,
+            baselined: false,
             last_progress: now,
             unacked: 0,
             seen_attempts: 0,
             seen_reconnects: 0,
             past: Past::default(),
             last_status: WireStatus::default(),
+            hung: false,
+            rejecting: false,
+            next_probe: None,
         }
     }
 
@@ -180,16 +192,24 @@ impl Core {
                 self.link = Link::Up(wire);
                 self.last_progress = now;
                 self.last_acked = None;
+                self.baselined = false;
+                self.hung = false;
+                self.next_probe = None;
                 self.seen_attempts = 0;
                 self.seen_reconnects = 0;
                 self.unacked = 0;
-                self.metrics.set_state(State::Reconnecting);
+                self.metrics.set_state(if self.rejecting {
+                    State::Rejected
+                } else {
+                    State::Reconnecting
+                });
             }
             Err(e) => {
                 log::warn!(
                     "QuestDB sender cannot be built: {e}; retrying in {:?}",
                     self.backoff
                 );
+                self.rejecting = false; // the trouble is the connection, not the schema
                 self.go_down(now, State::Reconnecting);
             }
         }
@@ -221,6 +241,7 @@ impl Core {
             self.backoff = (self.backoff * 2).min(self.cfg.rebuild_backoff.1);
         }
         self.unacked = 0;
+        self.hung = false;
         self.metrics.set_state(state);
         self.publish_totals(WireStatus::default());
     }
@@ -229,6 +250,7 @@ impl Core {
         match &e {
             WireError::Terminal(m) => {
                 self.metrics.terminal();
+                self.rejecting = true;
                 log::error!(
                     "QuestDB rejected data for good ({m}): every frame of every table fails on this connection. \
                      Replacing the sender in {:?}; the spool replays once the cause (a table's schema) is fixed",
@@ -242,6 +264,7 @@ impl Core {
                     "QuestDB connection failed: {e}; replacing the sender in {:?}",
                     self.backoff.min(self.cfg.connect_backoff_max)
                 );
+                self.rejecting = false;
                 self.go_down(now, State::Reconnecting);
             }
         }
@@ -274,18 +297,35 @@ impl Core {
 
     fn after_status(&mut self, st: WireStatus, now: Instant) {
         let unacked = st.unacked();
+        // The first status of a connection is its baseline: a sender reopened on a spool reports the acknowledgement
+        // its predecessor got, which is not progress of this connection.
+        if !self.baselined {
+            self.baselined = true;
+            self.last_acked = st.acked;
+        }
+        let advanced = st.acked != self.last_acked;
         // The sender retries a lost connection by itself (QuestDB down): that is not a stall, the frames wait in
         // the spool. Only a connection that is up and silent is.
         let reconnecting =
             st.reconnect_attempts > self.seen_attempts && st.reconnects == self.seen_reconnects;
-        let progressed = st.acked != self.last_acked || unacked == 0 || reconnecting;
+        let progressed = advanced || unacked == 0 || reconnecting;
         if progressed {
             self.last_progress = now;
-            if st.acked != self.last_acked {
-                self.backoff = self.cfg.rebuild_backoff.0;
+            if self.hung {
+                log::info!("QuestDB answers again");
             }
+            self.hung = false;
+        }
+        if advanced {
+            self.backoff = self.cfg.rebuild_backoff.0;
+            self.rejecting = false;
         }
         if reconnecting {
+            self.rejecting = false;
+            self.metrics.set_state(State::Reconnecting);
+        } else if self.rejecting {
+            self.metrics.set_state(State::Rejected);
+        } else if self.hung {
             self.metrics.set_state(State::Reconnecting);
         } else if progressed || st.reconnects > self.seen_reconnects {
             self.metrics.set_state(State::Live);
@@ -297,13 +337,39 @@ impl Core {
         self.last_status = st;
         self.publish_totals(st);
         if unacked > 0 && now.duration_since(self.last_progress) >= self.cfg.stall_timeout {
+            self.on_stall(unacked, now);
+        }
+    }
+
+    /// Frames are outstanding and nothing was acknowledged for the stall time. Ask QuestDB whether it answers at all.
+    /// If not it is hung, not the connection: the sender stays, so that flushes keep going to the spool (a new sender
+    /// could not even connect, and without one nothing is published). If it answers while this connection makes no
+    /// progress, the connection is dead and the sender is replaced.
+    fn on_stall(&mut self, unacked: u64, now: Instant) {
+        if self.next_probe.is_some_and(|at| now < at) {
+            return;
+        }
+        self.next_probe = Some(now + self.cfg.probe_every);
+        if self.connector.responds() {
             self.metrics.stall();
             log::warn!(
-                "no acknowledgement from QuestDB for {:?} with {unacked} frames outstanding; replacing the sender",
+                "no acknowledgement from QuestDB for {:?} with {unacked} frames outstanding, although it answers; \
+                 replacing the sender",
                 self.cfg.stall_timeout
             );
             self.go_down_in(now, State::Reconnecting, Some(Duration::ZERO));
+            return;
         }
+        if !self.hung {
+            self.hung = true;
+            self.metrics.stall();
+            log::warn!(
+                "QuestDB does not answer and has acknowledged nothing for {:?} ({unacked} frames outstanding); \
+                 keeping the sender: rows keep going to the spool until QuestDB answers again",
+                self.cfg.stall_timeout
+            );
+        }
+        self.metrics.set_state(State::Reconnecting);
     }
 
     fn publish_totals(&self, st: WireStatus) {
@@ -461,6 +527,10 @@ mod tests {
         connects: usize,
         connect_errors: VecDeque<WireError>,
         attempts: u64,
+        /// QuestDB is hung: it answers nothing, and acknowledges nothing.
+        silent: bool,
+        /// How often the writer asked whether QuestDB answers.
+        probes: usize,
     }
 
     const ROW_BYTES: usize = 100;
@@ -528,12 +598,22 @@ mod tests {
     struct FakeConnector(Arc<Mutex<World>>);
 
     impl Connector for FakeConnector {
+        fn responds(&mut self) -> bool {
+            self.0.lock().is_ok_and(|mut w| {
+                w.probes += 1;
+                !w.silent
+            })
+        }
+
         fn connect(&mut self) -> Result<Box<dyn Wire>, WireError> {
             let mut w = self
                 .0
                 .lock()
                 .map_err(|_| WireError::Other("poisoned".into()))?;
             w.connects += 1;
+            if w.silent {
+                return Err(WireError::Other("QuestDB does not answer".into()));
+            }
             if let Some(e) = w.connect_errors.pop_front() {
                 return Err(e);
             }
@@ -945,6 +1025,142 @@ mod tests {
         let secs: Vec<u64> = waits.iter().map(Duration::as_secs).collect();
         assert!(secs.iter().all(|s| *s <= 5), "{secs:?}");
         assert_eq!(secs[..4], [1, 2, 4, 5]);
+    }
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn a_hung_questdb_keeps_the_sender_and_every_row_goes_to_the_spool() {
+        let mut f = fixture(FlushPolicy::WhenIdle, 100);
+        let id = f.id;
+        f.core.accept(quote(id));
+        f.core.tick(f.t0);
+        f.world.lock().unwrap().silent = true; // the frame is never acknowledged, nothing answers
+        let mut sent = 1;
+        for s in 1..=300u64 {
+            f.core.accept(quote(id));
+            sent += 1;
+            f.core.tick(f.t0 + secs(s));
+            assert!(f.core.is_up(), "the sender is kept (second {s})");
+            assert_eq!(f.core.pending_len(), 0, "rows reach the spool (second {s})");
+        }
+        assert_eq!(stamps(&f).len(), sent, "nothing lost, nothing twice");
+        let w = f.world.lock().unwrap();
+        assert_eq!(w.connects, 1, "no replacement was attempted");
+        // asked at most every 5 s, from the 30th second on
+        assert!(w.probes <= 55, "{} probes", w.probes);
+        drop(w);
+        let m = f.core.metrics.snapshot();
+        assert_eq!(m.stalls, 1, "one episode, one warning");
+        assert_eq!(m.rebuilds, 0);
+        assert_eq!(f.core.metrics.state(), State::Reconnecting);
+    }
+
+    #[test]
+    fn a_dead_connection_of_an_answering_questdb_is_replaced_after_one_question() {
+        let mut f = fixture(FlushPolicy::WhenIdle, 100);
+        let id = f.id;
+        f.core.accept(quote(id));
+        f.core.tick(f.t0);
+        f.core.tick(f.t0 + secs(29));
+        assert_eq!(
+            f.world.lock().unwrap().probes,
+            0,
+            "no question before the stall time"
+        );
+        f.core.tick(f.t0 + secs(31));
+        assert!(!f.core.is_up());
+        assert_eq!(f.world.lock().unwrap().probes, 1);
+        assert_eq!(f.core.metrics.snapshot().stalls, 1);
+        f.core.tick(f.t0 + secs(31));
+        assert!(f.core.is_up());
+        assert_eq!(f.core.metrics.snapshot().rebuilds, 1);
+    }
+
+    #[test]
+    fn after_a_hang_the_writer_is_live_again_when_acknowledgements_resume() {
+        let mut f = fixture(FlushPolicy::WhenIdle, 100);
+        let id = f.id;
+        f.core.accept(quote(id));
+        f.core.tick(f.t0);
+        f.world.lock().unwrap().silent = true;
+        f.core.tick(f.t0 + secs(40));
+        assert_eq!(f.core.metrics.state(), State::Reconnecting);
+        // QuestDB comes back and the same connection is acknowledged: no replacement needed
+        {
+            let mut w = f.world.lock().unwrap();
+            w.silent = false;
+            w.acked = Some(0);
+        }
+        f.core.tick(f.t0 + secs(41));
+        assert_eq!(f.core.metrics.state(), State::Live);
+        assert!(f.core.is_up());
+        assert_eq!(f.core.metrics.snapshot().rebuilds, 0);
+    }
+
+    #[test]
+    fn after_a_hang_a_connection_that_stays_dead_is_replaced_and_goes_live() {
+        let mut f = fixture(FlushPolicy::WhenIdle, 100);
+        let id = f.id;
+        f.core.accept(quote(id));
+        f.core.tick(f.t0);
+        f.world.lock().unwrap().silent = true;
+        f.core.tick(f.t0 + secs(40));
+        assert!(f.core.is_up());
+        f.world.lock().unwrap().silent = false; // answers again, the old connection does not
+        f.core.tick(f.t0 + secs(46)); // the next question: it answers, the connection is dead
+        assert!(!f.core.is_up());
+        f.core.tick(f.t0 + secs(46));
+        assert!(f.core.is_up());
+        f.core.tick(f.t0 + secs(47)); // the spool replays; acknowledged
+        f.world.lock().unwrap().acked = Some(0);
+        f.core.tick(f.t0 + secs(48));
+        assert_eq!(f.core.metrics.state(), State::Live);
+        assert_eq!(f.core.metrics.snapshot().rebuilds, 1);
+    }
+
+    #[test]
+    fn a_reopened_spool_with_an_old_acknowledgement_does_not_reset_the_backoff() {
+        let mut f = fixture(FlushPolicy::WhenIdle, 100);
+        let id = f.id;
+        f.world.lock().unwrap().acked = Some(5); // what a sender reopened on the spool reports at once
+        let mut now = f.t0;
+        let mut waits = Vec::new();
+        for _ in 0..8 {
+            f.world
+                .lock()
+                .unwrap()
+                .publish_errors
+                .push_back(WireError::Terminal("schema".into()));
+            f.core.accept(quote(id));
+            f.core.tick(now); // rejected
+            let Link::Down { retry_at } = f.core.link else {
+                unreachable!("expected down")
+            };
+            waits.push((retry_at - now).as_secs());
+            assert_eq!(f.core.metrics.state(), State::Rejected);
+            now = retry_at;
+            f.core.tick(now); // rebuilt
+            assert_eq!(
+                f.core.metrics.state(),
+                State::Rejected,
+                "no flicker through Reconnecting"
+            );
+            f.core.tick(now + ms(1)); // first status of the new sender: its baseline
+            assert_eq!(
+                f.core.metrics.state(),
+                State::Rejected,
+                "no flicker through Live"
+            );
+        }
+        assert_eq!(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
+        // a frame acknowledged after the baseline is progress: the rejection is over
+        f.world.lock().unwrap().acked = Some(6);
+        f.core.tick(now + ms(2));
+        assert_eq!(f.core.backoff, secs(1));
+        assert_eq!(f.core.metrics.state(), State::Live);
     }
 
     #[test]

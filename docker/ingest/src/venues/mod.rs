@@ -168,6 +168,13 @@ pub trait Adapter: Send + Sync {
     /// Bybit linear / inverse). Instruments with the same key share connections.
     fn endpoint(&self, stream: Stream, instrument: &Instrument) -> &'static str;
 
+    /// True when the venue's book channel sends full snapshots only, on its own schedule (Binance `depth20`,
+    /// Hyperliquid `l2Book`, Bitstamp): there is no subscribe-then-snapshot exchange to wait for, so the transport
+    /// does not ask again for a book that stays silent.
+    fn snapshots_only(&self) -> bool {
+        false
+    }
+
     /// The integrity rule of one book (sequence or checksum). Default: none.
     fn integrity(&self, _instrument: &Instrument) -> Box<dyn Integrity + Send> {
         Box::new(crate::book::rules::NoCheck)
@@ -241,7 +248,9 @@ pub trait Ctx {
 
     /// The venue confirmed this stream of this instrument.
     fn subscribed(&mut self, instrument: InstrumentId, stream: Stream);
-    /// The venue refused: `None` = the whole subscription. Only the symbol is disabled, retried slowly.
+    /// The venue refused: `None` = the whole subscription. The symbol is flagged `refused` (shown in `ingest_stats`)
+    /// and is not asked for again on this socket; the flag is cleared when its data arrives or the next
+    /// subscribe is confirmed, and the next connection subscribes it again.
     fn refused(&mut self, instrument: Option<InstrumentId>, reason: &str);
     /// The frame proves the feed is up without carrying new data (a heartbeat, or every snapshot of a venue whose
     /// book is snapshots only): resets the watchdog and the reconnect backoff. A snapshot passed to `snapshot()`

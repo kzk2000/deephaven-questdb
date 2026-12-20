@@ -179,24 +179,30 @@ impl Writer {
 
     /// Stop accepting, publish what is queued, wait a bounded time for acknowledgements, join the thread.
     pub fn stop(mut self) -> Snapshot {
-        self.shut();
+        self.shut(self.stop_timeout);
+        self.metrics.snapshot()
+    }
+
+    /// [`Writer::stop`] with a shorter limit when less than `stop_timeout` is left of the caller's budget.
+    pub fn stop_within(mut self, left: Duration) -> Snapshot {
+        let limit = self.stop_timeout.min(left).max(Duration::from_secs(1));
+        self.shut(limit);
         self.metrics.snapshot()
     }
 
     /// Raise the stop flag (the loop sees it in every branch, also when the queue is full) and wait for the thread,
     /// but never longer than `stop_timeout`: a stuck connect must not outlast the container's grace period.
-    fn shut(&mut self) {
+    fn shut(&mut self, limit: Duration) {
         let Some(thread) = self.thread.take() else {
             return;
         };
         self.stop.store(true, Ordering::SeqCst);
         let _ = self.feed.tx.try_send(Msg::Stop); // only wakes the thread; a full queue wakes it anyway
-        let end = Instant::now() + self.stop_timeout;
+        let end = Instant::now() + limit;
         while !thread.is_finished() {
             if Instant::now() >= end {
                 log::error!(
-                    "the writer did not stop within {:?}; leaving it (published rows stay in the spool)",
-                    self.stop_timeout
+                    "the writer did not stop within {limit:?}; leaving it (published rows stay in the spool)"
                 );
                 return;
             }
@@ -208,7 +214,7 @@ impl Writer {
 
 impl Drop for Writer {
     fn drop(&mut self) {
-        self.shut();
+        self.shut(self.stop_timeout);
     }
 }
 

@@ -176,7 +176,9 @@ bbo = push_table('bbo', symbols=['BTC-USD'], capacity=200_000)
 | `make tenants-up`, `make cold-up` | Tenant stack; base stack with the cold-storage overlay |
 
 `make rebuild` and `make clean` run `docker compose down -v`, which deletes the named volumes, including the
-ingest spool (`ingest-spool`); `make build_with_drop` stops the ingest and drops market-data tables. None of them is a routine restart.
+ingest spool (`ingest-spool`); `make build_with_drop` stops the ingest and drops the market-data tables and views.
+Each prints what it deletes and asks first (`FORCE=1` skips the question); none of them is a routine restart.
+`make test` exits 1 when a check failed.
 [Operations](docs/operations.md) has the details, backup and restore, CI and the upgrade runbook; the
 [documentation index](docs/README.md) lists every guide.
 

@@ -19,7 +19,7 @@ services:
   s3:
     <<: *service-defaults
     container_name: qdb-cold-s3
-    image: rclone/rclone:1.71.1
+    image: rclone/rclone:1.71.1@sha256:d5971950c2b370fb04dd3292541b5bda6d9103143fd7e345aeb435a399388afc
     command: >-
       serve s3 /data --addr :9000
       --auth-key ${QDB_TIER_S3_ACCESS_KEY:-qdbcoldaccesskey},${QDB_TIER_S3_SECRET_KEY:-qdbcoldsecretkey1234}

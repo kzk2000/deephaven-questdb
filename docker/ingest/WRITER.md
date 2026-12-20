@@ -9,12 +9,16 @@ Design and the code map are in the module docs (`src/writer/mod.rs`); this file 
 |---|---|
 | Idle CPU | 0 ms in 20 s. The background runner (default) used 1100 ms in 20 s (5.5 % of a core). |
 | QuestDB stopped 12-25 s, then started | `flush` stays at tens of microseconds (rows go to the spool); `drive_once` sleeps one reconnect backoff (300-375 ms with backoff 50..250 ms) per call and returns `true`. A loop `while drive_once()` therefore blocks for the whole outage: the writer ends a drive turn after a call that took more than 20 ms. After the start the spool replays; counts equal, no duplicate. |
-| QuestDB paused (hung, TCP up) 20 s | No blocking at all (longest drive 0.6 ms, flush 73 us); all rows arrive after the unpause. A dead half-open connection is caught by our stall rule (no acknowledgement for 30 s with frames outstanding: replace the sender). |
+| QuestDB paused (hung, TCP up) 20 s | No blocking at all (longest drive 0.6 ms, flush 73 us); all rows arrive after the unpause. Longer than the stall time (30 s without acknowledgement, frames outstanding): the writer asks `SELECT 1` over HTTP (1 s timeout, at most every 5 s). No answer: QuestDB is hung, the sender is kept and rows keep going to the spool (a new sender cannot connect to a paused QuestDB, and without one nothing is published). An answer: the connection is dead, replace the sender. Covered by unit tests with a fake wire; the 20 s run is the only one against a real QuestDB. |
+| A write on a full socket | The sender's socket is blocking with a write timeout of 30 s that the QWP connection string cannot change (`request_timeout` needs the client's HTTP feature). A `drive_once` that must write a frame while QuestDB reads nothing and the kernel's send buffer is full therefore blocks the writer thread for up to 30 s, once; the write then fails and the sender reconnects. Reads and the polling of acknowledgements are non-blocking. Rows queue meanwhile (65,536), then are `discarded`. Not seen in a run: it needs MiB of unread frames. |
 | Terminal rejection (schema mismatch) | `flush` fails from then on, `must_close()` is true. A new sender with the same `sf_dir` / `sender_id` replays the rejected frames once the table is fixed. |
 | Build while QuestDB is down | Manual mode cannot connect in the background: `initial_connect_retry=async` is refused. The build blocks for `reconnect_max_duration_millis` (we use 2 s, `Config::connect_budget`) and fails; the writer retries with its backoff. The same key does not limit a reconnect of an established connection (25 s outage with 3 s budget survived). |
 
 Limits during an outage: the sender retries a lost connection without limit (the stall rule ignores a sender whose
-reconnect attempts keep growing; it only replaces a connection that is up and silent). Frames go to the spool, capped by
+reconnect attempts keep growing; it only replaces a connection that is up and silent, and only when QuestDB answers).
+After a terminal rejection a rebuilt sender on the existing spool reports the acknowledgement its predecessor got: the
+first status of a connection is its baseline, and only a later acknowledgement counts as progress (backoff reset, state
+back from `rejected`). Frames go to the spool, capped by
 `sf_max_total_bytes` (`Config::spool_max_bytes`, 2 GiB, set explicitly; questdb-rs would use 10 GiB). When the spool is
 full a publish waits `sf_append_deadline` (30 s, library default), fails, rows wait in the batch (`max_pending`), then
 in the queue, then are dropped and counted `discarded`. A plain connection failure is retried within 5 s

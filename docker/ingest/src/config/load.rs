@@ -888,9 +888,14 @@ fn feeds_file(
     let mut dc = c.sub("defaults", false, errors);
     let mut d = Defaults::default();
     let mut bd = dc.sub("books", false, errors);
-    d.depth = bd
-        .integer("depth", false, errors)
-        .and_then(|v| nonneg(&bd, "depth", v, errors));
+    d.depth = match bd.integer("depth", false, errors) {
+        Some(v) if v >= 1 => u32::try_from(v).ok(),
+        Some(v) => {
+            bd.err(errors, "depth", &format!("must be >= 1, got {v}"));
+            None
+        }
+        None => None,
+    };
     d.interval_ms = bd
         .integer("interval_ms", false, errors)
         .and_then(|v| nonneg(&bd, "interval_ms", v, errors));

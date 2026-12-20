@@ -82,8 +82,12 @@ pub struct Config {
     /// Poll for acknowledgements this often while frames are unacknowledged, and this often when idle.
     pub ack_poll: Duration,
     pub idle_poll: Duration,
-    /// Frames outstanding and no acknowledgement for this long: the connection is dead, replace the sender.
+    /// Frames outstanding and no acknowledgement for this long: ask whether QuestDB answers at all
+    /// ([`Connector::responds`](super::wire::Connector::responds)). If it does, the connection is dead and the sender
+    /// is replaced; if it does not, QuestDB is hung and the sender stays, so that frames keep going to the spool.
     pub stall_timeout: Duration,
+    /// The question is asked at most this often (it runs on the writer thread and blocks for up to a second).
+    pub probe_every: Duration,
     /// Shutdown: how long to wait for the last acknowledgements.
     pub close_timeout: Duration,
     /// Shutdown: the whole stop is abandoned after this (the compose grace period is 30 s).
@@ -115,6 +119,7 @@ impl Config {
             ack_poll: Duration::from_millis(10),
             idle_poll: Duration::from_millis(200),
             stall_timeout: Duration::from_secs(30),
+            probe_every: Duration::from_secs(5),
             close_timeout: Duration::from_secs(5),
             stop_timeout: Duration::from_secs(20),
         }

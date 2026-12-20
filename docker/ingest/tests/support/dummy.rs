@@ -8,10 +8,19 @@ use ingest::rows::{Nanos, Side};
 use ingest::venues::{Adapter, Connection, Ctx, Natives, Stream, Streams, Venue};
 use serde_json::Value;
 
-pub struct Dummy;
+pub struct Dummy {
+    /// Its book channel sends snapshots only.
+    pub snapshots_only: bool,
+}
 
-pub static DUMMY: Dummy = Dummy;
+pub static DUMMY: Dummy = Dummy {
+    snapshots_only: false,
+};
 
+/// The same venue, declared as one whose book channel sends snapshots only.
+pub static DUMMY_SNAPSHOTS: Dummy = Dummy {
+    snapshots_only: true,
+};
 impl Adapter for Dummy {
     fn exchange(&self) -> &'static str {
         "DUMMY"
@@ -25,6 +34,9 @@ impl Adapter for Dummy {
         } else {
             "public"
         }
+    }
+    fn snapshots_only(&self) -> bool {
+        self.snapshots_only
     }
     fn integrity(&self, _: &Instrument) -> Box<dyn Integrity + Send> {
         Box::new(PrevEqualsLast::default())

@@ -100,11 +100,19 @@ pub(super) fn handle(
             let member = natives
                 .members()
                 .iter()
-                .find(|m| !reason.is_empty() && reason.contains(m.native.as_str()));
+                .find(|m| names_product(reason, &m.native));
             ctx.refused(member.map(|m| m.id), &both);
         }
         _ => {}
     }
+}
+
+/// Whether `reason` names exactly this product: a whole token, so `BTC-USD` is not found in `BTC-USDT` or `WBTC-USD`.
+fn names_product(reason: &str, native: &str) -> bool {
+    !native.is_empty()
+        && reason
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .any(|token| token == native)
 }
 
 fn trade(natives: &Natives, scratch: &mut Scratch, f: &Frame<'_>, stamp: Stamp, ctx: &mut dyn Ctx) {
@@ -216,7 +224,8 @@ fn update(
         match *side {
             "buy" => scratch.bids.push(l),
             "sell" => scratch.asks.push(l),
-            _ => return ctx.malformed("l2update: side"),
+            // a level we cannot place: the book would stay wrong silently (the feed has no sequence)
+            _ => return ctx.unparsable(id),
         }
     }
     ctx.delta(&BookDelta {

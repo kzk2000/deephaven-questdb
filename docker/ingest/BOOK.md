@@ -73,6 +73,14 @@ it, so for every venue: while crossed the book keeps applying updates but is `St
 conflation and the liquidity throttle are opened). `Book::due(now)` / `Pipeline::next_due(now)` report the next
 check; `poll(now)` makes the request.
 
+A book that waits for a snapshot is not left alone: `State::WaitingSnapshot` drops deltas (`Book::dropped`), so the
+transport watches it. A book that asked the venue for a snapshot (subscribe, resubscribe, reconnect) and has none after
+15 s counts as invalid for the resubscribe path (backoff, `book_errors`). The clock starts when the subscribe leaves the
+paced outbox, and does not run for a venue whose book channel sends snapshots only (`Adapter::snapshots_only`), for a
+symbol flagged `refused`, or for an instrument without a book stream. Adapters ask again with unsubscribe, then
+subscribe, in that order on one socket, so a held subscription is dropped and a fresh snapshot follows. An update with a
+side the adapter does not know (Coinbase) invalidates the book like an unparsable level.
+
 Decimal range: `i128` packed (36 digits, 36 decimals), see `decimal.rs`. **An adapter must invalidate the book
 when it cannot parse a level and never skip the level**: call `Pipeline::unparsable()` (`Book::reject_unparsable()`),
 which counts the reason `unparsable`, publishes nothing and asks for a resubscribe.

@@ -25,6 +25,12 @@ pub enum Mode {
     SequenceGap,
     /// Normal, then closes the socket after 15 rounds.
     Disconnect,
+    /// Acks every subscribe and sends trades and heartbeats, but never a book.
+    NoSnapshot,
+    /// Like `NoSnapshot` for the first subscribe of a product; a later one is answered with a snapshot.
+    LateSnapshot,
+    /// Answers every subscribe with an error, then sends heartbeats only.
+    RefuseSubscribe,
 }
 
 #[derive(Default)]
@@ -97,9 +103,17 @@ async fn serve(stream: tokio::net::TcpStream, mode: Mode, shared: Arc<Shared>) {
                 let Some(p) = v["p"].as_str() else { continue };
                 if let Ok(mut subs) = shared.subs.lock() { subs.push((Instant::now(), p.to_owned())) }
                 if let Some(e) = products.iter_mut().find(|e| e.0 == p) { e.1 = 1 } else { products.push((p.to_owned(), 1)) }
+                if mode == Mode::RefuseSubscribe {
+                    let err = format!(r#"{{"t":"err","p":"{p}","msg":"not allowed"}}"#);
+                    if tx.send(Message::text(err)).await.is_err() { return }
+                    continue;
+                }
+                let first = shared.subs_of(p) <= 1;
                 let ack = format!(r#"{{"t":"sub","p":"{p}"}}"#);
                 let snap = format!(r#"{{"t":"book","p":"{p}","snap":true,"seq":1,"bids":[["99","1"]],"asks":[["101","1"]]}}"#);
-                if tx.send(Message::text(ack)).await.is_err() || tx.send(Message::text(snap)).await.is_err() { return }
+                if tx.send(Message::text(ack)).await.is_err() { return }
+                let withheld = mode == Mode::NoSnapshot || (mode == Mode::LateSnapshot && first);
+                if !withheld && tx.send(Message::text(snap)).await.is_err() { return }
                 if mode == Mode::ResendLast {
                     let last = shared.last_trades.lock().map(|l| l.clone()).unwrap_or_default();
                     for id in last {
@@ -119,6 +133,7 @@ async fn serve(stream: tokio::net::TcpStream, mode: Mode, shared: Arc<Shared>) {
                 }
                 if tx.send(Message::text(r#"{"t":"hb"}"#)).await.is_err() { return }
                 for (i, (p, seq)) in products.iter_mut().enumerate() {
+                    if mode == Mode::RefuseSubscribe { continue }
                     let n = shared.trade_no.fetch_add(1, SeqCst);
                     let id = format!("t{n}");
                     if let Ok(mut l) = shared.last_trades.lock() { l.push(id.clone()); let k = l.len().saturating_sub(3); l.drain(..k); }
@@ -134,6 +149,7 @@ async fn serve(stream: tokio::net::TcpStream, mode: Mode, shared: Arc<Shared>) {
                         1 + round % 5
                     );
                     if tx.send(Message::text(trade(&id, side).replace("{P}", p))).await.is_err() { return }
+                    if matches!(mode, Mode::NoSnapshot | Mode::LateSnapshot | Mode::RefuseSubscribe) { continue }
                     if tx.send(Message::text(delta)).await.is_err() { return }
                 }
             }

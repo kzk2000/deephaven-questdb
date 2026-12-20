@@ -84,4 +84,11 @@ pub trait Wire: Send {
 /// Opens connections: the first one, and each replacement.
 pub trait Connector: Send {
     fn connect(&mut self) -> Result<Box<dyn Wire>, WireError>;
+
+    /// Whether QuestDB answers a trivial HTTP request now (it blocks for at most about a second). False: it is
+    /// paused, hung or away, which is not the same as a connection that died. A QuestDB that is merely paused still
+    /// accepts TCP connections, so a connect says nothing.
+    fn responds(&mut self) -> bool {
+        true
+    }
 }

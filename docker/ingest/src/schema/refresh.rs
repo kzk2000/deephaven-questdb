@@ -72,9 +72,28 @@ impl ViewRefresh {
     }
 }
 
+/// The statement that rebuilds a view in full from its base table; also what `ensure` runs for an invalid view at
+/// start. It never touches the base table.
+pub(super) fn full_refresh_sql(view: &str) -> String {
+    format!("REFRESH MATERIALIZED VIEW {view} FULL")
+}
+
+/// The views that are invalid; also what `ensure` asks at start.
+pub(super) const INVALID_VIEWS_SQL: &str =
+    "SELECT view_name FROM materialized_views() WHERE view_status = 'invalid'";
+
+/// How often the views are checked for being invalid.
+const CHECK_EVERY: i64 = 10 * NS;
+
+/// The least time between two repairs of the same view.
+const REPAIR_EVERY: i64 = 5 * 60 * NS;
+
 /// The due times of all views.
 pub struct Schedule {
     due: [(ViewRefresh, i64); VIEW_REFRESHES.len()],
+    next_check: i64,
+    /// When each view was last repaired (a full refresh).
+    repaired: [Option<i64>; VIEW_REFRESHES.len()],
 }
 
 impl Schedule {
@@ -82,14 +101,39 @@ impl Schedule {
     pub fn new(now: i64) -> Self {
         Self {
             due: VIEW_REFRESHES.map(|r| (r, now)),
+            next_check: now,
+            repaired: [None; VIEW_REFRESHES.len()],
         }
+    }
+
+    /// Rebuild invalid views in full. A view becomes invalid when its base table is truncated, for example; QuestDB
+    /// then still answers OK to an incremental refresh but does nothing, so the status has to be asked for. Only the
+    /// view is touched, at most once every few minutes (the statement returns before the rebuild is done).
+    fn repair(&mut self, sql: &dyn Sql, now: i64) -> Result<(), SqlError> {
+        if now < self.next_check {
+            return Ok(());
+        }
+        self.next_check = now + CHECK_EVERY;
+        let invalid = sql.query(INVALID_VIEWS_SQL)?;
+        for (index, (refresh, _)) in self.due.iter().enumerate() {
+            let name = refresh.view.name();
+            if !invalid.iter().any(|row| row[0].as_str() == Some(name))
+                || self.repaired[index].is_some_and(|at| now.saturating_sub(at) < REPAIR_EVERY)
+            {
+                continue;
+            }
+            self.repaired[index] = Some(now);
+            log::warn!("materialized view {name} is invalid; rebuilding it in full");
+            sql.run(&full_refresh_sql(name))?;
+        }
+        Ok(())
     }
 
     /// Refresh the views that are due. A failed one is tried again at its next time (a refresh covers everything
     /// since the last one, so nothing is lost); the first error is returned after all were tried. `Ok(n)` is the
     /// number of views refreshed: 0 means none was due, which says nothing about whether QuestDB is reachable.
     pub fn run_due(&mut self, sql: &dyn Sql, now: i64) -> Result<usize, SqlError> {
-        let mut result = Ok(());
+        let mut result = self.repair(sql, now);
         let mut refreshed = 0;
         for (refresh, due) in &mut self.due {
             if now < *due {
@@ -120,6 +164,9 @@ mod tests {
     struct Fake {
         seen: RefCell<Vec<String>>,
         fail: bool,
+        /// The view that is invalid until a full refresh ran. Like QuestDB 10.3.0, an incremental refresh of it
+        /// answers OK and does nothing.
+        invalid: RefCell<Option<&'static str>>,
     }
 
     impl Sql for Fake {
@@ -127,6 +174,14 @@ mod tests {
             self.seen.borrow_mut().push(sql.to_string());
             if self.fail {
                 return Err(SqlError::Transport("down".into()));
+            }
+            if sql == INVALID_VIEWS_SQL {
+                let invalid = *self.invalid.borrow();
+                let rows = invalid.iter().map(|v| vec![(*v).into()]).collect();
+                return Ok(Answer::Rows(crate::sql::Rows(rows)));
+            }
+            if sql.ends_with(" FULL") {
+                *self.invalid.borrow_mut() = None;
             }
             Ok(Answer::Ok)
         }
@@ -136,6 +191,7 @@ mod tests {
         Fake {
             seen: RefCell::new(Vec::new()),
             fail,
+            invalid: RefCell::new(None),
         }
     }
 
@@ -143,6 +199,7 @@ mod tests {
         sql.seen
             .borrow_mut()
             .drain(..)
+            .filter(|s| s.starts_with("REFRESH"))
             .map(|s| s.split(' ').nth(3).unwrap().to_string())
             .collect()
     }
@@ -184,5 +241,45 @@ mod tests {
         assert_eq!(refreshed(&sql).len(), 3);
         assert_eq!(s.run_due(&sql, 100 * NS + 1).unwrap(), 0);
         assert!(refreshed(&sql).is_empty()); // not retried in a tight loop
+    }
+
+    #[test]
+    fn an_invalid_view_is_rebuilt_in_full_at_most_every_few_minutes() {
+        let sql = fake(false);
+        *sql.invalid.borrow_mut() = Some("orderbooks_1s");
+        let mut s = Schedule::new(100 * NS);
+        let full = "REFRESH MATERIALIZED VIEW orderbooks_1s FULL".to_string();
+        assert_eq!(s.run_due(&sql, 100 * NS).unwrap(), 3);
+        let seen = sql.seen.take();
+        assert!(seen.contains(&full));
+        assert!(
+            seen.iter()
+                .all(|q| !q.starts_with("DROP") && !q.starts_with("ALTER")),
+            "{seen:?}"
+        );
+        // invalid again right away: seen at the next check, but not rebuilt again within five minutes
+        *sql.invalid.borrow_mut() = Some("orderbooks_1s");
+        assert!(s.run_due(&sql, 111 * NS).is_ok());
+        let seen = sql.seen.take();
+        assert!(seen.iter().any(|q| q == INVALID_VIEWS_SQL));
+        assert!(!seen.contains(&full));
+        // after five minutes it is
+        assert!(s.run_due(&sql, 405 * NS).is_ok());
+        assert!(sql.seen.take().contains(&full));
+    }
+
+    #[test]
+    fn the_status_of_the_views_is_not_asked_for_on_every_call() {
+        let sql = fake(false);
+        let mut s = Schedule::new(100 * NS);
+        for tenth in 0..200 {
+            s.run_due(&sql, 100 * NS + tenth * NS / 10).unwrap();
+        }
+        let asked = sql.seen.take();
+        assert_eq!(
+            asked.iter().filter(|q| *q == INVALID_VIEWS_SQL).count(),
+            2,
+            "every ten seconds"
+        );
     }
 }

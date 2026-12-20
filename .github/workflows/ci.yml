@@ -78,7 +78,8 @@ jobs:
 
   tds:
     timeout-minutes: 15
-    # The pure-Java TDS core (no Deephaven, no QuestDB): its tests incl. the thread tests.
+    # The pure-Java TDS core (no Deephaven, no QuestDB): its tests incl. the thread tests, and the pure classes of
+    # plugin/common (StreamErrors, ResumeOverflow, FailureTracker, ProgressMarkers) that the push stream's reconnect rules use.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

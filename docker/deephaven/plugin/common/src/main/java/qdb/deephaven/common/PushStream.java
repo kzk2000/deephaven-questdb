@@ -45,6 +45,18 @@ public final class PushStream implements AutoCloseable {
         }
 
         /**
+         * A resume asked for more rows than the server queues for one subscriber
+         * ({@code pubsub.max.pending.rows}) and can never succeed: the rows between the last one received and
+         * the snapshot of the initial query are lost. Called on the stream thread. Return true to subscribe
+         * again with the initial query (the owner has dropped its resume state and tells its user what was
+         * skipped), false to end the stream with a {@link FatalStreamException} (the owner's table fails; its
+         * {@code onFatal} follows). The default fails: a table that must not have a hole cannot continue.
+         */
+        default boolean onResumeTooLarge() {
+            return false;
+        }
+
+        /**
          * The handler threw {@link FatalStreamException}: nothing a retry can fix (a column was dropped or
          * retyped). Called once on the stream thread after the one ERROR log, before the stream closes;
          * {@code lastProblem} is already set. The owner marks itself failed (re-create the table).
@@ -205,9 +217,15 @@ public final class PushStream implements AutoCloseable {
 
     private void run() {
         String query = initialQuery;
+        boolean resume = false;  // the query of this round is a resume query
+        boolean restart = false; // ... or the initial query after a resume that overflowed
+        boolean restartInitial = false; // set when the connection that just ended overflowed on a resume
         while (!closed) {
             try (QwpQueryClient c = QwpQueryClient.newPlainText(host, port)) {
                 client = c;
+                // the client would reconnect by itself and send the original query again: its snapshot would arrive
+                // a second time, unknown to the resume filter. Reconnecting is this loop's job.
+                c.withFailover(false);
                 String token = QdbToken.get();
                 if (token != null) {
                     c.withBearerToken(token);
@@ -218,6 +236,8 @@ public final class PushStream implements AutoCloseable {
                 final String q = query;
                 final Throwable[] failure = new Throwable[1];
                 final boolean[] recreated = new boolean[1];
+                final boolean[] tooSlow = new boolean[1];
+                final long batchesBefore = batches.get();
                 c.execute(q, new QwpColumnBatchHandler() {
                     @Override
                     public void onBatch(QwpColumnBatch b) {
@@ -244,6 +264,7 @@ public final class PushStream implements AutoCloseable {
                     public void onError(byte status, String message) {
                         failure[0] = new IllegalStateException("QuestDB: " + message);
                         recreated[0] = StreamErrors.isTableRecreated(message);
+                        tooSlow[0] = StreamErrors.isSubscriberTooSlow(status, message);
                     }
                 });
                 if (failure[0] != null && !firstBatchDone) {
@@ -256,6 +277,22 @@ public final class PushStream implements AutoCloseable {
                     fatal(fatal);
                     return;
                 }
+                ResumeOverflow.Outcome overflow = tooSlow[0] && !closed
+                        ? ResumeOverflow.decide(true, resume, restart, batches.get() - batchesBefore, true)
+                        : ResumeOverflow.Outcome.RETRY;
+                if (overflow == ResumeOverflow.Outcome.RESTART && !ownerRestarts()) {
+                    overflow = ResumeOverflow.Outcome.FAIL;
+                }
+                if (overflow == ResumeOverflow.Outcome.FAIL) {
+                    fatal(new FatalStreamException(restart
+                            ? "the initial query of " + name + " alone returns more rows than the server queues for one"
+                            + " subscriber (pubsub.max.pending.rows): use a shorter snapshot or a filter and re-run"
+                            + " the notebook"
+                            : "more rows were committed to " + name + " than the server can resend since the last row"
+                            + " this table received (pubsub.max.pending.rows): the table would have a hole; re-run"
+                            + " the notebook to create it again"));
+                    return;
+                }
                 if (!closed) {
                     setProblem(failure[0] == null ? "stream closed" : String.valueOf(failure[0].getMessage()));
                     log.warn().append("questdb subscription ended for ").append(name).append(": ")
@@ -263,6 +300,11 @@ public final class PushStream implements AutoCloseable {
                 }
                 if (recreated[0] && !closed) {
                     handler.onTableRecreated();
+                }
+                if (overflow == ResumeOverflow.Outcome.RESTART && !closed) {
+                    restartInitial = true; // the owner dropped its resume state in ownerRestarts()
+                    setProblem("rows committed while disconnected were skipped (more than pubsub.max.pending.rows):"
+                            + " resubscribed with the initial query");
                 }
             } catch (Throwable t) {
                 if (closed) {
@@ -301,10 +343,33 @@ public final class PushStream implements AutoCloseable {
                 log.error().append("questdb subscription to ").append(name).append(" cannot resume after ")
                         .append(n).append(" attempts (last: ").append(lastProblem).append("); still retrying").endl();
             }
-            sleepQuietly(FailureTracker.backoffMillis(n));
+            // a restart does not wait: the server just answered, and rows committed meanwhile may be missed as well
+            // (it cannot loop: a restart that overflows again is fatal)
+            if (!restartInitial) {
+                sleepQuietly(FailureTracker.backoffMillis(n));
+            }
             lastActivityNanos = System.nanoTime();
+            if (restartInitial) {
+                restartInitial = false;
+                query = initialQuery;
+                resume = false;
+                restart = true;
+                continue;
+            }
             String r = resumeQuery.get();
             query = r == null ? initialQuery : r;
+            resume = r != null;
+            restart = false;
+        }
+    }
+
+    /** asks the owner whether it takes the hole of an overflowed resume; a failing owner fails the stream */
+    private boolean ownerRestarts() {
+        try {
+            return handler.onResumeTooLarge();
+        } catch (Throwable t) {
+            log.warn().append("questdb subscription to ").append(name).append(": onResumeTooLarge failed: ").append(t).endl();
+            return false;
         }
     }
 

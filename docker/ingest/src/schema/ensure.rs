@@ -244,10 +244,9 @@ impl Ctx<'_> {
 
     /// A materialized view goes `invalid` after e.g. TRUNCATE of its base table and then stops refreshing.
     fn refresh_invalid_views(&mut self) -> Result<(), SchemaError> {
-        let rows =
-            self.query("SELECT view_name FROM materialized_views() WHERE view_status = 'invalid'")?;
+        let rows = self.query(super::refresh::INVALID_VIEWS_SQL)?;
         for r in rows.iter() {
-            self.run(&format!("REFRESH MATERIALIZED VIEW {} FULL", text(&r[0])))?;
+            self.run(&super::refresh::full_refresh_sql(text(&r[0])))?;
         }
         Ok(())
     }

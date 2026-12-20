@@ -20,8 +20,9 @@ are deliberately not subscribed) and Bybit. They share the spot `trades` / `orde
 - **Hyperliquid** is stored as `BTC-USDC-PERP` / `ETH-USDC-PERP` / `SOL-USDC-PERP`. The venue says `BTC` (and
   `-USD-PERP` elsewhere means inverse); the symbol rule of `config/exchanges/hyperliquid.yaml` maps the stored name
   and says contract linear, unit base coin, never inferred from the suffix.
-- Which venues and symbols run is `config/feeds.yaml`; a venue or symbol that fails or is refused is retried alone
-  and shows in `ingest_health` (`state`, `detail`). With `INGEST_ORDERBOOKS=0` no `orderbooks` rows are written but
+- Which venues and symbols run is `config/feeds.yaml`; a venue that fails is retried alone, and a symbol the venue
+  refuses is flagged on that socket and subscribed again with the next connection; both show in `ingest_health`
+  (`state`, `detail`). With `INGEST_ORDERBOOKS=0` no `orderbooks` rows are written but
   liquidity is still computed and written.
 
 ## Binance and Bybit: WebSocket only

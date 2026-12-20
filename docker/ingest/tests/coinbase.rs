@@ -258,6 +258,53 @@ fn resubscribe_asks_for_a_fresh_book_of_that_product_only() {
 }
 
 #[test]
+fn an_error_names_the_product_exactly() {
+    let mut s = session(Streams::of(&Stream::ALL));
+    let btc = spot_connection("COINBASE", &[("BTC-USD", "BTC-USD")], Streams::NONE).members[0].id;
+    // a reason about a product we do not run, one that contains ours as a part, is nobody's refusal
+    s.text(
+        r#"{"type":"error","message":"Failed to subscribe","reason":"BTC-USDT is not a valid product"}"#,
+        1,
+    );
+    s.text(
+        r#"{"type":"error","message":"Failed to subscribe","reason":"WBTC-USD is not a valid product"}"#,
+        2,
+    );
+    s.text(
+        r#"{"type":"error","message":"Failed to subscribe","reason":"BTC-USD is not a valid product"}"#,
+        3,
+    );
+    let refused: Vec<_> = s
+        .rec
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Recorded::Refused(id, _) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(refused, [None, None, Some(btc)]);
+}
+
+#[test]
+fn a_level_with_an_unknown_side_invalidates_the_book() {
+    let mut s = session(Streams::of(&Stream::ALL));
+    let btc = spot_connection("COINBASE", &[("BTC-USD", "BTC-USD")], Streams::NONE).members[0].id;
+    s.text(
+        r#"{"type":"l2update","product_id":"BTC-USD","time":"2026-01-01T00:00:00.000000Z","changes":[["hold","100.0","1"]]}"#,
+        1,
+    );
+    assert_eq!(s.rec.deltas(), 0);
+    assert_eq!(s.rec.malformed(), 0);
+    assert!(
+        s.rec
+            .events
+            .iter()
+            .any(|e| matches!(e, Recorded::Unparsable(id) if *id == btc))
+    );
+}
+
+#[test]
 #[ignore = "needs COINBASE_FULL_RECORDING"]
 fn a_whole_recording_parses_without_a_malformed_frame() {
     let Ok(path) = std::env::var("COINBASE_FULL_RECORDING") else {

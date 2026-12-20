@@ -39,7 +39,27 @@ sees the table through Barrage, whose minimum update interval is 100 ms in compo
   its table). A subscription removes itself from the registry when it closes, so a closed one is never
   handed out again. `QuestDb.close(table)` closes every subscription of a table, `closeAll()` every one.
 - **Reconnects by itself**: a subscription resubscribes `SINCE max(ts) - 5 s` and drops re-sent rows it
-  already delivered (row hashes), so the table is exact across reconnects.
+  already delivered (row hashes), so the table is exact across reconnects. The QWP client's own failover is off
+  for the stream: it would send the original query again, and its snapshot would arrive twice.
+- **A resume has a size limit.** The server buffers the `SINCE` snapshot of a resume for the subscriber
+  before it sends the first frame, so a resume over more than `pubsub.max.pending.rows` rows (2,000,000; the
+  rows committed since the newest row the table has, e.g. after QuestDB was away for long on a busy table)
+  ends with `subscriber too slow ... resnapshot and resubscribe` and could never succeed. The client
+  recognises that error (status `LIMIT_EXCEEDED` and that message) when a resume gets it before any batch
+  and does not retry it:
+  - `blink` and `ring` tables subscribe again with their initial query. The rows in between are skipped:
+    the log has one WARN (`more than pubsub.max.pending.rows rows were committed since the last row
+    received ... skipped`) and `lastProblem` says so until the next batch. A ring may hold some rows of the
+    snapshot twice; the resume state (newest timestamp, row hashes) starts again from that snapshot.
+  - `appendOnly` tables and TDS tables (`tds_table`) would have a hole: the table fails with `more rows were
+    committed to <t> than the server can resend ...; re-run the notebook to create it again` (one ERROR, the
+    table fails in Deephaven with everything derived from it, `lastProblem` / `isLive` as for a dropped column). Re-running the notebook
+    creates the table again from its snapshot.
+  - If the initial query of such a restart is over the limit too (a `SNAPSHOT ALL` of a busy table), the
+    table fails the same way with a message to use a shorter snapshot or a filter.
+  A slow subscriber cut off with the same message while it streams has received batches on that connection,
+  so its resume from the last row is the normal path and stays unchanged. The decision is
+  `common/ResumeOverflow.java` (unit tests in `tds/test.sh`).
 - **Schema check on every (re)subscribe.** The first batch of each connection (with or without rows) is
   matched against the table's definition by column name and type: an added column is ignored and the rest
   resumes exactly; a
@@ -122,6 +142,8 @@ numbers: [docs/performance.md](../../../docs/performance.md#end-to-end-latency).
 rules above; ALTER DROP COLUMN is reported; uses throwaway `test_dh_resume*` tables; `DH_PORT` /
 `QDB_HTTP_PORT` / `QDB_ILP_PORT` point it at a disposable Deephaven + QuestDB, where Deephaven's host
 `questdb` is the disposable QuestDB).
+`resume_overflow.py` cuts only the push connection: a short cut resumes exactly, a cut over the resume limit lets a
+ring go on and fails append-only and TDS tables (its QuestDB needs `QDB_PUBSUB_MAX_PENDING_ROWS=1000`).
 `verify.py`, `fresh.sh`, `measure.sh` and `trades_ingest.py` read `QDB_HTTP` (QuestDB REST base URL, default
 `http://localhost:9000`) and `QDB_WORK` (directory shared with the Deephaven JVM for the command, report and
 dump files, default `/tmp`; the Groovy app reads it as `-Dqdb.work`, and `-Dqdb.pubsub.port` / `-Dqdb.host`

@@ -31,11 +31,11 @@ final class TierSnapshots {
     private final Path stateDir;
     private final StateFiles state;
     private final Supplier<Sql> sql;
-    private final Supplier<Set<String>> localRefs;
+    private final Refs localRefs;
     private final EventSink events;
 
     TierSnapshots(TierConfig cfg, CairoEngine engine, S3 s3, Path dbRoot, Path stateDir, StateFiles state,
-                  Supplier<Sql> sql, Supplier<Set<String>> localRefs, EventSink events) {
+                  Supplier<Sql> sql, Refs localRefs, EventSink events) {
         this.cfg = cfg;
         this.engine = engine;
         this.s3 = s3;
@@ -50,12 +50,18 @@ final class TierSnapshots {
 
     // ===================================================================== snapshots
 
+    /** the objects this node reads; throws instead of returning a partial list */
+    interface Refs {
+        Set<String> get() throws IOException;
+    }
+
     String snapshot() throws Exception {
         Path tar = stateDir.resolve("snapshot-" + TierAgent.nowMillis() + ".tar");
         Path ckpt = Path.of(engine.getConfiguration().getCheckpointRoot().toString()).toAbsolutePath();
         sql.get().exec("CHECKPOINT CREATE");
-        final Set<String> refs = localRefs.get(); // as of the checkpoint: what the snapshot's symlinks point at
+        final Set<String> refs;
         try {
+            refs = localRefs.get(); // as of the checkpoint: what the snapshot's symlinks point at; an error fails the snapshot
             run(List.of("tar", "--sparse", "-C", root.toString(), "-cf", tar.toString(),
                     dbRoot.getFileName().toString(), root.relativize(ckpt).toString()));
         } finally {
