@@ -55,7 +55,7 @@ services:
     <<: *service-defaults
     container_name: traefik
     # v3.6+: older releases cannot talk to Docker Engine 29 (API 1.40 minimum)
-    image: traefik:v3.6
+    image: traefik:v3.6@sha256:31267173a15b4944e797a76ffd9c419707c8d8b32fe5b610f80cd0cfa05f372d
     command:
       - --providers.docker=true
       - --providers.docker.exposedbydefault=false
@@ -155,7 +155,7 @@ services:
   oauth2-proxy:
     <<: *service-defaults
     container_name: oauth2-proxy
-    image: quay.io/oauth2-proxy/oauth2-proxy:v7.12.0
+    image: quay.io/oauth2-proxy/oauth2-proxy:v7.12.0@sha256:786bed0f000c0f8a7b31619244ebab02406a8856a4faf3f5fb1df61fbd6c30ed
     environment:
       OAUTH2_PROXY_HTTP_ADDRESS: 0.0.0.0:4180
       OAUTH2_PROXY_REVERSE_PROXY: "true"
@@ -226,7 +226,7 @@ services:
     <<: *service-defaults
     container_name: keycloak
     profiles: ["keycloak"]
-    image: quay.io/keycloak/keycloak:26.4
+    image: quay.io/keycloak/keycloak:26.4@sha256:9409c59bdfb65dbffa20b11e6f18b8abb9281d480c7ca402f51ed3d5977e6007
     command: ["start", "--import-realm"]
     environment:
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
@@ -261,7 +261,7 @@ services:
     <<: *service-defaults
     container_name: keycloak-db
     profiles: ["keycloak"]
-    image: postgres:17
+    image: postgres:17@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a
     environment:
       POSTGRES_DB: keycloak
       POSTGRES_USER: keycloak
