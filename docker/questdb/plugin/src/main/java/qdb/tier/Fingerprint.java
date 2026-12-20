@@ -1,5 +1,7 @@
 package qdb.tier;
 
+import qdb.util.Json;
+
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.ColumnType;
 import io.questdb.cairo.TableReader;

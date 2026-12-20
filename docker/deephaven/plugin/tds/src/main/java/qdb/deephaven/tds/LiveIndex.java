@@ -872,13 +872,6 @@ public final class LiveIndex {
         evict();
     }
 
-    /** A new subscription re-sends everything at or above the watermark: drop pending. */
-    public void resetPending() {
-        pending.clear();
-        pendingRows = 0;
-        pendingUpdates = false;
-    }
-
     // ---- reading -------------------------------------------------------------------------
 
     /**
@@ -1132,11 +1125,6 @@ public final class LiveIndex {
     /** the failure that stops this index ({@code maxLateRows} exceeded), or null */
     public TableFailedException failure() {
         return failed;
-    }
-
-    /** number of segments (RANGE and LATE) */
-    public int segmentCount() {
-        return nSeg;
     }
 
     /** approximate heap held by the segment metadata arrays (capacity based, excludes hot rows and maps) */

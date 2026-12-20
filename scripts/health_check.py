@@ -204,45 +204,35 @@ def probe_pubsub(addr, timeout, table="bbo"):
 COUNTERS = ("rejections", "discarded", "resent")
 
 
+def growth(values):
+    """Sum of the increases of a counter that starts at 0 with each ingest process: a value below the one before is
+    a restart and counts from 0. None without any value."""
+    values = [v for v in values if v is not None]
+    if not values:
+        return None
+    return sum(b - a if b >= a else b for a, b in zip(values, values[1:]))
+
+
 def counter_growth(rows):
     """Growth of the cumulative `ingest_stats` counters per worker / channel over `rows` (oldest first).
 
-    The counters start at 0 with each ingest process, so max - min over a window shows growth that
-    predates a restart. Sum the increases between consecutive rows instead; a value below the one
-    before is a restart and counts from 0 (everything it holds happened since the restart).
+    Not max - min: over a window with a restart in it that shows growth from before the restart.
     Returns one dict per worker / channel: the three counters, `lag_p99_ms` (mean) and `last` (parsed)."""
     groups = {}
     for r in rows:
-        g = groups.setdefault(
-            (r["worker"], r.get("channel")),
-            {
-                "worker": r["worker"],
-                "channel": r.get("channel"),
-                "prev": {},
-                "lags": [],
-                "last": None,
-            }
-            | dict.fromkeys(COUNTERS, None),
-        )
-        for k in COUNTERS:
-            v = r.get(k)
-            if v is None:
-                continue
-            before = g["prev"].get(k)
-            if before is None:
-                g[k] = g[k] or 0  # the first row of the window is the baseline
-            else:
-                g[k] += v - before if v >= before else v
-            g["prev"][k] = v
-        if r.get("loop_lag_p99_ms") is not None:
-            g["lags"].append(r["loop_lag_p99_ms"])
-        g["last"] = parse_ts(r["timestamp"])
+        groups.setdefault((r["worker"], r.get("channel")), []).append(r)
     out = []
-    for g in groups.values():
-        lags = g.pop("lags")
-        g.pop("prev")
-        g["lag_p99_ms"] = sum(lags) / len(lags) if lags else None
-        out.append(g)
+    for (worker, channel), group in groups.items():
+        lags = [v for r in group if (v := r.get("loop_lag_p99_ms")) is not None]
+        out.append(
+            {
+                "worker": worker,
+                "channel": channel,
+                **{k: growth(r.get(k) for r in group) for k in COUNTERS},
+                "lag_p99_ms": sum(lags) / len(lags) if lags else None,
+                "last": parse_ts(group[-1]["timestamp"]),
+            }
+        )
     return out
 
 
@@ -252,7 +242,7 @@ def collect(base, cfg, pubsub_addr=None, data_dir=DATA_DIR):
     snap = {"time": time.time(), "errors": []}
     snap["now"] = parse_ts(rest.rows("select now() n")[0]["n"])  # the server's clock
     snap["latest"] = {}
-    for table in ("trades", "orderbooks", "bbo", "perps_liquidity"):
+    for table in feeds_config.TABLES:
         rows = rest.rows(
             f"select exchange, timestamp from {table} latest on timestamp partition by exchange"
         )

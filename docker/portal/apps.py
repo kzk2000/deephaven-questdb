@@ -34,7 +34,7 @@ from auth import may_publish
 from config import mem_bytes
 from containers import clamp_to_host, container_body, traefik_labels, write_token
 from dockerapi import LABEL
-from httputil import load_json
+from httputil import load_json, save_json
 from tools import ToolError
 
 APP_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}[a-z0-9]$")
@@ -92,10 +92,7 @@ class Apps:
                 print(f"app grants: cannot create {path}: {e}", flush=True)
 
     def _save(self):
-        os.makedirs(self.dir, exist_ok=True)
-        with open(self.path + ".tmp", "w") as f:
-            json.dump(self.db, f, indent=1)
-        os.replace(self.path + ".tmp", self.path)
+        save_json(self.path, self.db, indent=1)
 
     def get(self, name):
         return self.db.get(name)
@@ -554,7 +551,7 @@ class Apps:
                 flush=True,
             )
 
-    def _push_token(self, a, u=None):
+    def _push_token(self, a):
         """Write the app's own QuestDB token (never the owner's) into its container."""
         a["token_exp"] = write_token(
             self.app.docker, self.cfg, self.container(a["name"]), self.app_identity(a["name"])

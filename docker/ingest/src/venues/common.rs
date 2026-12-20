@@ -13,6 +13,11 @@ pub fn millis(ms: i64) -> Option<Nanos> {
     ms.checked_mul(1_000_000)
 }
 
+/// A number in the frame as `f64` (the same value as `str::parse`), `None` if it is not a number.
+pub fn number(text: &str) -> Option<f64> {
+    Decimal::parse(text).ok().map(Decimal::to_f64)
+}
+
 /// Smallest accepted depth that covers `wanted`; the largest if none does.
 pub fn subscribed_depth(accepted: &[u32], wanted: usize) -> u32 {
     let wanted = u32::try_from(wanted).unwrap_or(u32::MAX);

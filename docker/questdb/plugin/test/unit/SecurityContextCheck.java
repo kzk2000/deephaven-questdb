@@ -97,7 +97,7 @@ public final class SecurityContextCheck {
         Path file = dir.resolve("acl.conf");
         Files.writeString(file, "user:ops admin\n");
         Grants grants = new Grants(file.toString());
-        AclSecurityContext nobody = new AclSecurityContext("nobody", List.of(), grants, grants.resolve("nobody", List.of()));
+        AclSecurityContext nobody = new AclSecurityContext("nobody", List.of(), grants, grants.resolve("nobody", List.of()), Long.MAX_VALUE);
         int checked = 0;
         for (Method m : SecurityContext.class.getMethods()) {
             if (!m.getName().startsWith("authorize") || PROTOCOL_GATES.contains(m.getName())) {
@@ -115,7 +115,7 @@ public final class SecurityContextCheck {
         eq("no grants: table invisible", false, nobody.isTableVisible(TOKEN));
 
         // 3. an admin by the grants file, then revoked, on one context
-        AclSecurityContext opsAcl = new AclSecurityContext("ops", List.of(), grants, grants.resolve("ops", List.of()));
+        AclSecurityContext opsAcl = new AclSecurityContext("ops", List.of(), grants, grants.resolve("ops", List.of()), Long.MAX_VALUE);
         RevocableSecurityContext ops = new RevocableSecurityContext(opsAcl, AllowAllSecurityContext.INSTANCE.forPrincipal("ops"), false);
         eq("admin: isSystemAdmin", true, ops.isSystemAdmin());
         eq("admin: authorizeTableDrop", false, refused(ops, SecurityContext.class.getMethod("authorizeTableDrop", TableToken.class)));

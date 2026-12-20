@@ -32,12 +32,9 @@ public final class AclSecurityContext extends AbstractReadOnlySecurityContext {
      * QuestDB keeps one context for the life of a WebSocket / PG connection, so the context re-resolves the
      * principal's grants (at most once a second) instead of freezing the ones it was created with: a revoke
      * reaches connections that are already open.
+     *
+     * @param expiresAtMillis from then on the principal has no grants at all (its token expired; Long.MAX_VALUE = never)
      */
-    public AclSecurityContext(String principal, List<String> groups, Grants grants, Grants.Perms perms) {
-        this(principal, groups, grants, perms, Long.MAX_VALUE);
-    }
-
-    /** @param expiresAtMillis from then on the principal has no grants at all (its token expired; Long.MAX_VALUE = never) */
     public AclSecurityContext(String principal, List<String> groups, Grants grants, Grants.Perms perms, long expiresAtMillis) {
         super(true, principal); // true: /settings is read-only
         this.expiresAtMillis = expiresAtMillis;

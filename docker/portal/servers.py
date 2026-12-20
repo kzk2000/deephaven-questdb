@@ -1,8 +1,6 @@
 """One Deephaven container per user: create, token refresh, idle reaping."""
 
 import http.client
-import json
-import os
 import threading
 import time
 import urllib.parse
@@ -16,7 +14,7 @@ from containers import (
     write_token,
 )
 from dockerapi import LABEL, DockerError
-from httputil import load_json
+from httputil import load_json, save_json
 
 
 class Servers:
@@ -34,11 +32,7 @@ class Servers:
 
     def _save_state(self):
         try:
-            os.makedirs(os.path.dirname(self.cfg.state_file), exist_ok=True)
-            tmp = self.cfg.state_file + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump(self.state, f)
-            os.replace(tmp, self.cfg.state_file)
+            save_json(self.cfg.state_file, self.state)
         except OSError as e:
             print(f"cannot save state: {e}", flush=True)
 

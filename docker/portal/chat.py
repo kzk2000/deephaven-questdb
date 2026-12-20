@@ -22,6 +22,7 @@ import urllib.error
 import urllib.request
 
 import tools
+from httputil import save_json
 
 API_VERSION = "2023-06-01"
 MAX_STEPS = 30  # model calls per user turn
@@ -122,11 +123,7 @@ class Budget:
         with self.lock:
             d = self._load()
             d["tokens"] += n
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
-            tmp = self.path + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump(d, f)
-            os.replace(tmp, self.path)
+            save_json(self.path, d)
 
     def left(self):
         return max(0, self.daily - self.used()) if self.daily else None
@@ -276,11 +273,8 @@ class ChatService:
 
     def save(self, conv):
         p = self._path(conv["user"], conv["id"])
-        os.makedirs(os.path.dirname(p), exist_ok=True)
         conv["updated"] = time.time()
-        with open(p + ".tmp", "w") as f:
-            json.dump(conv, f)
-        os.replace(p + ".tmp", p)
+        save_json(p, conv)
 
     def list(self, user):
         d = os.path.join(self.dir, user)

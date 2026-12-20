@@ -133,7 +133,7 @@ impl Schedule {
     /// since the last one, so nothing is lost); the first error is returned after all were tried. `Ok(n)` is the
     /// number of views refreshed: 0 means none was due, which says nothing about whether QuestDB is reachable.
     pub fn run_due(&mut self, sql: &dyn Sql, now: i64) -> Result<usize, SqlError> {
-        let mut result = self.repair(sql, now);
+        let mut result = Ok(());
         let mut refreshed = 0;
         for (refresh, due) in &mut self.due {
             if now < *due {
@@ -151,7 +151,8 @@ impl Schedule {
                 result = done;
             }
         }
-        result.map(|()| refreshed)
+        // after the refreshes: the question must not delay them
+        result.and(self.repair(sql, now)).map(|()| refreshed)
     }
 }
 

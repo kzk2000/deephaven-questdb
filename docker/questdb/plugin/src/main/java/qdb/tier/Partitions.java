@@ -107,12 +107,6 @@ final class Partitions {
         return best;
     }
 
-    /** the name txn of a partition directory ({@code name} is -1, {@code name.<txn>} is txn) */
-    static long nameTxn(Path dir, String name) {
-        String f = dir.getFileName().toString();
-        return f.equals(name) ? -1 : Long.parseLong(f.substring(name.length() + 1));
-    }
-
     /** hard-link every file of a partition directory into a new directory */
     static void linkTree(Path src, Path dst) throws IOException {
         Files.createDirectories(dst);

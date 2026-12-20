@@ -245,45 +245,47 @@ with pd_scope.open():
         [agg.median("SpotRef = close")], by=["Asset"]
     )
 
-    def _pd_market(label):
-        t = (
-            pd_registry.natural_join(
-                pd_win.view(
-                    [
-                        "exchange",
-                        "symbol",
-                        "last_px",
-                        "last_bucket",
-                        f"open_px = open_{label}",
-                        f"usd_vol = usd_{label}",
-                        f"base_vol = base_{label}",
-                        f"buy_usd = buy_{label}",
-                        f"sell_usd = sell_{label}",
-                        f"trades = trades_{label}",
-                    ]
-                ),
-                on=_pd_keys,
-            )
-            .natural_join(
-                pd_liq,
-                on=_pd_keys,
-                joins=["BookTs = timestamp", "Mid = mid", "SpreadBps = spread_bps"],
-            )
-            .natural_join(pd_spot_ref, on=["Asset"], joins=["SpotRef"])
-            .update_view(
-                [
-                    # Mid is the better fair price; fall back to the last trade without a book
-                    "RefPx = isNull(Mid) ? last_px : Mid",
-                    "ChgBps = (last_px / open_px - 1) * 1e4",  # bp: % rounds to 0.00 over minutes
-                    "PremSpotBps = (RefPx / SpotRef - 1) * 1e4",
-                    "BuyShare = usd_vol > 0 ? buy_usd / usd_vol : NULL_DOUBLE",
-                ]
-            )
+    # What does not depend on the window: prices, and each venue against the median of its family
+    _pd_prices = (
+        pd_registry.natural_join(pd_win, on=_pd_keys, joins=["last_px", "last_bucket"])
+        .natural_join(
+            pd_liq,
+            on=_pd_keys,
+            joins=["BookTs = timestamp", "Mid = mid", "SpreadBps = spread_bps"],
         )
-        # Cross-venue difference: each venue against the median of its family
-        fam = t.where("!isNull(RefPx)").agg_by([agg.median("FamPx = RefPx")], by=["Asset", "Ctype"])
-        return t.natural_join(fam, on=["Asset", "Ctype"]).update_view(
-            ["VsFamBps = (RefPx / FamPx - 1) * 1e4"]
+        .natural_join(pd_spot_ref, on=["Asset"], joins=["SpotRef"])
+        .update_view(
+            [
+                # Mid is the better fair price; fall back to the last trade without a book
+                "RefPx = isNull(Mid) ? last_px : Mid",
+                "PremSpotBps = (RefPx / SpotRef - 1) * 1e4",
+            ]
+        )
+    )
+    _pd_family_px = _pd_prices.where("!isNull(RefPx)").agg_by(
+        [agg.median("FamPx = RefPx")], by=["Asset", "Ctype"]
+    )
+    _pd_prices = _pd_prices.natural_join(_pd_family_px, on=["Asset", "Ctype"]).update_view(
+        ["VsFamBps = (RefPx / FamPx - 1) * 1e4"]
+    )
+
+    def _pd_market(label):
+        return _pd_prices.natural_join(
+            pd_win,
+            on=_pd_keys,
+            joins=[
+                f"open_px = open_{label}",
+                f"usd_vol = usd_{label}",
+                f"base_vol = base_{label}",
+                f"buy_usd = buy_{label}",
+                f"sell_usd = sell_{label}",
+                f"trades = trades_{label}",
+            ],
+        ).update_view(
+            [
+                "ChgBps = (last_px / open_px - 1) * 1e4",  # bp: % rounds to 0.00 over minutes
+                "BuyShare = usd_vol > 0 ? buy_usd / usd_vol : NULL_DOUBLE",
+            ]
         )
 
     _pd_market_all = {label: _pd_market(label) for label in PD_WINDOWS}

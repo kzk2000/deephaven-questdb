@@ -9,10 +9,20 @@ package qdb.deephaven.common;
  * rows since that point only grow, and every try scans them all on the server's one pub/sub thread).
  */
 public final class ResumeOverflow {
+    /** what a connection asks for */
+    public enum Round {
+        /** the initial query, nothing received before */
+        INITIAL,
+        /** everything since the last row received */
+        RESUME,
+        /** the initial query again, because a resume was over the limit */
+        RESTART
+    }
+
     public enum Outcome {
         /** the usual way: wait, ask again (resume query) */
         RETRY,
-        /** the owner takes the hole and subscribes again with its initial query */
+        /** a resume cannot succeed: an owner that can live with a hole starts again with its initial query */
         RESTART,
         /** nothing a retry can fix: the owner's table fails with a message */
         FAIL
@@ -21,24 +31,15 @@ public final class ResumeOverflow {
     private ResumeOverflow() {
     }
 
-    /**
-     * @param tooSlow the stream ended with {@link StreamErrors#isSubscriberTooSlow}
-     * @param wasResume the failed connection asked with a resume query
-     * @param wasRestart the failed connection asked with the initial query because an earlier resume overflowed
-     * @param batchesOnConnection batches this connection delivered before the error
-     * @param ownerRestarts the owner can live with a hole (ring / blink table) and starts again with its initial query
-     */
-    public static Outcome decide(boolean tooSlow, boolean wasResume, boolean wasRestart, long batchesOnConnection,
-            boolean ownerRestarts) {
-        if (!tooSlow || batchesOnConnection > 0) {
+    /** @param batches what the connection delivered before it was cut off */
+    public static Outcome decide(Round round, long batches) {
+        if (batches > 0) {
             return Outcome.RETRY; // cut off while streaming: a resume from the last row is right
         }
-        if (wasRestart) {
-            return Outcome.FAIL; // the initial query itself is over the limit: only a narrower one helps
-        }
-        if (wasResume) {
-            return ownerRestarts ? Outcome.RESTART : Outcome.FAIL;
-        }
-        return Outcome.RETRY;
+        return switch (round) {
+            case INITIAL -> Outcome.RETRY;
+            case RESUME -> Outcome.RESTART;
+            case RESTART -> Outcome.FAIL; // the initial query itself is over the limit: only a narrower one helps
+        };
     }
 }

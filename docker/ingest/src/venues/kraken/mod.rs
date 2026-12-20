@@ -46,7 +46,7 @@ use compact_str::format_compact;
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use std::fmt;
-use wire::{AckResult, Elem, Envelope, Levels, RawTicker, RawTrade, each, number};
+use wire::{AckResult, Elem, Envelope, Levels, RawTicker, RawTrade, each};
 
 pub struct Kraken;
 
@@ -326,7 +326,9 @@ impl<'de> Elem<'de> for TradeElem<'_> {
                 return Ok(());
             }
         };
-        let (Some(price), Some(size)) = (number(t.price), number(t.qty)) else {
+        let (Some(price), Some(size)) =
+            (common::number(t.price.get()), common::number(t.qty.get()))
+        else {
             self.ctx
                 .malformed("kraken trade: price or qty is not a number");
             return Ok(());
@@ -359,10 +361,10 @@ impl<'de> Elem<'de> for TickerElem<'_> {
             return Ok(());
         };
         let (Some(bid), Some(bid_size), Some(ask), Some(ask_size)) = (
-            number(t.bid),
-            number(t.bid_qty),
-            number(t.ask),
-            number(t.ask_qty),
+            common::number(t.bid.get()),
+            common::number(t.bid_qty.get()),
+            common::number(t.ask.get()),
+            common::number(t.ask_qty.get()),
         ) else {
             self.ctx
                 .malformed("kraken ticker: a quote field is not a number");

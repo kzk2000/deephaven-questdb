@@ -217,10 +217,9 @@ public final class PushStream implements AutoCloseable {
 
     private void run() {
         String query = initialQuery;
-        boolean resume = false;  // the query of this round is a resume query
-        boolean restart = false; // ... or the initial query after a resume that overflowed
-        boolean restartInitial = false; // set when the connection that just ended overflowed on a resume
+        ResumeOverflow.Round round = ResumeOverflow.Round.INITIAL;
         while (!closed) {
+            ResumeOverflow.Outcome overflow = ResumeOverflow.Outcome.RETRY;
             try (QwpQueryClient c = QwpQueryClient.newPlainText(host, port)) {
                 client = c;
                 // the client would reconnect by itself and send the original query again: its snapshot would arrive
@@ -277,14 +276,14 @@ public final class PushStream implements AutoCloseable {
                     fatal(fatal);
                     return;
                 }
-                ResumeOverflow.Outcome overflow = tooSlow[0] && !closed
-                        ? ResumeOverflow.decide(true, resume, restart, batches.get() - batchesBefore, true)
-                        : ResumeOverflow.Outcome.RETRY;
+                if (tooSlow[0] && !closed) {
+                    overflow = ResumeOverflow.decide(round, batches.get() - batchesBefore);
+                }
                 if (overflow == ResumeOverflow.Outcome.RESTART && !ownerRestarts()) {
                     overflow = ResumeOverflow.Outcome.FAIL;
                 }
                 if (overflow == ResumeOverflow.Outcome.FAIL) {
-                    fatal(new FatalStreamException(restart
+                    fatal(new FatalStreamException(round == ResumeOverflow.Round.RESTART
                             ? "the initial query of " + name + " alone returns more rows than the server queues for one"
                             + " subscriber (pubsub.max.pending.rows): use a shorter snapshot or a filter and re-run"
                             + " the notebook"
@@ -302,7 +301,6 @@ public final class PushStream implements AutoCloseable {
                     handler.onTableRecreated();
                 }
                 if (overflow == ResumeOverflow.Outcome.RESTART && !closed) {
-                    restartInitial = true; // the owner dropped its resume state in ownerRestarts()
                     setProblem("rows committed while disconnected were skipped (more than pubsub.max.pending.rows):"
                             + " resubscribed with the initial query");
                 }
@@ -343,23 +341,19 @@ public final class PushStream implements AutoCloseable {
                 log.error().append("questdb subscription to ").append(name).append(" cannot resume after ")
                         .append(n).append(" attempts (last: ").append(lastProblem).append("); still retrying").endl();
             }
-            // a restart does not wait: the server just answered, and rows committed meanwhile may be missed as well
-            // (it cannot loop: a restart that overflows again is fatal)
-            if (!restartInitial) {
-                sleepQuietly(FailureTracker.backoffMillis(n));
-            }
-            lastActivityNanos = System.nanoTime();
-            if (restartInitial) {
-                restartInitial = false;
+            if (overflow == ResumeOverflow.Outcome.RESTART) {
+                // the owner dropped its resume state in ownerRestarts(). No wait: the server just answered, and rows
+                // committed meanwhile may be missed as well (it cannot loop: a restart that overflows is fatal)
+                lastActivityNanos = System.nanoTime();
                 query = initialQuery;
-                resume = false;
-                restart = true;
+                round = ResumeOverflow.Round.RESTART;
                 continue;
             }
+            sleepQuietly(FailureTracker.backoffMillis(n));
+            lastActivityNanos = System.nanoTime();
             String r = resumeQuery.get();
             query = r == null ? initialQuery : r;
-            resume = r != null;
-            restart = false;
+            round = r == null ? ResumeOverflow.Round.INITIAL : ResumeOverflow.Round.RESUME;
         }
     }
 

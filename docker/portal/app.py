@@ -1,7 +1,6 @@
 """The portal application object: wires users, servers, Claude services and published apps together,
 and holds the session cookie, sign-in throttling, offboarding and the reaper."""
 
-import hashlib
 import hmac
 import time
 
@@ -15,7 +14,7 @@ import oauth as oauth_mod
 import tools_notebooks  # noqa: F401  (registers the notebook_* tools)
 import tools_questdb
 import tools_run  # noqa: F401  (registers the server and code tools)
-from auth import ProxyUsers, Users, b64url, b64url_dec, check_password, mint_jwt
+from auth import ProxyUsers, Users, b64url, b64url_dec, check_password, mint_jwt, sign
 from dockerapi import Docker
 from servers import Servers
 
@@ -128,7 +127,7 @@ class App:
     def session_cookie(self, user):
         exp = int(time.time() + self.cfg.session_hours * 3600)
         msg = f"{user}|{exp}"
-        sig = b64url(hmac.new(self.cfg.secret, msg.encode(), hashlib.sha256).digest())
+        sig = sign(self.cfg.secret, msg)
         val = b64url(f"{msg}|{sig}".encode())
         secure = "; Secure" if self.cfg.secure_cookies else ""
         return f"qdb_portal={val}; Max-Age={int(self.cfg.session_hours * 3600)}; Path=/; HttpOnly; SameSite=Strict{secure}"
@@ -136,9 +135,7 @@ class App:
     def read_session(self, val):
         try:
             user, exp, sig = b64url_dec(val).decode().rsplit("|", 2)
-            want = b64url(
-                hmac.new(self.cfg.secret, f"{user}|{exp}".encode(), hashlib.sha256).digest()
-            )
+            want = sign(self.cfg.secret, f"{user}|{exp}")
             if hmac.compare_digest(sig, want) and time.time() < int(exp):
                 return user
         except (ValueError, UnicodeDecodeError):

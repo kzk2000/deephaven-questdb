@@ -1,12 +1,12 @@
-package qdb.tier;
+package qdb.util;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Minimal JSON for manifests, leases and heartbeats: maps, lists, strings, numbers, booleans, null. */
-final class Json {
+/** Minimal JSON for tokens, manifests, leases and heartbeats: maps, lists, strings, numbers, booleans, null. */
+public final class Json {
     private final String s;
     private int i;
 
@@ -14,7 +14,7 @@ final class Json {
         this.s = s;
     }
 
-    static Object parse(String text) {
+    public static Object parse(String text) {
         Json p = new Json(text);
         p.ws();
         Object v = p.value();
@@ -26,7 +26,7 @@ final class Json {
     }
 
     @SuppressWarnings("unchecked")
-    static Map<String, Object> obj(String text) {
+    public static Map<String, Object> obj(String text) {
         Object o = parse(text);
         if (!(o instanceof Map)) {
             throw new IllegalArgumentException("JSON object expected");
@@ -159,7 +159,7 @@ final class Json {
         }
     }
 
-    static String write(Object o) {
+    public static String write(Object o) {
         StringBuilder b = new StringBuilder();
         write(b, o);
         return b.toString();
@@ -224,11 +224,11 @@ final class Json {
         b.append('"');
     }
 
-    static long num(Object o, long dflt) {
+    public static long num(Object o, long dflt) {
         return o instanceof Number n ? n.longValue() : dflt;
     }
 
-    static String str(Object o, String dflt) {
+    public static String str(Object o, String dflt) {
         return o instanceof String s ? s : dflt;
     }
 }

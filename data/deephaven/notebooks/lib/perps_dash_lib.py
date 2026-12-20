@@ -199,7 +199,7 @@ def mid_spread(bid_px: np.ndarray, ask_px: np.ndarray) -> tuple[float, float]:
     return mid, (ask - bid) / mid * BPS
 
 
-def depth_within(px, sz, mid: float, bps: float, is_bid: bool) -> tuple[float, bool]:
+def depth_within(px, sz, mid: float, bps: float) -> tuple[float, bool]:
     """USD notional resting within `bps` of mid on one side, and whether it is truncated.
 
     Truncated (a lower bound) when every stored level is inside the band: the band may extend
@@ -338,8 +338,8 @@ def liquidity_row(bid_px, bid_sz, ask_px, ask_sz) -> np.ndarray:
         (1 - bp[-1] / mid) * BPS if bp.size and ok else np.nan,
         (ap[-1] / mid - 1) * BPS if ap.size and ok else np.nan,
     ]
-    out += [depth_within(bp, bs, mid, b, True)[0] for b in BUCKETS_BPS]
-    out += [depth_within(ap, asz, mid, b, False)[0] for b in BUCKETS_BPS]
+    out += [depth_within(bp, bs, mid, b)[0] for b in BUCKETS_BPS]
+    out += [depth_within(ap, asz, mid, b)[0] for b in BUCKETS_BPS]
     for px, sz, is_bid in ((ap, asz, False), (bp, bs, True)):
         for n in NOTIONALS.values():
             _, slip, _, truncated = walk_book(px, sz, n, mid, is_bid)

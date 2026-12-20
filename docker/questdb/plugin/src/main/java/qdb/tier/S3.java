@@ -2,7 +2,6 @@ package qdb.tier;
 
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -319,9 +318,7 @@ final class S3 {
 
     private static byte[] readAllBytes(InputStream in) throws IOException {
         try (in) {
-            ByteArrayOutputStream b = new ByteArrayOutputStream();
-            in.transferTo(b);
-            return b.toByteArray();
+            return in.readAllBytes();
         }
     }
 

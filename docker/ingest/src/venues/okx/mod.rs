@@ -62,6 +62,7 @@
 
 mod wire;
 
+use super::common::number;
 use super::{Adapter, Connection, Ctx, Natives, Stream, Streams, Venue};
 use crate::book::rules::{Integrity, PrevEqualsLast};
 use crate::events::{BookDelta, BookSnapshot, Level, Marks, Stamp, TradeEvent};
@@ -70,7 +71,7 @@ use crate::rows::{Nanos, Side};
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use std::fmt;
-use wire::{Elem, Envelope, InstrumentList, Levels, RawTrade, each, millis_ns, number};
+use wire::{Elem, Envelope, InstrumentList, Levels, RawTrade, each, millis_ns};
 
 pub struct Okx;
 

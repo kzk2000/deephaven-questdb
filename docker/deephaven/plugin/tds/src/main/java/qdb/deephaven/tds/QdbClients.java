@@ -5,6 +5,7 @@ import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
 import io.questdb.client.cutlass.qwp.client.QwpServerInfo;
 import qdb.deephaven.common.QdbToken;
+import qdb.deephaven.common.SqlText;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -108,7 +109,7 @@ final class QdbClients {
 
     long appliedTxn(String table) throws IOException {
         long[] out = {-1};
-        query("SELECT writerTxn FROM wal_tables() WHERE name = '" + table.replace("'", "''") + "'", b -> {
+        query("SELECT writerTxn FROM wal_tables() WHERE name = " + SqlText.literal(table), b -> {
             if (b.getRowCount() > 0) {
                 out[0] = b.getLongValue(0, 0);
             }

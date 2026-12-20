@@ -650,21 +650,18 @@ public final class TdsCoreTests {
     }
 
     static void resume_overflow_decisions() {
+        var INITIAL = qdb.deephaven.common.ResumeOverflow.Round.INITIAL;
+        var RESUME = qdb.deephaven.common.ResumeOverflow.Round.RESUME;
+        var RESTARTED = qdb.deephaven.common.ResumeOverflow.Round.RESTART;
         var RETRY = qdb.deephaven.common.ResumeOverflow.Outcome.RETRY;
         var RESTART = qdb.deephaven.common.ResumeOverflow.Outcome.RESTART;
         var FAIL = qdb.deephaven.common.ResumeOverflow.Outcome.FAIL;
-        // a resume that is over the limit before its first batch: ring / blink restart, append-only and TDS fail
-        check(qdb.deephaven.common.ResumeOverflow.decide(true, true, false, 0, true) == RESTART, "resume overflow, owner restarts");
-        check(qdb.deephaven.common.ResumeOverflow.decide(true, true, false, 0, false) == FAIL, "resume overflow, owner cannot");
-        // a slow subscriber cut off while streaming (it delivered batches): resume from the last row
-        check(qdb.deephaven.common.ResumeOverflow.decide(true, true, false, 3, true) == RETRY, "cut off during a resume's stream");
-        check(qdb.deephaven.common.ResumeOverflow.decide(true, false, false, 7, true) == RETRY, "cut off during normal streaming");
-        // the first query of a stream (or a stream with no resume point) over the limit is no resume: retried as before
-        check(qdb.deephaven.common.ResumeOverflow.decide(true, false, false, 0, true) == RETRY, "initial query, no batch");
-        // the restart's own initial query over the limit must not loop
-        check(qdb.deephaven.common.ResumeOverflow.decide(true, false, true, 0, true) == FAIL, "restart overflows too");
-        // any other error is retried
-        check(qdb.deephaven.common.ResumeOverflow.decide(false, true, false, 0, true) == RETRY, "other error");
+        check(qdb.deephaven.common.ResumeOverflow.decide(RESUME, 0) == RESTART, "a resume over the limit before its first batch");
+        check(qdb.deephaven.common.ResumeOverflow.decide(RESUME, 3) == RETRY, "cut off during a resume's stream");
+        check(qdb.deephaven.common.ResumeOverflow.decide(INITIAL, 7) == RETRY, "cut off during normal streaming");
+        check(qdb.deephaven.common.ResumeOverflow.decide(INITIAL, 0) == RETRY, "the initial query is retried as before");
+        check(qdb.deephaven.common.ResumeOverflow.decide(RESTARTED, 0) == FAIL, "a restart over the limit must not loop");
+        check(qdb.deephaven.common.ResumeOverflow.decide(RESTARTED, 2) == RETRY, "a restart that streamed resumes");
     }
 
     static void sorting_is_stable_and_total() {

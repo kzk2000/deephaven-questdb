@@ -9,6 +9,7 @@ import io.questdb.log.Log;
 import io.questdb.log.LogFactory;
 import io.questdb.std.ObjHashSet;
 import qdb.pubsub.RowDigest;
+import qdb.util.Json;
 
 import java.io.Closeable;
 import java.io.IOException;

@@ -11,7 +11,6 @@ Never point it at a production server. Requires questdb (the SDK) and pyarrow.
 
 import os
 import queue
-import sys
 import threading
 import time
 

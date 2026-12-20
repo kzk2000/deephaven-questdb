@@ -1,5 +1,7 @@
 package qdb.acl;
 
+import qdb.util.Json;
+
 import javax.crypto.Mac;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
@@ -12,13 +14,12 @@ import java.security.Signature;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.ArrayList;
 import java.util.Base64;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
  * Verifies compact JWS tokens (HS256 or RS256) and returns their claims. No dependencies:
- * JDK crypto plus a tiny JSON reader for the flat claim sets identity providers issue.
+ * JDK crypto plus {@link Json} for the flat claim sets identity providers issue.
  */
 public final class Jwt {
     private static final Base64.Decoder B64 = Base64.getUrlDecoder();
@@ -43,7 +44,7 @@ public final class Jwt {
             if (d1 <= 0 || d2 <= d1 || token.indexOf('.', d2 + 1) >= 0) {
                 return null;
             }
-            Map<String, Object> header = Json.object(new String(B64.decode(token.substring(0, d1)), StandardCharsets.UTF_8));
+            Map<String, Object> header = Json.obj(new String(B64.decode(token.substring(0, d1)), StandardCharsets.UTF_8));
             byte[] signed = token.substring(0, d2).getBytes(StandardCharsets.US_ASCII);
             byte[] sig = B64.decode(token.substring(d2 + 1));
             String alg = String.valueOf(header.get("alg"));
@@ -63,7 +64,7 @@ public final class Jwt {
             if (!ok) {
                 return null;
             }
-            Map<String, Object> c = Json.object(new String(B64.decode(token.substring(d1 + 1, d2)), StandardCharsets.UTF_8));
+            Map<String, Object> c = Json.obj(new String(B64.decode(token.substring(d1 + 1, d2)), StandardCharsets.UTF_8));
             long now = System.currentTimeMillis() / 1000;
             long exp = num(c.get("exp"), -1);
             if (exp < 0 || now >= exp + 30) {
@@ -118,146 +119,6 @@ public final class Jwt {
             return KeyFactory.getInstance("RSA").generatePublic(new X509EncodedKeySpec(Base64.getDecoder().decode(pem)));
         } catch (Exception e) {
             throw new IllegalStateException("cannot load RS256 public key " + file, e);
-        }
-    }
-
-    /** Minimal JSON reader: objects, arrays, strings, numbers, booleans, null. */
-    static final class Json {
-        private final String s;
-        private int i;
-
-        private Json(String s) {
-            this.s = s;
-        }
-
-        @SuppressWarnings("unchecked")
-        static Map<String, Object> object(String text) {
-            Json j = new Json(text);
-            Object v = j.value();
-            j.ws();
-            if (j.i != text.length() || !(v instanceof Map)) {
-                throw new IllegalArgumentException("not a JSON object");
-            }
-            return (Map<String, Object>) v;
-        }
-
-        private void ws() {
-            while (i < s.length() && Character.isWhitespace(s.charAt(i))) {
-                i++;
-            }
-        }
-
-        private Object value() {
-            ws();
-            char ch = s.charAt(i);
-            switch (ch) {
-                case '{': {
-                    i++;
-                    Map<String, Object> m = new LinkedHashMap<>();
-                    ws();
-                    if (s.charAt(i) == '}') {
-                        i++;
-                        return m;
-                    }
-                    while (true) {
-                        ws();
-                        String k = string();
-                        ws();
-                        expect(':');
-                        m.put(k, value());
-                        ws();
-                        if (s.charAt(i) == ',') {
-                            i++;
-                            continue;
-                        }
-                        expect('}');
-                        return m;
-                    }
-                }
-                case '[': {
-                    i++;
-                    List<Object> l = new ArrayList<>();
-                    ws();
-                    if (s.charAt(i) == ']') {
-                        i++;
-                        return l;
-                    }
-                    while (true) {
-                        l.add(value());
-                        ws();
-                        if (s.charAt(i) == ',') {
-                            i++;
-                            continue;
-                        }
-                        expect(']');
-                        return l;
-                    }
-                }
-                case '"':
-                    return string();
-                case 't':
-                    lit("true");
-                    return Boolean.TRUE;
-                case 'f':
-                    lit("false");
-                    return Boolean.FALSE;
-                case 'n':
-                    lit("null");
-                    return null;
-                default: {
-                    int st = i;
-                    while (i < s.length() && "+-0123456789.eE".indexOf(s.charAt(i)) >= 0) {
-                        i++;
-                    }
-                    String n = s.substring(st, i);
-                    if (n.isEmpty()) {
-                        throw new IllegalArgumentException("bad JSON at " + st);
-                    }
-                    return n.contains(".") || n.contains("e") || n.contains("E") ? (Object) Double.parseDouble(n) : (Object) Long.parseLong(n);
-                }
-            }
-        }
-
-        private void lit(String w) {
-            if (!s.startsWith(w, i)) {
-                throw new IllegalArgumentException("bad JSON at " + i);
-            }
-            i += w.length();
-        }
-
-        private void expect(char c) {
-            if (s.charAt(i) != c) {
-                throw new IllegalArgumentException("expected '" + c + "' at " + i);
-            }
-            i++;
-        }
-
-        private String string() {
-            expect('"');
-            StringBuilder b = new StringBuilder();
-            while (true) {
-                char c = s.charAt(i++);
-                if (c == '"') {
-                    return b.toString();
-                }
-                if (c == '\\') {
-                    char e = s.charAt(i++);
-                    switch (e) {
-                        case 'n' -> b.append('\n');
-                        case 't' -> b.append('\t');
-                        case 'r' -> b.append('\r');
-                        case 'b' -> b.append('\b');
-                        case 'f' -> b.append('\f');
-                        case 'u' -> {
-                            b.append((char) Integer.parseInt(s.substring(i, i + 4), 16));
-                            i += 4;
-                        }
-                        default -> b.append(e);
-                    }
-                } else {
-                    b.append(c);
-                }
-            }
         }
     }
 }

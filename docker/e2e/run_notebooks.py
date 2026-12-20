@@ -16,9 +16,12 @@ import time
 from pydeephaven import Session
 
 NB = "/data/storage/notebooks"
+# must exist, but change only when something happens in the market (an arbitrage episode)
+EVENT_TABLES = {"ca_log"}
 # name -> (path, tables that must exist and tick, seconds to wait after the run)
 CASES = {
-    "crossarb (app mode)": (None, ["ca_log"], 5),  # started by crossarb_startup.py, no exec here
+    # started by crossarb_startup.py, no exec here
+    "crossarb (app mode)": (None, ["ca_latest", "ca_pairs_raw", "ca_log"], 5),
     "crossarb re-run": ("crossarb_dashboard.py", [], 20),
     "perps_dashboard": ("perps_dashboard.py", [], 30),
     "ingest_dashboard": ("ingest_dashboard.py", ["ingest_stats"], 20),
@@ -71,7 +74,7 @@ def main():
             problems = [f"missing table {t}" for t in tabs if t not in have]
             for t in tabs:
                 if (
-                    t in have
+                    t in have and t not in EVENT_TABLES
                 ):  # ticking: size or content moves within 10 s (blink tables: the snapshot differs)
                     x = s.open_table(t).to_arrow()
                     time.sleep(10)

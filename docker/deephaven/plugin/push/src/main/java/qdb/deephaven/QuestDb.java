@@ -3,6 +3,7 @@ package qdb.deephaven;
 import io.deephaven.engine.table.Table;
 import io.deephaven.engine.table.impl.sources.ring.RingTableTools;
 import io.deephaven.engine.table.impl.BlinkTableTools;
+import qdb.deephaven.common.SqlText;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -90,6 +91,11 @@ public final class QuestDb {
      */
     public static QuestDbSubscription subscription(String host, int port, String table, String snapshot,
             long minRefreshMillis, String where, boolean fresh) {
+        return subscription(host, port, table, snapshot, minRefreshMillis, where, fresh, false);
+    }
+
+    private static QuestDbSubscription subscription(String host, int port, String table, String snapshot,
+            long minRefreshMillis, String where, boolean fresh, boolean failOnGap) {
         final String key = host + ":" + port + "/" + table + "/" + snapshot + "/" + where;
         if (!fresh) {
             QuestDbSubscription live = REGISTRY.liveShared(key);
@@ -99,7 +105,8 @@ public final class QuestDb {
         }
         final QuestDbSubscription s;
         try {
-            s = QuestDbSubscription.start(host, port, table, snapshot, minRefreshMillis, where);
+            s = QuestDbSubscription.start(host, port, table, snapshot, minRefreshMillis, where,
+                    Boolean.getBoolean("qdb.progress"), failOnGap);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException(e);
@@ -129,16 +136,12 @@ public final class QuestDb {
     }
 
     public static Table appendOnly(String host, int port, String table, String snapshot, String where) {
-        return BlinkTableTools.blinkToAppendOnly(subscription(host, port, table, snapshot, 0, where, true).failOnGap().table());
+        return BlinkTableTools.blinkToAppendOnly(subscription(host, port, table, snapshot, 0, where, true, true).table());
     }
 
     /** {@code "column" IN ('v1','v2',...)} with quotes escaped, for the {@code where} arguments */
     public static String symbolFilter(String column, String... values) {
-        StringBuilder sb = new StringBuilder("\"").append(column.replace("\"", "\"\"")).append("\" IN (");
-        for (int i = 0; i < values.length; i++) {
-            sb.append(i == 0 ? "" : ",").append('\'').append(values[i].replace("'", "''")).append('\'');
-        }
-        return sb.append(')').toString();
+        return SqlText.symbolFilter(column, List.of(values));
     }
 
     public static String stats() {
