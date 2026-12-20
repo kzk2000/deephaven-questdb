@@ -47,8 +47,6 @@ pub enum Reason {
     Gap,
     /// Our book disagrees with the venue's checksum.
     Checksum,
-    /// More deltas arrived before the snapshot than the buffer holds.
-    BufferOverflow,
     /// The adapter could not parse a level of the message.
     Unparsable,
     /// Crossed for longer than the configured time.
@@ -56,20 +54,13 @@ pub enum Reason {
 }
 
 impl Reason {
-    pub const ALL: [Reason; 5] = [
-        Self::Gap,
-        Self::Checksum,
-        Self::BufferOverflow,
-        Self::Unparsable,
-        Self::Crossed,
-    ];
+    pub const ALL: [Reason; 4] = [Self::Gap, Self::Checksum, Self::Unparsable, Self::Crossed];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Gap => "gap",
             Self::Checksum => "checksum",
             Self::Crossed => "crossed",
-            Self::BufferOverflow => "buffer_overflow",
             Self::Unparsable => "unparsable",
         }
     }
@@ -89,7 +80,7 @@ pub enum State {
 pub enum Outcome {
     /// Applied; `changed` is false when the book was already like this.
     Applied { changed: bool },
-    /// Not applied and nothing wrong: before the snapshot, while invalid, buffered or stale.
+    /// Not applied and nothing wrong: before the snapshot, while invalid or stale.
     Ignored,
     /// The book just became invalid: resubscribe this symbol and publish nothing from it.
     Resubscribe(Reason),
@@ -100,9 +91,6 @@ pub struct Config {
     /// Keep only this many best levels per side after every message (Kraken requires its
     /// subscribed depth). `None` keeps everything.
     pub max_depth: Option<usize>,
-    /// Keep up to this many deltas that arrive before the snapshot and replay them after it
-    /// (venues whose snapshot comes over REST). 0 drops them.
-    pub buffer_before_snapshot: usize,
     /// Ask for a resubscribe when the book stays crossed this long (ns).
     pub crossed_resubscribe_after: Nanos,
     /// After one such request, not again before this long (ns) unless the book was uncrossed.
@@ -113,7 +101,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             max_depth: None,
-            buffer_before_snapshot: 0,
             crossed_resubscribe_after: 10_000_000_000,
             crossed_resubscribe_every: 60_000_000_000,
         }
@@ -161,13 +148,6 @@ impl<'a> BookView<'a> {
     }
 }
 
-struct Buffered {
-    bids: Vec<Level>,
-    asks: Vec<Level>,
-    receipt: Nanos,
-    marks: Marks,
-}
-
 pub struct Book<I> {
     bids: Side<true>,
     asks: Side<false>,
@@ -175,7 +155,6 @@ pub struct Book<I> {
     integrity: I,
     config: Config,
     scratch: Vec<Level>,
-    buffered: Vec<Buffered>,
     counts: [u64; Reason::ALL.len()],
     dropped: u64,
     stale: u64,
@@ -195,7 +174,6 @@ impl<I: Integrity> Book<I> {
             integrity,
             config,
             scratch: Vec::new(),
-            buffered: Vec::new(),
             counts: [0; Reason::ALL.len()],
             dropped: 0,
             stale: 0,
@@ -310,7 +288,6 @@ impl<I: Integrity> Book<I> {
     pub fn reset(&mut self) {
         self.state = State::WaitingSnapshot;
         self.integrity.reset();
-        self.buffered.clear();
     }
 
     pub fn apply_snapshot(&mut self, snapshot: &BookSnapshot<'_>) -> Outcome {
@@ -324,26 +301,6 @@ impl<I: Integrity> Book<I> {
         if changed {
             self.last_change = Some(receipt);
         }
-        let mut changed = changed;
-        if !self.buffered.is_empty() {
-            let base = snapshot.marks.seq;
-            for pending in std::mem::take(&mut self.buffered) {
-                if matches!((base, pending.marks.seq), (Some(base), Some(seq)) if seq <= base) {
-                    self.stale += 1;
-                    continue;
-                }
-                match self.apply_live(
-                    &pending.bids,
-                    &pending.asks,
-                    &pending.marks,
-                    pending.receipt,
-                ) {
-                    Outcome::Applied { changed: c } => changed |= c,
-                    Outcome::Ignored => {}
-                    resubscribe @ Outcome::Resubscribe(_) => return resubscribe,
-                }
-            }
-        }
         Outcome::Applied { changed }
     }
 
@@ -351,18 +308,6 @@ impl<I: Integrity> Book<I> {
         match self.state {
             State::Live | State::Crossed => {
                 self.apply_live(delta.bids, delta.asks, &delta.marks, delta.stamp.receipt)
-            }
-            State::WaitingSnapshot if self.config.buffer_before_snapshot > 0 => {
-                if self.buffered.len() >= self.config.buffer_before_snapshot {
-                    return self.invalidate(Reason::BufferOverflow);
-                }
-                self.buffered.push(Buffered {
-                    bids: delta.bids.to_vec(),
-                    asks: delta.asks.to_vec(),
-                    receipt: delta.stamp.receipt,
-                    marks: delta.marks,
-                });
-                Outcome::Ignored
             }
             State::WaitingSnapshot | State::Invalid(_) => {
                 self.dropped += 1;
@@ -439,7 +384,6 @@ impl<I: Integrity> Book<I> {
     fn invalidate(&mut self, reason: Reason) -> Outcome {
         self.state = State::Invalid(reason);
         self.counts[reason as usize] += 1;
-        self.buffered.clear();
         Outcome::Resubscribe(reason)
     }
 }

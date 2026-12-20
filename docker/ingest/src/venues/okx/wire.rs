@@ -4,6 +4,7 @@
 
 use crate::decimal::Decimal;
 use crate::events::Level;
+pub use crate::venues::common::{Elem, each};
 use serde::Deserialize;
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, SeqAccess, Visitor};
 use serde_json::value::RawValue;
@@ -69,40 +70,6 @@ pub struct InstrumentList<'a> {
     pub msg: &'a str,
     #[serde(borrow)]
     pub data: Vec<RawInstrument<'a>>,
-}
-
-/// One element of a `data` array.
-pub trait Elem<'de> {
-    fn elem<D: Deserializer<'de>>(&mut self, d: D) -> Result<(), D::Error>;
-}
-
-struct One<'a, E>(&'a mut E);
-
-impl<'de, E: Elem<'de>> DeserializeSeed<'de> for One<'_, E> {
-    type Value = ();
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-        self.0.elem(d)
-    }
-}
-
-struct Each<'a, E>(&'a mut E);
-
-impl<'de, E: Elem<'de>> Visitor<'de> for Each<'_, E> {
-    type Value = ();
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("an array")
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while seq.next_element_seed(One(&mut *self.0))?.is_some() {}
-        Ok(())
-    }
-}
-
-/// Calls `elem` for every element of the JSON array `raw`.
-pub fn each<'de, E: Elem<'de>>(raw: &'de str, elem: &mut E) -> Result<(), serde_json::Error> {
-    let mut de = serde_json::Deserializer::from_str(raw);
-    (&mut de).deserialize_seq(Each(elem))?;
-    de.end()
 }
 
 /// Levels of one side into `out`. A level is `[price, size, "0", orders]` (the third entry is deprecated and

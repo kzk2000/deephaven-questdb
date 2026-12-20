@@ -37,7 +37,3 @@ about 5 ms). CPU columns from the passes with the previous window and no observe
 accepted every row sent (the earlier missing rows were trades dropped by the replay guard, since the probe reused
 trade ids). 10 ms keeps p99 lowest; tighter windows cost more commits for no gain, wider ones add their window to the
 latency.
-
-## What the tests prove (`tests/integration.py`, unit tests in each module)
-
-See the report of the work; every scenario checks: stored ids are 1..M without hole or duplicate, stamps strictly rise.

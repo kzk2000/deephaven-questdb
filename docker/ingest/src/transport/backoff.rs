@@ -87,11 +87,6 @@ impl Pacer {
     pub fn sent(&mut self, now: Instant) {
         self.next = now + self.gap;
     }
-
-    /// A new connection: nothing was sent yet.
-    pub fn restart(&mut self) {
-        self.next = Instant::now();
-    }
 }
 
 #[cfg(test)]

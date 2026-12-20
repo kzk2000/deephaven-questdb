@@ -1,9 +1,9 @@
 //! Health rows for `ingest_stats`, written over plain HTTP so they stay visible when the QWP writer is stuck.
 //!
-//! One row per worker and channel every `stats_seconds`. The columns and their meaning are the Python service's
-//! (`msgs`, `rows`, `skipped`, `rejections`, `discarded`, `resent` are cumulative, the rates are per interval);
-//! `state`, `last_live_age_s`, `reconnects` and `book_errors` are new and come last, so every reader that names its
-//! columns (the `ingest_health` view, `scripts/health_check.py`, `ingest_dashboard.py`) is unaffected.
+//! One row per `worker` value (the writer, and each feed) and channel every `stats_seconds`. `msgs`, `rows`,
+//! `skipped`, `rejections`, `discarded` and `resent` are cumulative, the rates are per interval; `state`,
+//! `last_live_age_s`, `reconnects`, `book_errors` and `detail` come last, so a reader that names its columns (the
+//! `ingest_health` view, `scripts/health_check.py`, `ingest_dashboard.py`) is unaffected by new ones.
 //! Stats rows are lost while QuestDB is down: a short outage is exactly when nobody could read them anyway.
 
 use crate::rows::Nanos;

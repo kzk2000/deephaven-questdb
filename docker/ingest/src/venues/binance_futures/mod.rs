@@ -1,30 +1,27 @@
 //! Binance USD-M futures, public combined streams (`wss://fstream.binance.com/{market,public}/stream`):
 //! `<symbol>@aggTrade` and the partial book `<symbol>@depth<N>@100ms`. WebSocket only (REST is blocked from this host).
 //!
-//! **Sources.** The official documentation (<https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-market-streams>)
-//! could NOT be fetched on 2026-12-19 (the fetch tool was denied by the permission system, and the site is a script
-//! app that returns only a landing page). Everything below is from the recording of the same day
-//! (`fixtures/binance`, 180 s, BTCUSDT), from the facts the exchange file already cites with that link, and from the
-//! live stored rows; each statement says which. Treat it as unverified against the official text.
+//! **Sources.** The venue's documentation is <https://developers.binance.com/docs/derivatives/usds-margined-futures/websocket-market-streams>.
+//! The statements below come from the recording of 2026-12-19 (`tests/fixtures/binance_futures/venue.jsonl`, 180 s,
+//! BTCUSDT) and from the facts the exchange file cites with that link. A statement marked "assumed" is not in the
+//! recording and not confirmed by the venue's docs.
 //!
-//! * **Two routes** (exchange file, the recording README, live check of the coordinator, 2026-12-19): `aggTrade` is
-//!   served by `/market/stream`, the depth streams by `/public/stream`. The wrong route ACCEPTS the subscription
-//!   (`{"result":null,"id":1}`) and then stays silent, with no error. So an acknowledgement proves nothing: the adapter
-//!   reports `subscribed` for it and the transport shows "subscribed, no data yet" until the first event.
-//!   [`Adapter::endpoint`] sends trades to `market` and books to `public`.
+//! * **Two routes** (exchange file, recording): `aggTrade` is served by `/market/stream`, the depth streams by
+//!   `/public/stream`. The wrong route ACCEPTS the subscription (`{"result":null,"id":1}`) and then stays silent, with
+//!   no error. So an acknowledgement proves nothing: the adapter reports `subscribed` for it and the transport shows
+//!   "subscribed, no data yet" until the first event. [`Adapter::endpoint`] sends trades to `market` and books to
+//!   `public`.
 //! * **Subscribe** `{"method":"SUBSCRIBE","params":["btcusdt@aggTrade",..],"id":n}`, answer `{"result":null,"id":n}`
 //!   (recording). The answer names no stream, so the adapter remembers which streams each request id carried.
-//!   A refusal is `{"error":{"code":..,"msg":".."},"id":n}`: that shape is NOT in the recording, it is assumed (tests
-//!   use it). A refused request that carried several streams is sent again one stream per request, so only the
+//!   A refusal is assumed to be `{"error":{"code":..,"msg":".."},"id":n}`: that shape is not in the recording and not
+//!   confirmed by the venue's docs (the tests use it). A refused request that carried several streams is sent again one stream per request, so only the
 //!   symbol that is wrong is refused. Streams per request ([`CHUNK`]) is our choice, not a documented limit.
 //! * **`aggTrade`**: `{"stream":"btcusdt@aggTrade","data":{"e":"aggTrade","E":..,"a":3640054190,"s":"BTCUSDT",
 //!   "p":"47057.00","q":"0.004","nq":"0.004","f":..,"l":..,"T":1797709181936,"m":true,"st":1}}`. `a` is the
-//!   aggregate trade id and is what the live service stores as `trade_id` (checked against 2,933 stored rows,
-//!   see the live comparison); `T` is the trade time and is stored as `exchange_timestamp`. `q` is in base coin
-//!   (linear USDT contracts). `nq` equalled `q` in all 2,933 recorded trades; it is not used. `st` is not used.
-//! * **Taker side.** `m` = "the buyer is the maker" (as the task states and the recording agrees with the stored
-//!   rows): then the taker is the SELLER. `m == true` is a `sell`, `m == false` a `buy`. Checked on the recording
-//!   against the stored rows of the same ids (1,655 `m:true`, all stored as `sell`).
+//!   aggregate trade id and is stored as `trade_id`; `T` is the trade time and is stored as `exchange_timestamp`. `q` is in base coin
+//!   (linear USDT contracts). `nq` equalled `q` in every recorded trade; it is not used. `st` is not used.
+//! * **Taker side.** `m` means "the buyer is the maker", so the taker is the SELLER: `m == true` is a `sell`,
+//!   `m == false` a `buy`.
 //! * **`depth20@100ms`** (recording): `{"e":"depthUpdate","E":..,"T":..,"s":"BTCUSDT","U":..,"u":..,"pu":..,
 //!   "b":[["47057.00","1.328"],..],"a":[..]}`. Every message is a **full snapshot** of the top 20 levels per side
 //!   (20 and 20 in all 1,732 recorded frames, best first, no zero sizes, never crossed), about 10 a second. So there are
@@ -41,14 +38,15 @@
 //! * **Book depth.** 20 levels is what the venue publishes; the stream depth is the smallest depth in
 //!   `books.depths` of the exchange file that covers the configured depth. Update speed 100 ms is part of the
 //!   stream name ([`SPEED`]).
-//! * **bbo.** The exchange file lists no `bbo` channel (`bookTicker` is in the recording but is not ingested):
-//!   a member asking for it is an error.
-//! * **Keepalive / lifetime** (task statement and exchange file): the server sends WebSocket ping frames (every 3
+//! * **bbo.** The exchange file lists no `bbo` channel and the adapter subscribes no `bookTicker` stream (it is not in
+//!   the recording): a member asking for `bbo` is an error.
+//! * **Keepalive / lifetime** (exchange file, from the venue's docs): the server sends WebSocket ping frames (every 3
 //!   minutes) and expects pongs, which the transport's socket layer answers; no application ping. A connection ends
 //!   after 24 hours: the socket closes, and the transport reconnects and calls `opened` again (state is reset there).
 
 mod wire;
 
+use super::common::{millis, subscribed_depth};
 use super::{Adapter, Connection, Ctx, Natives, Stream, Streams, Venue};
 use crate::config::BookFacts;
 use crate::decimal::Decimal;
@@ -58,7 +56,7 @@ use crate::instrument::{Instrument, InstrumentId};
 use crate::rows::{Nanos, Side};
 use compact_str::format_compact;
 use serde::Deserialize;
-use wire::{AggTrade, Frame, depth, millis};
+use wire::{AggTrade, Frame, depth};
 
 pub struct BinanceFutures;
 
@@ -68,18 +66,6 @@ pub static BINANCE_FUTURES: BinanceFutures = BinanceFutures;
 pub const CHUNK: usize = 100;
 /// The partial book update speed in the stream name.
 pub const SPEED: &str = "100ms";
-
-/// Smallest accepted depth that covers `wanted`; the largest if none does.
-pub fn subscribed_depth(accepted: &[u32], wanted: usize) -> u32 {
-    let wanted = u32::try_from(wanted).unwrap_or(u32::MAX);
-    accepted
-        .iter()
-        .copied()
-        .filter(|&d| d >= wanted)
-        .min()
-        .or_else(|| accepted.iter().copied().max())
-        .unwrap_or(wanted)
-}
 
 impl Adapter for BinanceFutures {
     fn exchange(&self) -> &'static str {
@@ -106,9 +92,6 @@ impl Adapter for BinanceFutures {
     }
 
     fn connect(&self, c: &Connection) -> Result<Box<dyn Venue>, String> {
-        if let Some(key) = c.options.keys().next() {
-            return Err(format!("BINANCE_FUTURES: unknown option {key:?}"));
-        }
         if let Some(m) = c.members.iter().find(|m| m.streams.has(Stream::Bbo)) {
             return Err(format!(
                 "BINANCE_FUTURES: {} asks for bbo, which is not ingested from Binance",

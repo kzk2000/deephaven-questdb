@@ -35,7 +35,6 @@ pub fn spot_connection(exchange: &str, symbols: &[(&str, &str)], streams: Stream
         members,
         limits: Limits::default(),
         book_facts: Default::default(),
-        options: Default::default(),
         instruments: Arc::new(instruments),
     }
 }

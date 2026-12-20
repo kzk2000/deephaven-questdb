@@ -40,7 +40,6 @@ fn bbo_skips_unchanged_and_empty_quotes() {
     assert!(bbo.on_quote(&quote(100.0, 1.0, 101.0, 2.0, 2)).is_none());
     assert!(bbo.on_quote(&quote(0.0, 0.0, 0.0, 0.0, 3)).is_none());
     assert!(bbo.on_quote(&quote(100.0, 1.5, 101.0, 2.0, 4)).is_some());
-    assert_eq!(bbo.skipped(), 2);
     assert_eq!(bbo.last_change(), Some(4));
 }
 
@@ -423,7 +422,7 @@ fn pipeline_publishes_nothing_while_crossed_and_the_first_uncrossed_state_at_onc
     assert!(out.is_empty());
 }
 
-// The size-conversion cases of the former Python test_perps (kept in tests/reference/test_perps.py).
+// The size-conversion cases.
 fn near(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * b.abs().max(1.0)
 }

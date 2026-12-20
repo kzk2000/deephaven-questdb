@@ -78,19 +78,6 @@ impl Reservoir {
         self.seen = 0;
         std::mem::take(&mut self.values)
     }
-
-    /// Percentiles `qs` (each in `[0, 1]`) of the sample; empties it, so each report covers its own interval.
-    pub fn take_percentiles(&mut self, qs: &[f64]) -> Vec<Option<f64>> {
-        let mut v = std::mem::take(&mut self.values);
-        self.seen = 0;
-        v.sort_by(f64::total_cmp);
-        qs.iter()
-            .map(|q| {
-                v.get(((v.len().max(1) - 1) as f64 * q).round() as usize)
-                    .copied()
-            })
-            .collect()
-    }
 }
 
 /// Per instrument of the connection: did the venue confirm, did data come.
@@ -187,22 +174,5 @@ impl ConnStats {
 
     pub fn symbol(&self, id: InstrumentId) -> Option<&SymbolStat> {
         self.symbols.iter().find(|(i, _)| *i == id).map(|(_, s)| s)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reservoir_percentiles_and_reset() {
-        let mut r = Reservoir::new(5);
-        for i in 0..10_000 {
-            r.push(f64::from(i % 100));
-        }
-        let p = r.take_percentiles(&[0.5, 0.99]);
-        assert!((p[0].unwrap_or(-1.0) - 50.0).abs() < 8.0, "{p:?}");
-        assert!(p[1].unwrap_or(0.0) > 90.0);
-        assert_eq!(r.take_percentiles(&[0.5]), [None]);
     }
 }
