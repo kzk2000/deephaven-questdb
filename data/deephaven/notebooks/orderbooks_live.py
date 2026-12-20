@@ -10,7 +10,7 @@
 
 from qdb_live import tds_table
 
-# orderbooks has TTL 1 HOUR: QuestDB drops whole hour partitions, so start 15 min back.
+# orderbooks has TTL 1 HOUR (5-minute partitions, dropped whole), so start 15 min back.
 HISTORY_SECONDS = globals().get("HISTORY_SECONDS", 900)
 
 orderbooks = tds_table("orderbooks", history_seconds=HISTORY_SECONDS).sort_descending(
@@ -19,7 +19,7 @@ orderbooks = tds_table("orderbooks", history_seconds=HISTORY_SECONDS).sort_desce
 
 # bids / asks arrive as double[][]. The grid shows a nested array as "[[D@3343baa0,[D@3e14f421]"
 # (Java's default toString), so split each into two double[] columns, the same shape
-# qdb.get_orderbooks() returns, and add best bid/ask and latency. Null-safe: once the hourly TTL drops a
+# qdb.get_orderbooks() returns, and add best bid/ask and latency. Null-safe: once the TTL drops a
 # partition under published rows, those rows are served as null rows (stats() missing_rows), and an
 # unguarded bids[0][0] then throws, so the grid could no longer open the table.
 orderbooks = orderbooks.view(
@@ -33,8 +33,7 @@ orderbooks = orderbooks.view(
         "bid_sizes = bids == null ? null : bids[1]",
         "ask_prices = asks == null ? null : asks[0]",
         "ask_sizes = asks == null ? null : asks[1]",
-        # `timestamp` is the writer's stamp; receipt_timestamp (the ingest's own clock, NULL on
-        # rows from before that column existed) includes the client flush delay
-        "latency_seconds = diffNanos(isNull(receipt_timestamp) ? timestamp : receipt_timestamp, now()) / 1e9",
+        # `timestamp` is the writer's stamp; receipt_timestamp is when the ingest received the row
+        "latency_seconds = diffNanos(receipt_timestamp, now()) / 1e9",
     ]
 )

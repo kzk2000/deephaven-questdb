@@ -26,7 +26,7 @@ import java.util.Set;
  *     re-read never displaces a counted row. Updates (op 1) and upserts (op 2) are appended as change-log rows;
  *     {@code last_by(keys)} gives current values. LATE rows are RAM only and never evicted: they are bounded by
  *     {@code maxLateRows} (default 1,000,000); beyond it the table FAILS with {@link TableFailedException}. With
- *     one shared writer stamping rows in commit order they should stay near zero, so watch {@link #lateRows()}.</li>
+ *     one writer stamping rows in commit order they should stay near zero, so watch {@link #lateRows()}.</li>
  * </ul>
  *
  * <p>Segment metadata is struct-of-arrays (no object per segment, about 70 bytes per segment) and
