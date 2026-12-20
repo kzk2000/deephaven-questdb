@@ -87,6 +87,10 @@ impl Adapter for Hyperliquid {
         "HYPERLIQUID"
     }
 
+    fn snapshots_only(&self) -> bool {
+        true
+    }
+
     fn streams(&self) -> Streams {
         Streams::of(&Stream::ALL)
     }

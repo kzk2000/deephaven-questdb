@@ -52,6 +52,10 @@ impl Adapter for Bitstamp {
         "BITSTAMP"
     }
 
+    fn snapshots_only(&self) -> bool {
+        true
+    }
+
     /// No ticker channel is used: no bbo.
     fn streams(&self) -> Streams {
         Streams::of(&[Stream::Trades, Stream::Books])

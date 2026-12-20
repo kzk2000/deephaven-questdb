@@ -11,6 +11,10 @@
 //!   for `dead_socket`: every venue sends data, heartbeats or pongs at least every 30 s.
 //! * Subscribe messages leave at the exchange's `messages_per_second`.
 //! * A book that becomes invalid is reset and resubscribed alone, with its own backoff; the others go on.
+//! * A book that asked for its snapshot (first subscribe, resubscribe, reconnect) and has none after
+//!   `Timing::book_snapshot` (15 s) is asked for again the same way and counted in `book_errors`. The time runs only
+//!   once the subscribe has left the paced outbox; it does not run for a book channel that sends snapshots only
+//!   (`Adapter::snapshots_only`), a symbol flagged `refused`, or an instrument without a book stream.
 //! * A failing or silent connection never touches another connection: every task is independent. Also when the code of
 //!   one panics: [`supervise`] starts that connection again.
 
@@ -61,6 +65,8 @@ pub struct Timing {
     pub backoff: (Duration, Duration),
     /// Backoff of the resubscribe of one invalid book.
     pub resubscribe: (Duration, Duration),
+    /// A book that asked for its snapshot and has none after this long is asked for again.
+    pub book_snapshot: Duration,
 }
 
 impl Default for Timing {
@@ -74,6 +80,7 @@ impl Default for Timing {
             tick: Duration::from_secs(1),
             backoff: (min, max),
             resubscribe: (min, max),
+            book_snapshot: Duration::from_secs(15),
         }
     }
 }
@@ -104,7 +111,7 @@ async fn stopped(stop: &mut watch::Receiver<bool>) {
 
 enum Exit {
     Stop,
-    /// Ended by the venue, the network or a request; `live` says whether data had flowed.
+    /// Ended by the venue, the network or a request; the reason is logged and shown in `ingest_stats`.
     Ended(String),
 }
 
@@ -165,6 +172,7 @@ pub async fn run(task: Task, mut stop: watch::Receiver<bool>) {
         clock.clone(),
         Arc::clone(&stats),
         timing.resubscribe,
+        timing.book_snapshot,
     );
     let seed = clock.now_ns().unsigned_abs() ^ (connection.members.len() as u64) << 32;
     let mut backoff = Backoff::new(timing.backoff.0, timing.backoff.1, seed);
@@ -280,6 +288,7 @@ async fn session(
             () = sleep_until(send_at.unwrap_or_else(Instant::now)), if send_at.is_some() => {
                 if let Some(text) = core.outbox.pop_front() {
                     pacer.sent(Instant::now());
+                    core.sent();
                     match timeout(timing.send_timeout, ws.send(Message::text(text))).await {
                         Ok(Ok(())) => {}
                         Ok(Err(e)) => return Exit::Ended(format!("send: {e}")),

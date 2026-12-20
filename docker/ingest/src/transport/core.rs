@@ -27,6 +27,11 @@ struct Slot {
     resub_due: Option<Nanos>,
     attempt: u32,
     last_resub: Nanos,
+    /// The venue is asked for a snapshot of this book (the stream is carried here and the venue answers a subscribe
+    /// with one): the book is watched.
+    expects_snapshot: bool,
+    /// Since when the book waits for the snapshot it asked for; `None` when it asks for nothing.
+    waiting_since: Option<Nanos>,
 }
 
 pub(super) struct Core {
@@ -44,6 +49,10 @@ pub(super) struct Core {
     /// Lower bound of the next time something is due (a held row, a resubscribe).
     wake: Option<Nanos>,
     resub_backoff: (Duration, Duration),
+    /// How long a book may wait for its snapshot before it is asked for again.
+    snapshot_timeout: Duration,
+    /// When the outbox was last empty: a subscribe that waits in it is not yet asked.
+    outbox_free_since: Nanos,
 }
 
 fn channel(data: &RowData) -> usize {
@@ -63,7 +72,9 @@ impl Core {
         clock: SharedClock,
         stats: Arc<ConnStats>,
         resub_backoff: (Duration, Duration),
+        snapshot_timeout: Duration,
     ) -> Self {
+        let watch = !adapter.snapshots_only();
         let mut slots: Vec<Option<Slot>> = Vec::new();
         for (local, m) in connection.members.iter().enumerate() {
             let Some(instrument) = connection.instruments.get(m.id) else {
@@ -84,6 +95,8 @@ impl Core {
                 resub_due: None,
                 attempt: 0,
                 last_resub: 0,
+                expects_snapshot: watch && m.streams.has(Stream::Books),
+                waiting_since: None,
             });
         }
         let now = clock.now_ns();
@@ -99,6 +112,8 @@ impl Core {
             reconnect: None,
             wake: None,
             resub_backoff,
+            snapshot_timeout,
+            outbox_free_since: now,
         }
     }
 
@@ -108,15 +123,52 @@ impl Core {
 
     /// A new socket: books wait for their snapshot, nothing is queued, the watchdog starts.
     pub fn begin(&mut self) {
+        let now = self.now();
         for slot in self.slots.iter_mut().flatten() {
             slot.pipe.reset();
             slot.resub_due = None;
+            slot.waiting_since = slot.expects_snapshot.then_some(now);
         }
         self.outbox.clear();
+        self.outbox_free_since = now;
         self.live = false;
         self.reconnect = None;
-        self.last_data = self.now();
+        self.last_data = now;
         self.wake = None;
+    }
+
+    /// The transport took a message out of the outbox. Once it is empty the subscribes are with the venue and the
+    /// time a book may wait for its snapshot starts to run.
+    pub fn sent(&mut self) {
+        if self.outbox.is_empty() {
+            self.outbox_free_since = self.now();
+            if let Some(due) = self.snapshot_due() {
+                self.wake = Some(self.wake.map_or(due, |w| w.min(due)));
+            }
+        }
+    }
+
+    /// Whether this book asked the venue for a snapshot that has not come, and is not already scheduled again or
+    /// refused for good.
+    fn watching(&self, slot: &Slot) -> Option<Nanos> {
+        let since = slot.waiting_since?;
+        let refused = self.stats.symbols[slot.local].1.refused.load(Relaxed);
+        (slot.resub_due.is_none() && !refused && slot.pipe.book().state() == State::WaitingSnapshot)
+            .then_some(since)
+    }
+
+    /// When the first watched book runs out of time; `None` while the outbox still holds subscribes.
+    fn snapshot_due(&self) -> Option<Nanos> {
+        if !self.outbox.is_empty() {
+            return None;
+        }
+        let limit = i64::try_from(self.snapshot_timeout.as_nanos()).unwrap_or(i64::MAX);
+        self.slots
+            .iter()
+            .flatten()
+            .filter_map(|s| self.watching(s))
+            .map(|since| since.max(self.outbox_free_since).saturating_add(limit))
+            .min()
     }
 
     /// Time until something is due, if anything.
@@ -140,6 +192,7 @@ impl Core {
                 slot.last_resub = now;
                 slot.attempt = slot.attempt.saturating_add(1);
                 slot.pipe.reset();
+                slot.waiting_since = slot.expects_snapshot.then_some(now);
                 resub.push(i);
             }
             if slot.pipe.next_due(now).is_some_and(|due| due <= now)
@@ -162,6 +215,43 @@ impl Core {
             if let Some(slot) = self.slots[i].as_ref() {
                 let id = self.stats.symbols[slot.local].0;
                 venue.resubscribe(id, self);
+            }
+        }
+        self.ask_again_for_silent_books();
+    }
+
+    /// A book whose snapshot did not come in time is handled like an invalid one: counted in `book_errors`, asked
+    /// for again after the backoff. Not while a subscribe waits in the outbox, nor for a refused symbol.
+    fn ask_again_for_silent_books(&mut self) {
+        let now = self.now();
+        if let Some(due) = self.snapshot_due() {
+            if due <= now {
+                let late: Vec<usize> = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, s)| {
+                        let slot = s.as_ref()?;
+                        let since = self.watching(slot)?;
+                        let limit = i64::try_from(self.snapshot_timeout.as_nanos()).ok()?;
+                        (since.max(self.outbox_free_since).saturating_add(limit) <= now)
+                            .then_some(i)
+                    })
+                    .collect();
+                for i in late {
+                    log::warn!(
+                        "{} instrument #{}: no book snapshot for {:?}",
+                        self.stats.exchange,
+                        self.stats.symbols[self.slots[i].as_ref().map_or(0, |s| s.local)]
+                            .0
+                            .index(),
+                        self.snapshot_timeout
+                    );
+                    self.schedule(i);
+                }
+            }
+            if let Some(due) = self.snapshot_due() {
+                self.wake = Some(self.wake.map_or(due, |w| w.min(due)));
             }
         }
     }
@@ -190,6 +280,7 @@ impl Core {
             .min(max);
         let due = now.saturating_add(i64::try_from(delay.as_nanos()).unwrap_or(i64::MAX));
         slot.resub_due = Some(due);
+        slot.waiting_since = None;
         let local = slot.local;
         self.wake = Some(self.wake.map_or(due, |w| w.min(due)));
         self.stats.book_errors.fetch_add(1, Relaxed);
@@ -204,6 +295,9 @@ impl Core {
         self.stats.events[stream].fetch_add(1, Relaxed);
         if let Some(slot) = self.slots.get(id.index()).and_then(Option::as_ref) {
             let s = &self.stats.symbols[slot.local].1;
+            if s.refused.load(Relaxed) {
+                s.refused.store(false, Relaxed); // data flows: the refusal was transient
+            }
             s.events.fetch_add(1, Relaxed);
             s.last_event_ns.store(stamp.receipt, Relaxed);
         }
@@ -328,6 +422,7 @@ impl Ctx for Core {
     fn subscribed(&mut self, instrument: InstrumentId, stream: Stream) {
         if let Some(s) = self.stats.symbol(instrument) {
             s.subscribed.fetch_or(1 << stream as u8, Relaxed);
+            s.refused.store(false, Relaxed);
         }
     }
 
