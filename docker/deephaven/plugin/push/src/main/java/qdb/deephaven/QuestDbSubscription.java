@@ -148,6 +148,15 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
                 // re-create the table (QuestDb.blink / ring / appendOnly again) after fixing the source
                 lastProblem = message;
                 closed = true;
+                // the table and everything derived from it fail in Deephaven: without this they would only stop
+                // ticking, and stale rows look like live ones
+                StreamConsumer c;
+                synchronized (QuestDbSubscription.this) {
+                    c = consumer;
+                }
+                if (c != null) {
+                    c.acceptFailure(new IllegalStateException("questdb table " + table + ": " + message));
+                }
             }
 
             @Override

@@ -3,6 +3,7 @@ package qdb.deephaven.tds;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatch;
 import io.questdb.client.cutlass.qwp.client.QwpColumnBatchHandler;
 import io.questdb.client.cutlass.qwp.client.QwpQueryClient;
+import io.questdb.client.cutlass.qwp.client.QwpServerInfo;
 import qdb.deephaven.common.QdbToken;
 
 import java.io.IOException;
@@ -72,10 +73,20 @@ final class QdbClients {
 
     private static void runOn(QwpQueryClient c, String sql, Consumer<QwpColumnBatch> sink) throws IOException {
         final String[] err = new String[1];
+        final boolean[] delivered = new boolean[1], repeated = new boolean[1];
         c.execute(sql, new QwpColumnBatchHandler() {
             @Override
             public void onBatch(QwpColumnBatch b) {
-                sink.accept(b);
+                if (!repeated[0]) {
+                    delivered[0] = true;
+                    sink.accept(b);
+                }
+            }
+
+            /** The client lost the connection and runs the query again: fine unless the sink already has rows of it. */
+            @Override
+            public void onFailoverReset(QwpServerInfo server) {
+                repeated[0] |= delivered[0];
             }
 
             @Override
@@ -87,6 +98,9 @@ final class QdbClients {
                 err[0] = message;
             }
         });
+        if (repeated[0]) {
+            throw new IOException("QuestDB: connection lost in the middle of a result [" + sql + "]");
+        }
         if (err[0] != null) {
             throw new IOException("QuestDB: " + err[0] + " [" + sql + "]");
         }

@@ -223,6 +223,9 @@ public final class PushStream implements AutoCloseable {
         while (!closed) {
             try (QwpQueryClient c = QwpQueryClient.newPlainText(host, port)) {
                 client = c;
+                // the client would reconnect by itself and send the original query again: its snapshot would arrive
+                // a second time, unknown to the resume filter. Reconnecting is this loop's job.
+                c.withFailover(false);
                 String token = QdbToken.get();
                 if (token != null) {
                     c.withBearerToken(token);
@@ -340,7 +343,11 @@ public final class PushStream implements AutoCloseable {
                 log.error().append("questdb subscription to ").append(name).append(" cannot resume after ")
                         .append(n).append(" attempts (last: ").append(lastProblem).append("); still retrying").endl();
             }
-            sleepQuietly(FailureTracker.backoffMillis(n));
+            // a restart does not wait: the server just answered, and rows committed meanwhile may be missed as well
+            // (it cannot loop: a restart that overflows again is fatal)
+            if (!restartInitial) {
+                sleepQuietly(FailureTracker.backoffMillis(n));
+            }
             lastActivityNanos = System.nanoTime();
             if (restartInitial) {
                 restartInitial = false;
