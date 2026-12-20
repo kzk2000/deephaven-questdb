@@ -25,7 +25,6 @@ webpki-roots = "1.0.12"
 env_logger = { version = "0.11.13", default-features = false, features = ["humantime"] }
 
 [dev-dependencies]
-serde_json = { version = "1", features = ["arbitrary_precision"] }
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 [[bench]]

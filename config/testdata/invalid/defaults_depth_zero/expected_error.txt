@@ -1,0 +1,1 @@
+feeds.yaml: defaults.books.depth: must be >= 1, got 0
