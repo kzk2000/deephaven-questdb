@@ -11,7 +11,7 @@ The measurements behind the settings are in [performance.md](performance.md).
   ingest 3. `mem_limit: 16g` + `memswap_limit: 16g` (no swap) on deephaven, `mem_limit: 1g` on the ingest; deephaven
   runs `-Xmx12g -XX:MaxDirectMemorySize=2g`, leaving ~2 GB for metaspace, stacks and CPython. No memory limit on
   questdb: it needs the page cache for mmap'd files. The ingest has `stop_grace_period: 30s`: it drains its queue
-  and waits for QuestDB's last acknowledgements on stop, bounded at 20 s (20.4 s measured with QuestDB down).
+  and waits for QuestDB's last acknowledgements on stop, bounded at 27 s for the whole stop (the writer at most 20 s).
 - **Log rotation**: `json-file`, 3 x 50 MB through the YAML anchor `x-service-defaults` (also in
   `docker-compose.tenants.yml` / `.cold.yml`; the portal's per-user and app containers get the same `LogConfig`).
 - **Deephaven JVM options** (`START_OPTS`): `-DUpdateGraph.minimumCycleDurationToLogMillis=1000`,
