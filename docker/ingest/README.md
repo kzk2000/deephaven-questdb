@@ -48,7 +48,7 @@ Nothing outside `venues/` and the exchange files names an exchange (`tests/no_ex
 |---|---|
 | `ingest run` (the container default) | start: schema, writer, feeds; stop on SIGTERM |
 | `ingest check-config [dir]` | offline validation of the config folder and the resulting plan (connections, channels, symbols, venue names). `--online` also subscribes briefly and says per channel and symbol whether data or a refusal came back; a subscription that is accepted but delivers nothing shows as "subscribed, no data yet". Exit code 1 on any error. `make check-config [ARGS=--online]` runs it in the built image |
-| `ingest healthcheck` | the image's Docker healthcheck (every 30 s, 120 s start period): reads `INGEST_HEALTH_FILE`, which a health thread rewrites every 5 s, and exits 0 when it is fresh (30 s) and says `ok`: the service loop is alive and the writer is not stuck. A QuestDB outage alone does not make the container unhealthy for good |
+| `ingest healthcheck` | the image's Docker healthcheck (every 30 s, 120 s start period): reads `INGEST_HEALTH_FILE`, which a health thread rewrites every 5 s from the writer's own counters (never behind the stats thread's lock), and exits 0 when it is fresh (30 s) and says `ok`: the service loop is alive and the writer is not stuck. While the service waits for QuestDB at start (schema, writer) the file says `ok <time> starting`, so a slow QuestDB start is not unhealthy; after 10 minutes without a writer it says `bad`. A QuestDB outage alone does not make the container unhealthy for good |
 
 `check-config` prints, per exchange, its endpoints, silence time and symbols with their venue names and channels; the
 source is `src/config/report.rs`.
@@ -75,9 +75,11 @@ While it runs, the service also refreshes the materialized views (`schema/refres
 A crash (panic) in the code of one connection restarts that connection only; on any other thread it ends the process,
 and the container's restart policy starts it again.
 
-Stop: SIGTERM; the feeds stop, the writer publishes what is queued and waits for QuestDB's last acknowledgements
-(5 s); the whole stop is bounded at 20 s (measured: 1.6 s with QuestDB up, 20.4 s with QuestDB down, exit code 0 in both;
-rows already published stay in the spool), inside the container's `stop_grace_period: 30s`.
+Stop: SIGTERM; the feeds stop (at most 8 s), the writer publishes what is queued and waits for QuestDB's last
+acknowledgements (5 s). The whole stop is bounded at 27 s, inside the container's `stop_grace_period: 30s`: the writer
+gets what is left of the 27 s (at most 20 s); the stats, view and health threads are not waited for, since one may sit in
+an HTTP request to a QuestDB that does not answer. Rows already published stay in the spool. A SIGTERM during the start
+takes the same way once the writer exists; before that nothing was taken yet and the process ends at once.
 
 ## Timestamps
 
@@ -127,7 +129,14 @@ Rows reach QuestDB exactly once for every row that reached the spool or QuestDB.
 - **A full spool disk** recovers by itself once QuestDB answers: the writer keeps 16 MiB in reserve next to the spool
   (`reserve.bin`), gives it up to send the old frames first, and takes new rows when the reserve is back. If something
   else fills the disk, free space there. While rows only wait in memory for over a minute the container is `unhealthy`.
-- **A dead connection** with frames outstanding and no acknowledgement for 30 s is replaced.
+- **A connection without acknowledgements.** With frames outstanding and no acknowledgement for 30 s the writer asks
+  QuestDB a trivial HTTP question (`SELECT 1`, 1 s timeout, at most once every 5 s). If QuestDB answers, the connection
+  is dead and the sender is replaced. If it does not, QuestDB is hung (paused, a long stall): the sender stays, so that
+  every row still goes to the spool, the state is `reconnecting` and one warning is logged per episode. When
+  acknowledgements resume the state returns to `live`; if QuestDB answers again but this connection stays silent, the
+  sender is replaced then. A terminal rejection keeps the state `rejected` through the sender replacements until a
+  frame is acknowledged again (the backoff also restarts only then), so the container turns `unhealthy` after 5
+  minutes of rejection; a QuestDB outage alone never does.
 - Measured with `tests/integration.py` against a disposable QuestDB (`kill -9` of the writer, QuestDB stopped and
   killed, terminal rejection and recovery): every stored id 1..M, no hole, no duplicate, stamps strictly rising
   ([WRITER.md](WRITER.md)).
@@ -150,14 +159,22 @@ The files are in the subdirectory `ingest` (the sender id); a clean stop with Qu
 - Binance USD-M needs two routes (`/public` for the depth stream, `/market` for aggTrade): the wrong route accepts
   the subscription and stays silent.
 - Coinbase keeps sending book updates and heartbeats during maintenance without matches: no trades is not a dead feed.
-- A symbol the venue refuses or no longer lists disables only that symbol: it is logged, shows in `ingest_stats`
+- A symbol the venue no longer lists is disabled alone (a refused one is only flagged, see below): it is logged, shows in `ingest_stats`
   (`state`, `detail`) and in `ingest check-config --online`. The instrument list (OKX contract sizes) is fetched at
-  start, 5 tries over about 15 s. When it cannot be fetched, every symbol that needs it is disabled and the service
+  start, 2 tries with a 5 s timeout (at most about 11 s; it runs before any connection starts, so one slow venue holds
+  the others back by that much). When it cannot be fetched, every symbol that needs it is disabled and the service
   starts without them; `detail` says that the list could not be fetched and is being retried. A background thread asks
   again (15 s, doubling to 5 min). When a list arrives that has a usable size for at least one of those symbols, the
   service stops gracefully like on SIGTERM with exit code 4 and the container's `restart: unless-stopped` starts it
   with the symbols enabled. A failed request, or a list without those symbols, never stops it, so there is no restart
-  loop. Other disabled symbols (refused or not in the list) stay disabled until a restart.
+  loop. Other disabled symbols (not in the list) stay disabled until a restart. A symbol the venue refuses on a
+  subscribe is flagged `refused` in `detail`: it is not asked for again on that socket, the flag clears when data for it
+  arrives or a later subscribe is confirmed, and the next connection subscribes it again.
+- **A book that gets no snapshot** (the first subscribe, a resubscribe or a reconnect) within 15 s of its subscribe
+  leaving the paced outbox is asked for again with the resubscribe backoff and counted in `book_errors`. This does not
+  apply to venues whose book channel only sends snapshots (Binance, Hyperliquid, Bitstamp), to a symbol flagged
+  `refused`, or to an instrument without a book stream. Every adapter sends unsubscribe then subscribe, in order, so a
+  venue that still holds the subscription drops it and answers with a fresh snapshot.
 
 ## `ingest_stats`
 
@@ -209,7 +226,7 @@ is in [CLAUDE.md](../../CLAUDE.md#schema); per-table notes: [orderbooks](../../d
 |---|---|---|
 | The container restarts at once | `make logs-ingest` | the config does not validate (all errors are listed: `make check-config`); a retired variable is set; a table has a `timestamp` that is not `TIMESTAMP_NS` (the process exits with code 3 at once and does not retry: drop that table and its views, or `make build_with_drop`) |
 | Starts, then waits | logs: schema / spool / WAL steps | QuestDB not reachable; frames from the spool still being confirmed (bounded 60 s) |
-| `docker compose ps` says unhealthy | `ingest healthcheck`, logs | writer rejected or service loop dead; a QuestDB outage alone should not |
+| `docker compose ps` says unhealthy | `ingest healthcheck`, logs | writer rejected for over 5 minutes, rows waiting in memory for over a minute, no writer 10 minutes after the start, or the service loop dead; a QuestDB outage alone should not |
 | One venue has no rows | `ingest_health`, `make check-config ARGS=--online` | `state` / `detail` of that worker and channel; the subscription accepted but silent (Binance wrong route); a refused symbol |
 | `discarded` grows | `ingest_stats` channel `writer` | QuestDB down or rejecting for longer than the queue holds, or the spool is full |
 | `rejections` > 0 | logs of the writer | schema mismatch of a table; fix the table, the spool replays the frames |

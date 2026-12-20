@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
 
 /// What one exchange row of one channel is made of.
 pub struct Feed {
@@ -119,21 +120,28 @@ impl Reporter {
         self.last = Some(now);
         let snap = self.metrics.snapshot();
         let mut out = Vec::new();
+        // delay and lag samples of an exchange come from every distinct connection of it (Binance has trades on one
+        // and books on another), each read and emptied once
         let mut by_exchange: HashMap<&str, (Vec<f64>, Vec<f64>)> = HashMap::new();
+        let mut taken: Vec<*const ConnStats> = Vec::new();
         for feed in &self.feeds {
             let entry = by_exchange.entry(feed.exchange.as_str()).or_default();
-            if entry.0.is_empty() && entry.1.is_empty() {
-                for c in &feed.connections {
-                    if let Ok(mut r) = c.delay_ms.lock() {
-                        entry.0.extend(r.take_values());
-                    }
-                    if let Ok(mut r) = c.lag_ms.lock() {
-                        entry.1.extend(r.take_values());
-                    }
+            for c in &feed.connections {
+                if taken.contains(&Arc::as_ptr(c)) {
+                    continue;
                 }
-                entry.0.sort_by(f64::total_cmp);
-                entry.1.sort_by(f64::total_cmp);
+                taken.push(Arc::as_ptr(c));
+                if let Ok(mut r) = c.delay_ms.lock() {
+                    entry.0.extend(r.take_values());
+                }
+                if let Ok(mut r) = c.lag_ms.lock() {
+                    entry.1.extend(r.take_values());
+                }
             }
+        }
+        for (delays, lags) in by_exchange.values_mut() {
+            delays.sort_by(f64::total_cmp);
+            lags.sort_by(f64::total_cmp);
         }
         for feed in &self.feeds {
             let Some((row_ix, event_ix)) = counters_of(feed.channel) else {
@@ -206,11 +214,6 @@ impl Reporter {
         let rows = self.rows(now);
         write(sql, now, &rows)
     }
-
-    /// What the health file says; see [`WriterHealth`].
-    pub fn health(&self, watch: &mut WriterHealth, now: Nanos) -> String {
-        watch.judge(&self.metrics.snapshot(), now)
-    }
 }
 
 /// Judges the writer over time. A QuestDB outage alone is `ok`: the rows go to the spool. Not `ok`: rejected for good
@@ -223,7 +226,25 @@ pub struct WriterHealth {
     stuck_since: Option<(Nanos, u64)>,
 }
 
+/// How long the health file says `ok ... starting` while the service waits for QuestDB (schema, writer): a slow start
+/// is not a failure, a QuestDB that does not come in ten minutes is. The image's `start-period` is shorter, which only
+/// means failures in its first 120 s are not counted.
+pub const START_LIMIT: Duration = Duration::from_secs(600);
+
 impl WriterHealth {
+    /// The health file text: `starting` until the writer exists, then the verdict of its counters. Reads the writer's
+    /// metrics only, never the reporter.
+    pub fn beat(&mut self, metrics: Option<&Metrics>, since_start: Duration, now: Nanos) -> String {
+        match metrics {
+            Some(m) => self.judge(&m.snapshot(), now),
+            None if since_start > START_LIMIT => format!(
+                "bad not started after {} minutes: waiting for QuestDB",
+                START_LIMIT.as_secs() / 60
+            ),
+            None => format!("ok {now} starting"),
+        }
+    }
+
     fn judge(&mut self, snap: &crate::writer::Snapshot, now: Nanos) -> String {
         const SECOND: Nanos = 1_000_000_000;
         if snap.state == WriterState::Rejected {
@@ -261,7 +282,9 @@ pub fn check_health_file(path: &Path, now: Nanos, max_age_s: i64) -> Result<(), 
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut words = text.trim().splitn(2, ' ');
     match (words.next(), words.next()) {
-        (Some("ok"), Some(ts)) => {
+        (Some("ok"), Some(rest)) => {
+            // `ok <ns>` or `ok <ns> starting`
+            let ts = rest.split_whitespace().next().unwrap_or("");
             let at: i64 = ts
                 .parse()
                 .map_err(|_| format!("unreadable health file: {text:?}"))?;
@@ -301,6 +324,80 @@ mod tests {
         assert!(w.judge(&snap(500, 7), 60 * S).starts_with("ok"));
         assert!(w.judge(&snap(900, 7), 65 * S).starts_with("bad 900 rows"));
         assert!(w.judge(&snap(2, 950), 70 * S).starts_with("ok"));
+    }
+
+    #[test]
+    fn a_held_reporter_lock_does_not_turn_a_stuck_writer_into_ok() {
+        const S: Nanos = 1_000_000_000;
+        let metrics = Arc::new(Metrics::default());
+        let reporter = std::sync::Mutex::new(Reporter::new(
+            vec![],
+            vec![],
+            Arc::clone(&metrics),
+            instruments(&[]).0,
+        ));
+        // the stats thread sits in a 30 s HTTP request with the reporter in its hands, again and again
+        let _held = reporter.lock().expect("lock");
+        metrics.set_state(WriterState::Reconnecting);
+        metrics.set_pending(900);
+        let mut watch = WriterHealth::default();
+        let up = Duration::from_secs(1);
+        assert!(watch.beat(Some(&metrics), up, 0).starts_with("ok"));
+        assert!(
+            watch
+                .beat(Some(&metrics), up, 65 * S)
+                .starts_with("bad 900 rows"),
+            "judged from the writer's own counters"
+        );
+    }
+
+    #[test]
+    fn while_the_service_waits_for_questdb_the_file_says_so_until_the_limit() {
+        let mut watch = WriterHealth::default();
+        let early = watch.beat(None, Duration::from_secs(300), 5);
+        assert_eq!(early, "ok 5 starting");
+        let late = watch.beat(None, START_LIMIT + Duration::from_secs(1), 5);
+        assert!(
+            late.starts_with("bad not started after 10 minutes"),
+            "{late}"
+        );
+        let path = std::env::temp_dir().join(format!("ingest-start-{}", std::process::id()));
+        std::fs::write(&path, &early).expect("write");
+        assert!(check_health_file(&path, 6_000_000_000, 30).is_ok());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn delay_and_lag_come_from_every_connection_of_an_exchange() {
+        let (all, ids) = instruments(&["A-USD"]);
+        let mk = |endpoint: &str, streams: Streams| {
+            Arc::new(ConnStats::new("EXA", endpoint, streams, &ids))
+        };
+        let market = mk("market", Streams::of(&[Stream::Trades]));
+        let public = mk("public", Streams::of(&[Stream::Books]));
+        public.lag(7.0);
+        market.lag(1.0);
+        let feeds = vec![
+            Feed {
+                exchange: "EXA".into(),
+                channel: "trades",
+                symbols: 1,
+                connections: vec![Arc::clone(&market)],
+            },
+            Feed {
+                exchange: "EXA".into(),
+                channel: "books",
+                symbols: 1,
+                connections: vec![Arc::clone(&public)],
+            },
+        ];
+        let mut r = Reporter::new(feeds, vec![], Arc::new(Metrics::default()), all);
+        let rows = r.rows(1);
+        // the `public` connection's lag reaches the exchange's rows although trades flow on `market`
+        assert_eq!(rows[0].loop_lag_max_ms, Some(7.0));
+        assert_eq!(rows[1].loop_lag_max_ms, Some(7.0));
+        // and was emptied: the next period has none
+        assert_eq!(r.rows(2)[1].loop_lag_max_ms, None);
     }
 
     #[test]

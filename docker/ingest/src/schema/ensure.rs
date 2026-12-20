@@ -247,7 +247,7 @@ impl Ctx<'_> {
         let rows =
             self.query("SELECT view_name FROM materialized_views() WHERE view_status = 'invalid'")?;
         for r in rows.iter() {
-            self.run(&format!("REFRESH MATERIALIZED VIEW {} FULL", text(&r[0])))?;
+            self.run(&super::refresh::full_refresh_sql(text(&r[0])))?;
         }
         Ok(())
     }
