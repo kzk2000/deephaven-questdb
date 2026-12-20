@@ -117,7 +117,8 @@ problem.
 - **`ingest_stats`**: growth of rejections / discarded / resent per worker and channel (cumulative counters; the
   growth over `counter_window_min`, 5) and mean loop-lag p99 > 50 ms. `resent` is queried only if the column exists
   and an ingest restart counts as +N for the first 5 min.
-- WAL lag > 1000 txns, suspended tables, materialized view status not valid.
+- WAL lag > 1000 txns, suspended tables, materialized view status not valid, or its newest bucket older than 60 s (`orderbooks_1s`), 90 s
+  (`perps_trades_10s`), 180 s (`perps_liquidity_1m`): `--set view_age.<view>=N`.
 - **Write amplification** on trades / orderbooks / bbo / perps_liquidity / orderbooks_1s / perps_trades_10s:
   p90 > 10 always, p99 > 10 only from `write_amp_min_samples` = 500 commits (the histogram restarts with QuestDB
   and a few samples make p99 the single worst merge); per table `--set write_amp_p99.<table>=N`.

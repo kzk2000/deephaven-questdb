@@ -118,6 +118,25 @@ def test_wal_views_write_amp():
     assert any("write amp: orderbooks" in x for x in p)
 
 
+def test_a_view_that_stopped_refreshing_is_reported_although_valid():
+    def view(age, name="orderbooks_1s"):
+        last = None if age is None else NOW - age
+        return snap(views=[{"name": name, "status": "valid", "reason": None, "last": last}])
+
+    ages = {**AGES, ("orderbooks", "COINBASE"): 600}
+    s = view(10)
+    s["latest"]["orderbooks"] = {"COINBASE": NOW - 1}
+    assert hc.evaluate(s, cfg(), ages) == []
+    s["views"][0]["last"] = NOW - 300
+    assert any("orderbooks_1s newest bucket 300s old" in x for x in hc.evaluate(s, cfg(), ages))
+    # orderbooks switched off: nothing to refresh from
+    assert hc.evaluate(view(300), cfg(), AGES) == []
+    assert hc.evaluate(view(120, "perps_liquidity_1m"), cfg(), AGES) == []
+    assert any("has no rows" in x for x in hc.evaluate(view(None, "perps_trades_10s"), cfg(), AGES))
+    tight = hc.build_config({"view_age.perps_liquidity_1m": "60"})
+    assert len(hc.evaluate(view(120, "perps_liquidity_1m"), tight, AGES)) == 1
+
+
 def test_write_amp_p99_needs_samples():
     def tab(n, p90=1.0):
         return [
