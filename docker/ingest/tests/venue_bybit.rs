@@ -17,6 +17,9 @@ use ingest::venues::testkit::{Recorded, Replay, spot_connection};
 use ingest::venues::{Adapter, Connection, Stream, Streams};
 use serde_json::Value;
 
+mod common;
+use common::conn_frames;
+
 fn connection(symbols: &[(&str, &str)], liquidity: bool) -> Connection {
     let mut c = spot_connection(
         "BYBIT",
@@ -51,49 +54,19 @@ fn inverse() -> Connection {
 type Frames = Vec<(i64, i64, String)>; // recv_ns, conn, text
 
 fn read(path: &str) -> Frames {
-    std::fs::read_to_string(path)
-        .unwrap()
-        .lines()
-        .map(|line| {
-            let v: Value = serde_json::from_str(line).unwrap();
-            (
-                v["recv_ns"].as_i64().unwrap(),
-                v["conn"].as_i64().unwrap(),
-                v["text"]
-                    .as_str()
-                    .unwrap()
-                    .replace(r#""req_id":"unsub1""#, r#""req_id":"u2""#)
-                    .replace(r#""req_id":"sub1""#, r#""req_id":"s1""#)
-                    .replace(r#""req_id":"sub2""#, r#""req_id":"s3""#),
-            )
-        })
-        .filter(|(_, _, t)| !t.contains(r#""topic":"tickers"#))
-        .collect()
+    common::read_conn_frames(
+        path,
+        |t| {
+            t.replace(r#""req_id":"unsub1""#, r#""req_id":"u2""#)
+                .replace(r#""req_id":"sub1""#, r#""req_id":"s1""#)
+                .replace(r#""req_id":"sub2""#, r#""req_id":"s3""#)
+        },
+        |t| t.contains(r#""topic":"tickers"#),
+    )
 }
 
 fn recordings() -> Vec<(&'static str, Frames)> {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let mut all = vec![(
-        "excerpt",
-        read(&format!("{dir}/tests/fixtures/bybit/venue.jsonl")),
-    )];
-    match std::env::var("INGEST_FIXTURES") {
-        Ok(d) if std::path::Path::new(&format!("{d}/bybit/frames.jsonl")).exists() => {
-            all.push(("full", read(&format!("{d}/bybit/frames.jsonl"))));
-        }
-        _ => eprintln!(
-            "INGEST_FIXTURES not set or without bybit/frames.jsonl: full recording skipped"
-        ),
-    }
-    all
-}
-
-fn conn_frames(frames: &Frames, conn: i64) -> Vec<(i64, &str)> {
-    frames
-        .iter()
-        .filter(|(_, c, _)| *c == conn)
-        .map(|(r, _, t)| (*r, t.as_str()))
-        .collect()
+    common::recordings("bybit", "bybit", read)
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -832,10 +805,9 @@ fn malformed_truncated_and_unparsable_frames_do_not_panic() {
 /// `DUMP_TRADES=<file>` writes every trade of the recording as a JSON line for the comparison with QuestDB.
 #[test]
 fn dump_trades_for_the_stored_row_comparison() {
-    let Ok(path) = std::env::var("DUMP_TRADES") else {
+    let Some((path, dir)) = common::dump_trades_target() else {
         return;
     };
-    let dir = std::env::var("INGEST_FIXTURES").unwrap();
     let frames = read(&format!("{dir}/bybit/frames.jsonl"));
     let mut out = String::new();
     for (conn, c, symbol, inverse) in [
@@ -847,34 +819,7 @@ fn dump_trades_for_the_stored_row_comparison() {
             replay.text(text, recv);
         }
         let spec = ingest::derive::convert::SizeSpec::new(inverse, 1.0);
-        let mut ids = ingest::derive::convert::TradeIds::default();
-        for e in &replay.rec.events {
-            if let Recorded::Trade {
-                instrument,
-                stamp,
-                price,
-                size,
-                side,
-                trade_id,
-            } = e
-            {
-                let ev = ingest::events::TradeEvent {
-                    instrument: *instrument,
-                    stamp: *stamp,
-                    price: *price,
-                    size: *size,
-                    side: *side,
-                    trade_id: trade_id.as_deref(),
-                };
-                let t = ids.trade(&spec, &ev);
-                out += &format!(
-                    "{}\n",
-                    serde_json::json!({"symbol": symbol, "id": t.trade_id.as_str(), "price": t.price, "size": t.size,
-                        "side": format!("{:?}", t.side), "size_native": t.size_native, "notional_usd": t.notional_usd,
-                        "exchange_ns": stamp.exchange, "receipt_ns": stamp.receipt})
-                );
-            }
-        }
+        out += &common::trade_dump_lines(&replay.rec.events, |_| spec, |_| symbol.into());
     }
     std::fs::write(path, out).unwrap();
 }

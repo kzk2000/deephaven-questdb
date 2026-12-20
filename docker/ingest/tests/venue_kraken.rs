@@ -14,6 +14,8 @@ use ingest::venues::kraken::{KRAKEN, subscribed_depth};
 use ingest::venues::testkit::{Recorded, Replay, spot_connection};
 use ingest::venues::{Adapter, Connection, Stream, Streams};
 use serde_json::Value;
+
+mod common;
 use std::collections::HashMap;
 
 const SYMBOLS: [(&str, &str); 2] = [("BTC-USD", "BTC/USD"), ("ETH-USD", "ETH/USD")];
@@ -54,20 +56,7 @@ fn read(path: &str) -> Vec<Option<(i64, String)>> {
 type Frames = Vec<Option<(i64, String)>>;
 
 fn recordings() -> Vec<(&'static str, Frames)> {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let mut all = vec![(
-        "excerpt",
-        read(&format!("{dir}/tests/fixtures/kraken/venue.jsonl")),
-    )];
-    match std::env::var("INGEST_FIXTURES") {
-        Ok(d) if std::path::Path::new(&format!("{d}/kraken/frames.jsonl")).exists() => {
-            all.push(("full", read(&format!("{d}/kraken/frames.jsonl"))));
-        }
-        _ => eprintln!(
-            "INGEST_FIXTURES not set or without kraken/frames.jsonl: full recording skipped"
-        ),
-    }
-    all
+    common::recordings("kraken", "kraken", read)
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -534,49 +523,26 @@ fn malformed_truncated_and_unparsable_frames_do_not_panic() {
 /// `DUMP_TRADES=<file>` writes every trade of the recording as a JSON line for the comparison with QuestDB.
 #[test]
 fn dump_trades_for_the_stored_row_comparison() {
-    let Ok(path) = std::env::var("DUMP_TRADES") else {
+    let Some((path, dir)) = common::dump_trades_target() else {
         return;
     };
-    let dir = std::env::var("INGEST_FIXTURES").unwrap();
     let frames = read(&format!("{dir}/kraken/frames.jsonl"));
     let c = connection(10);
     let mut replay = Replay::open(&KRAKEN, &c).unwrap();
-    let mut out = String::new();
-    let mut ids = ingest::derive::convert::TradeIds::default();
     for (recv, text) in frames.iter().flatten() {
         replay.text(text, *recv);
     }
-    for e in &replay.rec.events {
-        if let Recorded::Trade {
-            instrument,
-            stamp,
-            price,
-            size,
-            side,
-            trade_id,
-        } = e
-        {
-            let ev = ingest::events::TradeEvent {
-                instrument: *instrument,
-                stamp: *stamp,
-                price: *price,
-                size: *size,
-                side: *side,
-                trade_id: trade_id.as_deref(),
-            };
-            let t = ids.trade(&ingest::derive::convert::SizeSpec::BASE, &ev);
-            let symbol = if *instrument == c.members[0].id {
+    let out = common::trade_dump_lines(
+        &replay.rec.events,
+        |_| ingest::derive::convert::SizeSpec::BASE,
+        |i| {
+            if i == c.members[0].id {
                 "BTC-USD"
             } else {
                 "ETH-USD"
-            };
-            out += &format!(
-                "{}\n",
-                serde_json::json!({"symbol": symbol, "id": t.trade_id.as_str(), "price": t.price, "size": t.size,
-                    "side": format!("{:?}", t.side), "size_native": t.size_native, "notional_usd": t.notional_usd,
-                    "exchange_ns": stamp.exchange, "receipt_ns": stamp.receipt})
-            );
-        }
-    }
+            }
+            .into()
+        },
+    );
     std::fs::write(path, out).unwrap();
 }

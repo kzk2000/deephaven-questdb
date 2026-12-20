@@ -133,13 +133,3 @@ impl<'de> Deserialize<'de> for Triple<'de> {
         d.deserialize_seq(V)
     }
 }
-
-/// A number in the frame as `f64` (the same value as `str::parse`), `None` if it is not a number.
-pub fn number(raw: &RawValue) -> Option<f64> {
-    Decimal::parse(raw.get()).ok().map(Decimal::to_f64)
-}
-
-/// Milliseconds since the epoch to nanoseconds.
-pub fn millis_ns(ms: Option<i64>) -> Option<i64> {
-    ms?.checked_mul(1_000_000)
-}

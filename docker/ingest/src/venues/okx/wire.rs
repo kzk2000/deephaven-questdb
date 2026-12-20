@@ -129,12 +129,7 @@ impl<'de> Deserialize<'de> for Pair<'de> {
     }
 }
 
-/// A number in the frame as `f64` (the same value as `str::parse`), `None` if it is not a number.
-pub fn number(text: &str) -> Option<f64> {
-    Decimal::parse(text).ok().map(Decimal::to_f64)
-}
-
 /// Milliseconds since the epoch as text to nanoseconds.
 pub fn millis_ns(text: Option<&str>) -> Option<i64> {
-    text?.parse::<i64>().ok()?.checked_mul(1_000_000)
+    text?.parse().ok().and_then(crate::venues::common::millis)
 }

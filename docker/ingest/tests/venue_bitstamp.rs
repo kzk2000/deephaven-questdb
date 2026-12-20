@@ -12,6 +12,8 @@ use ingest::venues::testkit::{Recorded, Replay, spot_connection};
 use ingest::venues::{Adapter, Connection, Stream, Streams};
 use serde_json::Value;
 
+mod common;
+
 fn connection() -> Connection {
     spot_connection(
         "BITSTAMP",
@@ -22,37 +24,13 @@ fn connection() -> Connection {
 
 type Frames = Vec<(i64, String)>;
 
+// the recorder also subscribed to diff_order_book_, which the adapter does not use
 fn read(path: &str) -> Frames {
-    std::fs::read_to_string(path)
-        .unwrap()
-        .lines()
-        .map(|line| {
-            let v: Value = serde_json::from_str(line).unwrap();
-            (
-                v["recv_ns"].as_i64().unwrap(),
-                v["text"].as_str().unwrap().to_string(),
-            )
-        })
-        // the recorder also subscribed to diff_order_book_, which the adapter does not use
-        .filter(|(_, t)| !t.contains("diff_order_book"))
-        .collect()
+    common::read_frames(path, |t| t.contains("diff_order_book"))
 }
 
 fn recordings() -> Vec<(&'static str, Frames)> {
-    let dir = env!("CARGO_MANIFEST_DIR");
-    let mut all = vec![(
-        "excerpt",
-        read(&format!("{dir}/tests/fixtures/bitstamp/venue.jsonl")),
-    )];
-    match std::env::var("INGEST_FIXTURES") {
-        Ok(d) if std::path::Path::new(&format!("{d}/bitstamp/frames.jsonl")).exists() => {
-            all.push(("full", read(&format!("{d}/bitstamp/frames.jsonl"))));
-        }
-        _ => eprintln!(
-            "INGEST_FIXTURES not set or without bitstamp/frames.jsonl: full recording skipped"
-        ),
-    }
-    all
+    common::recordings("bitstamp", "bitstamp", read)
 }
 
 /// (trades, books, subscription answers) counted from the raw JSON, without the adapter.
@@ -331,43 +309,18 @@ fn malformed_truncated_and_unparsable_frames_do_not_panic() {
 /// `DUMP_TRADES=<file>` writes every trade of the recording as a JSON line for the comparison with QuestDB.
 #[test]
 fn dump_trades_for_the_stored_row_comparison() {
-    let Ok(path) = std::env::var("DUMP_TRADES") else {
+    let Some((path, dir)) = common::dump_trades_target() else {
         return;
     };
-    let dir = std::env::var("INGEST_FIXTURES").unwrap();
     let c = connection();
     let mut replay = Replay::open(&BITSTAMP, &c).unwrap();
     for (recv, text) in &read(&format!("{dir}/bitstamp/frames.jsonl")) {
         replay.text(text, *recv);
     }
-    let mut ids = ingest::derive::convert::TradeIds::default();
-    let mut out = String::new();
-    for e in &replay.rec.events {
-        if let Recorded::Trade {
-            instrument,
-            stamp,
-            price,
-            size,
-            side,
-            trade_id,
-        } = e
-        {
-            let ev = ingest::events::TradeEvent {
-                instrument: *instrument,
-                stamp: *stamp,
-                price: *price,
-                size: *size,
-                side: *side,
-                trade_id: trade_id.as_deref(),
-            };
-            let t = ids.trade(&ingest::derive::convert::SizeSpec::BASE, &ev);
-            out += &format!(
-                "{}\n",
-                serde_json::json!({"symbol": "BTC-USD", "id": t.trade_id.as_str(), "price": t.price, "size": t.size,
-                    "side": format!("{:?}", t.side), "size_native": t.size_native, "notional_usd": t.notional_usd,
-                    "exchange_ns": stamp.exchange, "receipt_ns": stamp.receipt})
-            );
-        }
-    }
+    let out = common::trade_dump_lines(
+        &replay.rec.events,
+        |_| ingest::derive::convert::SizeSpec::BASE,
+        |_| "BTC-USD".into(),
+    );
     std::fs::write(path, out).unwrap();
 }

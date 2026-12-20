@@ -16,10 +16,10 @@ use ingest::venues::deribit::DERIBIT;
 use ingest::venues::testkit::{Recorded, Replay};
 use ingest::venues::{Adapter, Connection, Limits, Member, Stream, Streams};
 use serde_json::Value;
+
+mod common;
 use std::sync::Arc;
 use std::time::Duration;
-
-const DIR: &str = env!("CARGO_MANIFEST_DIR");
 
 /// BTC-USD-PERP and ETH-USD-PERP (inverse, USD) and BTC-USDC-PERP (linear, base coin).
 fn connection() -> Connection {
@@ -78,34 +78,11 @@ type Frames = Vec<(i64, String)>;
 
 /// Notifications and heartbeats only: no answers (their ids are the recorder's) and no `ticker`.
 fn read(path: &str) -> Frames {
-    std::fs::read_to_string(path)
-        .unwrap()
-        .lines()
-        .map(|line| {
-            let v: Value = serde_json::from_str(line).unwrap();
-            (
-                v["recv_ns"].as_i64().unwrap(),
-                v["text"].as_str().unwrap().to_string(),
-            )
-        })
-        .filter(|(_, t)| !t.contains("\"channel\":\"ticker."))
-        .collect()
+    common::read_frames(path, |t| t.contains("\"channel\":\"ticker."))
 }
 
 fn recordings() -> Vec<(&'static str, Frames)> {
-    let mut all = vec![(
-        "excerpt",
-        read(&format!("{DIR}/tests/fixtures/deribit/venue.jsonl")),
-    )];
-    match std::env::var("INGEST_FIXTURES") {
-        Ok(d) if std::path::Path::new(&format!("{d}/deribit/frames.jsonl")).exists() => {
-            all.push(("full", read(&format!("{d}/deribit/frames.jsonl"))));
-        }
-        _ => eprintln!(
-            "INGEST_FIXTURES not set or without deribit/frames.jsonl: full recording skipped"
-        ),
-    }
-    all
+    common::recordings("deribit", "deribit", read)
 }
 
 /// The recorded answer of the unsubscribe of both books (the resubscribe at 90 s).
@@ -846,10 +823,9 @@ fn usdc_amounts_are_base_coin_and_inverse_amounts_are_usd() {
 /// `DUMP_TRADES=<file>` writes every trade of the recording as a JSON line for the comparison with QuestDB.
 #[test]
 fn dump_trades_for_the_stored_row_comparison() {
-    let Ok(path) = std::env::var("DUMP_TRADES") else {
+    let Some((path, dir)) = common::dump_trades_target() else {
         return;
     };
-    let dir = std::env::var("INGEST_FIXTURES").unwrap();
     let c = connection();
     let mut replay = Replay::open(&DERIBIT, &c).unwrap();
     for (recv, text) in read(&format!("{dir}/deribit/frames.jsonl"))
@@ -858,36 +834,10 @@ fn dump_trades_for_the_stored_row_comparison() {
     {
         replay.text(text, *recv);
     }
-    let mut ids = TradeIds::default();
-    let mut out = String::new();
-    for e in &replay.rec.events {
-        if let Recorded::Trade {
-            instrument,
-            stamp,
-            price,
-            size,
-            side,
-            trade_id,
-        } = e
-        {
-            let spec = SizeSpec::of(c.instruments.get(*instrument).unwrap());
-            let ev = ingest::events::TradeEvent {
-                instrument: *instrument,
-                stamp: *stamp,
-                price: *price,
-                size: *size,
-                side: *side,
-                trade_id: trade_id.as_deref(),
-            };
-            let t = ids.trade(&spec, &ev);
-            let symbol = &c.instruments.get(*instrument).unwrap().symbol;
-            out += &format!(
-                "{}\n",
-                serde_json::json!({"symbol": symbol, "id": t.trade_id.as_str(), "price": t.price, "size": t.size,
-                    "side": format!("{:?}", t.side), "size_native": t.size_native, "notional_usd": t.notional_usd,
-                    "exchange_ns": stamp.exchange, "receipt_ns": stamp.receipt})
-            );
-        }
-    }
+    let out = common::trade_dump_lines(
+        &replay.rec.events,
+        |i| SizeSpec::of(c.instruments.get(i).unwrap()),
+        |i| c.instruments.get(i).unwrap().symbol.to_string(),
+    );
     std::fs::write(path, out).unwrap();
 }

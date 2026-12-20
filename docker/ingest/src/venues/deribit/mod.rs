@@ -48,6 +48,7 @@
 
 mod wire;
 
+use super::common::{millis, number};
 use super::{Adapter, Connection, Ctx, Natives, Stream, Streams, Venue};
 use crate::book::rules::{Integrity, PrevEqualsLast};
 use crate::events::{BookDelta, BookSnapshot, Level, Marks, Stamp, TradeEvent};
@@ -56,7 +57,7 @@ use crate::rows::{Nanos, Side};
 use serde::Deserialize;
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use std::fmt;
-use wire::{Elem, Envelope, Levels, RawTrade, channels, each, millis_ns, number};
+use wire::{Elem, Envelope, Levels, RawTrade, channels, each};
 
 pub struct Deribit;
 
@@ -343,7 +344,7 @@ impl<'de> Elem<'de> for TradeElem<'_> {
                 return Ok(());
             }
         };
-        let (Some(price), Some(size)) = (number(t.price), number(t.amount)) else {
+        let (Some(price), Some(size)) = (number(t.price.get()), number(t.amount.get())) else {
             self.ctx
                 .malformed("deribit trade: price or amount is not a number");
             return Ok(());
@@ -351,7 +352,7 @@ impl<'de> Elem<'de> for TradeElem<'_> {
         self.ctx.trade(&TradeEvent {
             instrument: id,
             stamp: Stamp {
-                exchange: millis_ns(t.timestamp),
+                exchange: t.timestamp.and_then(millis),
                 receipt: self.receipt,
             },
             price,
@@ -435,7 +436,7 @@ impl<'de> Visitor<'de> for BookMap<'_, '_> {
             return Ok(());
         }
         let stamp = Stamp {
-            exchange: millis_ns(ts),
+            exchange: ts.and_then(millis),
             receipt: e.receipt,
         };
         let marks = Marks {
