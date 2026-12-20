@@ -235,16 +235,42 @@ A user (or Claude, `app_publish`) publishes a notebook as an always-on app; view
   on the first start (update redirect URIs by hand afterwards).
 - Pinned versions: `PYDEEPHAVEN_VERSION` in `docker/portal/Dockerfile`, the IDE patch in `docker/portal/ide-patch/`.
 
-## Environment variables of the portal (selection)
+## Environment variables of the portal
+
+The portal reads `PORTAL_*` from its container environment (`docker/portal/config.py` has every variable and its
+default). `docker-compose.tenants.yml` forwards the variables of the first table from the shell or `.env` (`setup.sh`
+writes the secrets); the second table lists variables that are read but not forwarded: they keep their default
+until you add an `environment:` line for them to the `portal` service.
+
+Set in `.env` (forwarded by `docker-compose.tenants.yml`):
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PORTAL_QUESTDB_HOST` | `questdb` | Host of QuestDB for the portal's own REST calls (`tools_questdb.py`, read-only SQL with the user's token) and the `QDB_HOST` it sets in every user and app container (the notebook libs read it through `qdb_auth.host()`, default `questdb`) |
-| `PORTAL_VERBOSE` | unset | When set (any value), the MCP endpoint (`mcp_http.py`) writes its per-request access log lines; quiet otherwise |
-| `PORTAL_PIDS_LIMIT` | 1024 | `PidsLimit` of user and app containers |
+| `PORTAL_DOMAIN`, `PORTAL_SCHEME`, `PORTAL_PROXY_PORT` | `dh.localhost`, `http`, `8000` | Public host name, scheme and port shown in URLs ([own domain and TLS](#your-own-domain-and-tls)) |
+| `PORTAL_TRAEFIK_ENTRYPOINT`, `PORTAL_TRAEFIK_CERTRESOLVER` | `web`, empty | Traefik entry point and certificate resolver (HTTPS) |
+| `PORTAL_SECRET`, `PORTAL_PROXY_SECRET` | from `setup.sh` | Signing secret of the portal; secret that Traefik adds so only the proxy can reach the portal |
+| `PORTAL_GROUP_PREFIX`, `PORTAL_GROUP_LIMITS` | `qdb-`, `admin=8g:2,quant=16g:4,research=8g:2` | Identity-provider group prefix; memory and CPUs per group (a user gets the largest of their groups) |
+| `PORTAL_DEFAULT_MEM`, `PORTAL_DEFAULT_CPUS` | `8g`, `2` | Limits of a user server without a group limit |
 | `PORTAL_SESSION_HOURS` | 12 | A server whose owner was not seen for this long stops |
+| `PORTAL_DH_OPTS` | empty | Extra JVM options of every user server |
+| `PORTAL_ANTHROPIC_API_KEY`, `PORTAL_CLAUDE_MODELS`, `PORTAL_CHAT_DAILY_TOKENS` | empty, three Claude models, `3000000` | Chat in the portal ([Claude](#claude-chat-in-the-portal-and-claude-desktop--claudeai--claude-code-over-mcp)) |
+| `PORTAL_MCP`, `PORTAL_MCP_URL`, `PORTAL_MCP_STALE_DAYS` | `true`, `mcp.<domain>`, `7` | MCP endpoint on or off, its public URL, days after which an MCP client must sign in again |
+| `PORTAL_APPS`, `PORTAL_APPS_GROUPS`, `PORTAL_APPS_PER_USER`, `PORTAL_APP_MEM`, `PORTAL_APP_CPUS`, `PORTAL_APPS_STALE_DAYS` | `true`, empty (everyone), `5`, `4g`, `1`, `30` | [Published apps](#published-apps-persistent-queries-for-community) |
 
-The other `PORTAL_*` variables are described where they are used (setup, apps, Claude, MCP); the full list with defaults is `docker/portal/config.py`.
+Read by the code, not forwarded by the compose file:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `PORTAL_SECURE_COOKIES` | `false` | `true` marks the portal's cookies `Secure`: set it for an HTTPS deployment |
+| `PORTAL_QUESTDB_HOST` | `questdb` | Host of QuestDB for the portal's own REST calls (`tools_questdb.py`, read-only SQL with the user's token) and the `QDB_HOST` it sets in every user and app container (the notebook libs read it through `qdb_auth.host()`) |
+| `PORTAL_PIDS_LIMIT` | 1024 | `PidsLimit` of user and app containers |
+| `PORTAL_TOKEN_TTL_SECONDS` | 3600 | Lifetime of the QuestDB token a user server gets (rewritten before it expires) |
+| `PORTAL_LOGOUT_URL` | oauth2-proxy sign-out, then the IdP's | Where sign-out goes; overrides the one built from `PORTAL_AUTH_URL` / `PORTAL_IDP_LOGOUT_URL` |
+| `PORTAL_ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | API endpoint of the chat (a gateway, for example) |
+| `PORTAL_PORT`, `PORTAL_MCP_PORT`, `PORTAL_BIND_IP` | `8080`, `8081`, `0.0.0.0` | Listen ports and address inside the container (Traefik routes to them) |
+| `DOCKER_SOCKET` | `/var/run/docker.sock` | Docker API socket the portal uses for user and app containers |
+| `PORTAL_VERBOSE` | unset | When set (any value), the MCP endpoint (`mcp_http.py`) writes its per-request access log lines |
+| `PORTAL_USERS_FILE`, `PORTAL_STATE_FILE`, `PORTAL_OAUTH_FILE`, `PORTAL_CHAT_DIR`, `PORTAL_ACL_FILE` | `/etc/portal/users.conf`, `/var/lib/portal/{state,oauth}.json`, `/var/lib/portal/chats`, `/etc/qdb-acl/acl.conf` | File locations inside the container; they match the compose volumes, so leave them |
 
 ## Hardening
 

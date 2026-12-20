@@ -1,7 +1,7 @@
 # Multi-stage build of the ingest service. Base images are pinned as tag@sha256 digest (the digest is what is
 # pulled; the tag is for humans). To bump: docker buildx imagetools inspect <tag>, update both. Rust >= 1.95.
 
-FROM rust:1.95-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS build
+FROM rust:1.95.0-bookworm@sha256:6258907abe69656e41cd992e0b705cdcfabcbbe3db374f92ed2d47121282d4a1 AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src

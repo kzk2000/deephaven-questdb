@@ -41,7 +41,7 @@ def push_table(
     symbols: only rows whose `symbol_column` (a SYMBOL column) is one of these; QuestDB filters
         before sending, so a few symbols out of thousands cost a few symbols' worth of traffic
     """
-    where = None  # built by the plugin (QuestDb.symbolFilter), which re-issues it on every resubscribe
+    where = None  # with symbols: built by the plugin's QuestDb.symbolFilter
     if symbols:
         vals = [symbols] if isinstance(symbols, str) else list(symbols)
         where = _QuestDb.symbolFilter(

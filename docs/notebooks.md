@@ -21,7 +21,7 @@ cannot read materialized views (views rewrite buckets).
 - `qdb.py`: static access over QWP only. `run_query(query)` returns a Deephaven table (Arrow via
   `qdb_qwp.QwpReader`: nanosecond timestamps, nested arrays typed `double[][]`); `to_table()` converts an Arrow table
   (timestamp[us] -> timestamp[ns, tz=UTC], large_list -> list); `get_trades`, `get_candles`, `get_orderbooks`.
-  Stored timestamps are `TIMESTAMP_NS`; Deephaven rejects MICROSECOND units, so static loads go through
+  Stored timestamps are `TIMESTAMP_NS` (`ingest_stats` is microseconds); Deephaven rejects MICROSECOND units, so static loads go through
   `to_table()`.
 - `qdb_qwp.py`: `QwpReader`, QuestDB's WebSocket protocol as Arrow (no per-row Python conversion). QWP cannot push,
   so readers poll. `DOUBLE[][]` columns arrive as real `double[][]` (usable in formulas, e.g. `bids[0][0]`):
@@ -29,7 +29,7 @@ cannot read materialized views (views rewrite buckets).
   hint (a zero-row QWP result cannot tell `DOUBLE[]` from `DOUBLE[][]`). `QwpReader(flatten_arrays=True)` gives
   JSON strings.
 - `qdb_live.py`: `push_table`, `push_close(table, symbols)`, `tds_table`, `tds_close(table)`, `stats()`, `close_all()`; a TDS table
-  has `.stats()`. `tds_table(settle_ms=0)`: settle 0 for every table (the ingest's one writer stamps them all); pass
+  has `.stats()`. `tds_table(settle_ms=0)`: settle 0 for every table the ingest writes (its one writer stamps them all); pass
   `settle_ms=` for a table stamped by another clock. A re-run with the same arguments returns the same table; any
   option that differs starts another instance (kept until `tds_close(table)`). A TDS table that cannot continue
   (table dropped or recreated, too many late rows, schema change) fails in Deephaven and the next call starts a new
@@ -66,7 +66,7 @@ also what a user sees in the File Explorer). Notes beyond it:
 - `trades_chart_live.py` uses `tds_table("trades", history_seconds=600)` and the `tvl` plugin
   (`deephaven-plugin-tradingview-lightweight` 0.1.0, pinned); candles are binned with `agg_by` because the plugin's
   `auto_bin` produced a 0-based price axis.
-- `ingest_dashboard.py` reads worker health from `ingest_health`.
+- `ingest_dashboard.py` reads the feeds' health (one row per source and channel) from `ingest_health`.
 
 Notebooks that need the config run with `/config` mounted (base compose, tenants, portal servers and published
 apps: `PORTAL_CONFIG_DIR`); outside a container set `FEEDS_CONFIG_DIR=<repo>/config`.

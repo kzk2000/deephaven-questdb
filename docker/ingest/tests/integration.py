@@ -357,6 +357,21 @@ def schema_snapshot(addr):
     return {name: [list(r) for r in rows(addr, q)] for name, q in queries.items()}
 
 
+def schema_problems(got):
+    """Differences between a schema_snapshot() and golden/schema.json, as text lines (none = equal)."""
+    with open(GOLDEN) as f:
+        want = json.load(f)
+    problems = []
+    for name in sorted(set(got) | set(want)):
+        g, w = got.get(name), want.get(name)
+        if g != w:
+            diff = [r for r in g or [] if r not in (w or [])][:3] + [
+                r for r in w or [] if r not in (g or [])
+            ][:3]
+            problems.append(f"{name} differ from golden/schema.json: {diff}")
+    return problems
+
+
 def scenario_schema_golden(a):
     """A fresh init gives the schema frozen in golden/schema.json (tables, columns, materialized views).
 
@@ -382,17 +397,10 @@ def scenario_schema_golden(a):
             )
             f.write("\n}\n")
         return report("schema golden rewritten", [])
-    with open(GOLDEN) as f:
-        want = json.load(f)
-    problems = []
-    for name in sorted(set(got) | set(want)):
-        g, w = got.get(name), want.get(name)
-        if g != w:
-            diff = [r for r in g or [] if r not in (w or [])][:3] + [
-                r for r in w or [] if r not in (g or [])
-            ][:3]
-            problems.append(f"{name} differ from golden/schema.json: {diff}")
-    report("schema against golden/schema.json (tables, columns, materialized views)", problems)
+    report(
+        "schema against golden/schema.json (tables, columns, materialized views)",
+        schema_problems(got),
+    )
 
 
 def main():

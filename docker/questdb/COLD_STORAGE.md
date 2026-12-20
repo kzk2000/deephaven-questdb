@@ -146,6 +146,12 @@ The Parquet files are standard Parquet, so DuckDB, Spark and similar engines can
 | `QDB_TIER_BOOTSTRAP` | `false` | restore an empty node from the newest snapshot |
 | `QDB_TIER_CONVERT` | `auto` | the agent converts only if QuestDB's policy job is off |
 | `QDB_TIER_CREATE_BUCKET` | `false` | entrypoint creates the bucket (local stand-ins) |
+| `QDB_TIER_START_DELAY_SECONDS` | `10` | the first agent cycle runs this long after startup |
+| `QDB_TIER_MOUNT_WAIT_SECONDS` | `120` | how long to wait for the mount to show a freshly uploaded object |
+| `QDB_TIER_S3_TIMEOUT_MS` | `30000` | HTTP timeout of S3 calls |
+| `QDB_TIER_EVENT_LOG` | `true` | keep the event log table `tier_log` |
+| `QDB_TIER_S3_PROVIDER` | `Other` | rclone's S3 provider name (entrypoint only; rclone mount mode) |
+| `QDB_TIER_CACHE_MAX_AGE` | `720h` | rclone's cache expiry for files not read (entrypoint only) |
 
 The S3 credentials need Get/Put/Delete/List on the prefix. AWS S3, MinIO and R2 honour
 conditional writes (`If-None-Match` / `If-Match`), which turns the lease and the manifest
