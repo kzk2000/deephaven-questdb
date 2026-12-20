@@ -18,16 +18,9 @@ import grants
 import handler
 import httputil
 import oauth
+from headers import Headers
 
 ORIGIN = "https://dh.example.com"
-
-
-class Headers(dict):
-    def get(self, k, d=None):
-        for key, v in self.items():
-            if key.lower() == k.lower():
-                return v
-        return d
 
 
 def make_handler(headers):

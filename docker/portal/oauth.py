@@ -21,13 +21,11 @@ MCP clients connect as the signed-in user.
   a fixed Authorization header.
 """
 
-import base64
 import hashlib
 import hmac
 import http.client
 import ipaddress
 import json
-import os
 import re
 import secrets
 import socket
@@ -36,7 +34,8 @@ import threading
 import time
 import urllib.parse
 
-from httputil import load_json
+from auth import b64url, b64url_dec, sign
+from httputil import load_json, save_json
 
 ACCESS_TTL = 3600
 REFRESH_TTL = 30 * 86400
@@ -47,14 +46,6 @@ UNUSED_CLIENT_TTL = 3600  # a registration that never got a grant is dropped aft
 REGISTER_PER_IP = 10  # registrations per source address per REGISTER_WINDOW
 REGISTER_WINDOW = 3600
 LOOPBACK = re.compile(r"^http://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(/.*)?$")
-
-
-def _b64(b):
-    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
-
-
-def _unb64(s):
-    return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
 
 def _h(s):
@@ -184,12 +175,7 @@ class OAuthServer:
         return d
 
     def _save(self):
-        os.makedirs(os.path.dirname(self.state_path) or ".", exist_ok=True)
-        tmp = self.state_path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(self.db, f)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self.state_path)
+        save_json(self.state_path, self.db, mode=0o600)
 
     # ---------------------------------------------------------------- metadata
     def resource_metadata(self):
@@ -369,7 +355,7 @@ class OAuthServer:
             ],
             separators=(",", ":"),
         )
-        return _b64(hmac.new(self.key, msg.encode(), hashlib.sha256).digest())
+        return sign(self.key, msg)
 
     def check_consent(self, user, p, token):
         for skew in (0, 1):
@@ -384,9 +370,7 @@ class OAuthServer:
                 ],
                 separators=(",", ":"),
             )
-            if hmac.compare_digest(
-                token or "", _b64(hmac.new(self.key, msg.encode(), hashlib.sha256).digest())
-            ):
+            if hmac.compare_digest(token or "", sign(self.key, msg)):
                 return True
         return False
 
@@ -435,7 +419,7 @@ class OAuthServer:
             raise OAuthError("invalid_grant", "redirect_uri mismatch")
         verifier = f.get("code_verifier") or ""
         if not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier) or not hmac.compare_digest(
-            _b64(hashlib.sha256(verifier.encode()).digest()), c["challenge"]
+            b64url(hashlib.sha256(verifier.encode()).digest()), c["challenge"]
         ):
             raise OAuthError("invalid_grant", "PKCE verification failed")
         gid = secrets.token_urlsafe(12)
@@ -487,13 +471,13 @@ class OAuthServer:
         }
 
     def sign(self, user, gid, ttl):
-        payload = _b64(
+        payload = b64url(
             json.dumps(
                 {"sub": user, "gid": gid, "aud": self.resource, "exp": int(time.time()) + int(ttl)},
                 separators=(",", ":"),
             ).encode()
         )
-        sig = _b64(hmac.new(self.key, payload.encode(), hashlib.sha256).digest())
+        sig = sign(self.key, payload)
         return f"qdbm.{payload}.{sig}"
 
     def verify(self, token):
@@ -502,12 +486,10 @@ class OAuthServer:
             prefix, payload, sig = (token or "").split(".")
         except ValueError:
             return None
-        if prefix != "qdbm" or not hmac.compare_digest(
-            sig, _b64(hmac.new(self.key, payload.encode(), hashlib.sha256).digest())
-        ):
+        if prefix != "qdbm" or not hmac.compare_digest(sig, sign(self.key, payload)):
             return None
         try:
-            c = json.loads(_unb64(payload))
+            c = json.loads(b64url_dec(payload))
         except ValueError:
             return None
         if c.get("exp", 0) < time.time() or c.get("aud") != self.resource:

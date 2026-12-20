@@ -46,22 +46,22 @@ def test_mid_and_spread():
 
 def test_depth_within_band_not_truncated():
     # 25 bp band below mid 100 -> bound 99.75: includes 99.9 and 99.8
-    usd, truncated = lib.depth_within(BID_PX, ONES, 100.0, 25, is_bid=True)
+    usd, truncated = lib.depth_within(BID_PX, ONES, 100.0, 25)
     assert usd == pytest.approx(99.9 + 99.8)
     assert not truncated
-    usd, truncated = lib.depth_within(ASK_PX, ONES, 100.0, 25, is_bid=False)
+    usd, truncated = lib.depth_within(ASK_PX, ONES, 100.0, 25)
     assert usd == pytest.approx(100.1 + 100.2)
     assert not truncated
 
 
 def test_depth_within_flags_truncation_when_book_exhausted():
-    usd, truncated = lib.depth_within(BID_PX, ONES, 100.0, 100, is_bid=True)
+    usd, truncated = lib.depth_within(BID_PX, ONES, 100.0, 100)
     assert usd == pytest.approx(BID_PX.sum())
     assert truncated  # all 4 visible levels inside a 100 bp band: deeper depth unseen
 
 
 def test_depth_within_empty_side():
-    usd, truncated = lib.depth_within(np.empty(0), np.empty(0), 100.0, 10, True)
+    usd, truncated = lib.depth_within(np.empty(0), np.empty(0), 100.0, 10)
     assert math.isnan(usd) and truncated
 
 

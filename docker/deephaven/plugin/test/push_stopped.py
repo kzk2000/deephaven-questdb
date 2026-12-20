@@ -9,34 +9,23 @@ does on a re-run). Run against a Deephaven with the push jar whose QuestDB is th
         uv run --no-project --with pydeephaven --with pyarrow python push_stopped.py
 """
 
-import json
 import os
 import sys
 import time
-import urllib.parse
-import urllib.request
 from pathlib import Path
 
 from pydeephaven import Session
 
-QDB = os.environ.get("QDB_HTTP", "http://localhost:9000")
 DH_PORT = int(os.environ.get("DH_PORT", "10000"))
 # refuse the stack's default (live) ports: see docker/questdb/plugin/test/_qdb.py
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "questdb/plugin/test"))
+from _qdb import HTTP as QDB  # noqa: E402
 from _qdb import require_disposable  # noqa: E402
+from _qdb import sql as q  # noqa: E402
 
 require_disposable(QDB, DH_PORT)
 T = "test_push_stopped"
 ok_all = True
-
-
-def q(s):
-    d = json.load(
-        urllib.request.urlopen(QDB + "/exec?" + urllib.parse.urlencode({"query": s}), timeout=30)
-    )
-    if "error" in d:
-        raise RuntimeError(f"{s}: {d['error']}")
-    return d.get("dataset")
 
 
 def ok(cond, what):

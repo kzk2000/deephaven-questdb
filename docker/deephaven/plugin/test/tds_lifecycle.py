@@ -13,35 +13,24 @@ Needs the container names to restart QuestDB and the host name Deephaven reaches
         uv run --no-project --with pydeephaven --with pyarrow python tds_lifecycle.py
 """
 
-import json
 import os
 import subprocess
 import sys
 import time
-import urllib.parse
-import urllib.request
 from pathlib import Path
 
 from pydeephaven import Session
 
-QDB = os.environ.get("QDB_HTTP", "http://localhost:9000")
 DH_PORT = int(os.environ.get("DH_PORT", "10000"))
 CONTAINER = os.environ["QDB_CONTAINER"]  # the disposable QuestDB container to restart
 HOST = os.environ["QDB_NET_HOST"]  # its name as the Deephaven container sees it
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "questdb/plugin/test"))
+from _qdb import HTTP as QDB  # noqa: E402
 from _qdb import require_disposable  # noqa: E402
+from _qdb import sql as q  # noqa: E402
 
 require_disposable(QDB, DH_PORT)
 ok_all = True
-
-
-def q(s):
-    d = json.load(
-        urllib.request.urlopen(QDB + "/exec?" + urllib.parse.urlencode({"query": s}), timeout=30)
-    )
-    if "error" in d:
-        raise RuntimeError(f"{s}: {d['error']}")
-    return d.get("dataset")
 
 
 def ok(cond, what):

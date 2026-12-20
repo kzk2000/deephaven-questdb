@@ -21,6 +21,11 @@ def b64url_dec(s):
     return base64.urlsafe_b64decode(s + "=" * (-len(s) % 4))
 
 
+def sign(key, msg):
+    """HMAC-SHA256 of the str `msg`, base64url."""
+    return b64url(hmac.new(key, msg.encode(), hashlib.sha256).digest())
+
+
 def mint_jwt(secret, sub, groups, ttl):
     now = int(time.time())
     header = b64url(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
@@ -32,7 +37,7 @@ def mint_jwt(secret, sub, groups, ttl):
         "iss": "qdb-portal",
     }
     payload = b64url(json.dumps(claims, separators=(",", ":")).encode())
-    sig = b64url(hmac.new(secret, f"{header}.{payload}".encode(), hashlib.sha256).digest())
+    sig = sign(secret, f"{header}.{payload}")
     return f"{header}.{payload}.{sig}", claims["exp"]
 
 
@@ -40,7 +45,7 @@ def verify_jwt(secret, token):
     """Claims of a token minted by mint_jwt (signature and expiry checked), else None."""
     try:
         header, payload, sig = token.split(".")
-        want = b64url(hmac.new(secret, f"{header}.{payload}".encode(), hashlib.sha256).digest())
+        want = sign(secret, f"{header}.{payload}")
         if not hmac.compare_digest(sig, want):
             return None
         claims = json.loads(b64url_dec(payload))

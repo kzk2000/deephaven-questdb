@@ -269,10 +269,6 @@ def load(path=None, exchanges=None) -> FeedsConfig:
     return cfg
 
 
-def clear_cache() -> None:
-    _cache.clear()
-
-
 def _read_yaml(path: Path, name: str, errors: list):
     try:
         import yaml

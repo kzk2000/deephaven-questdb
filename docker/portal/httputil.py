@@ -1,6 +1,7 @@
 """Request-size guard shared by the portal and MCP handlers."""
 
 import json
+import os
 import shutil
 import time
 
@@ -23,6 +24,22 @@ def load_json(path, default):
             keep = "(copy failed)"
         print(f"{path}: unreadable ({e}); starting empty, original kept as {keep}", flush=True)
         return default
+
+
+def save_json(path, obj, *, mode=None, indent=None):
+    """Write `obj` as JSON to `path` atomically (a .tmp file, then os.replace). With `mode` the
+    temp file is created with exactly that mode, so it is never readable more widely."""
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    if mode is None:
+        f = open(tmp, "w")
+    else:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        os.fchmod(fd, mode)  # a stale temp file keeps its old mode otherwise
+        f = os.fdopen(fd, "w")
+    with f:
+        json.dump(obj, f, indent=indent)
+    os.replace(tmp, path)
 
 
 class BodyError(ValueError):

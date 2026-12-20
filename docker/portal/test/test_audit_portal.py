@@ -25,16 +25,9 @@ import dhexec  # noqa: E402
 import dockerapi  # noqa: E402
 import handler  # noqa: E402
 import httputil  # noqa: E402
+from headers import Headers  # noqa: E402
 
 SECRET = "s" * 20
-
-
-class Headers(dict):
-    def get(self, k, d=None):
-        for key, v in self.items():
-            if key.lower() == k.lower():
-                return v
-        return d
 
 
 class ProxyAppCase(unittest.TestCase):
