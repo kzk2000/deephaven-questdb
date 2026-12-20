@@ -46,7 +46,7 @@ setup.
   builds (for tables created with the wrong timestamp type). The ingest stays stopped because a running one would let
   QuestDB auto-create the names again with microsecond timestamps; `make up` starts it and it recreates the tables.
 - `test` checks that QuestDB, Deephaven and the main tables answer. `health` is the real health check (below).
-- `pytest` runs `tests` (notebook libraries, ops scripts, the reference code) with pinned tool and library versions
+- `pytest` runs `tests` (notebook libraries, ops scripts) with pinned tool and library versions
   through `uvx`. `test-ingest` runs `scripts/ingest_checks.sh` in the pinned rust image (`RUST_IMAGE`), capped at
   4 CPUs / 8 GB, with the repository mounted read-only: `cargo fmt --check`, clippy with `-D warnings`, `cargo test`
   (a SKIPPED test fails: `tests/config.rs` compares the Rust loader with the Python reader and needs PyYAML);
@@ -67,7 +67,7 @@ setup.
   `QDB_URL` and `QDB_TOKEN` point it at another or an authenticated QuestDB.
 - Hold the checkpoint only for the copy, and compress afterwards: QuestDB keeps every rewritten partition version
   while a checkpoint is held, so the data directory grows quickly under write load
-  ([measured](performance.md#questdb-cpu-and-disk)). Stopping the ingest first gives a smaller backup but pauses
+  ([measured](performance.md#reads)). Stopping the ingest first gives a smaller backup but pauses
   ingest; it is not needed for consistency.
 - Nothing schedules it. Sample crontab line (daily 03:30):
   `30 3 * * * cd /path/to/deephaven-questdb && make backup BACKUP_KEEP=7 >> backups/cron.log 2>&1`
@@ -87,16 +87,16 @@ cancels the older one.
 
 | Job | What it checks |
 |---|---|
-| `ruff` | format and lint of `docker/portal`, `data/deephaven/notebooks`, `docker/deephaven/app.d`, `scripts`, `tests` (the plugin test scripts are not covered) |
+| `ruff` | format and lint of `docker/portal`, `data/deephaven/notebooks`, `docker/deephaven/app.d`, `scripts`, `tests`, `docker/ingest/tests` (the plugin and e2e scripts are not covered) |
 | `ingest-rust` | `docker/ingest` through `scripts/ingest_checks.sh` in the pinned `rust` image: fmt, clippy `-D warnings`, tests (fails on a SKIPPED test) |
 | `ingest-deny` | `cargo deny`: licences (only permissive ones, `docker/ingest/deny.toml`), sources and banned crates block; advisories are reported only |
-| `notebook-lib-py312` | `pytest tests` (notebook libraries, ops scripts, reference code) on Python 3.12 |
+| `notebook-lib-py312` | `pytest tests` (notebook libraries, ops scripts) on Python 3.12 |
 | `tds` | the pure-Java TDS core tests (`docker/deephaven/plugin/tds/test.sh`, JDK 25) |
 | `portal` | portal unit tests (needs the built frontend and pydeephaven) |
-| `static` | actionlint, shellcheck `-S warning`, hadolint of every Dockerfile (ignored rules: `.hadolint.yaml`), `docker compose config -q` of the compose files |
+| `static` | actionlint, shellcheck `-S warning`, hadolint of every Dockerfile including `docker/e2e/Dockerfile.questdb` (ignored rules: `.hadolint.yaml`), `docker compose config -q` of the compose files including the e2e overlay |
 | `pip-audit` | known advisories of the pinned Python dependency sets (report only) |
 | `docker-build` (pull requests, master, manual) | all four images built, without running them |
-| `questdb-integration` (pull requests, master, manual) | the stock-flavor plugin image as a real QuestDB: the ingest image starts against it and must create every table and view and stop with exit 0, then `pubsub_checks.py`, `acl_checks.py` and the plugin unit checks |
+| `questdb-integration` (pull requests, master, manual) | the stock-flavor plugin image as a real QuestDB: the ingest image starts against it, must create every table and view as frozen in `docker/ingest/tests/golden/schema.json` and stop with exit 0, then `pubsub_checks.py`, `acl_checks.py` and the plugin unit checks |
 
 Pins: base images as `tag@sha256` in every Dockerfile, the Maven `questdb-client` jar by sha256
 (`QDB_CLIENT_SHA256` in `docker/deephaven/Dockerfile`, bump it with the version), third-party actions by commit,
@@ -114,10 +114,11 @@ problem.
 - **Freshness** per (table, venue) from `config/feeds.yaml` (every venue, perps included) and the `health` limits of the exchange files. Limits come from a measured hour:
   30 s books / bbo / liquidity, 60 s perps trades, 120 s spot trades, Hyperliquid books / liquidity 90 s;
   override with `--set age.<table>.<VENUE>=s`.
-- **`ingest_stats`**: growth of rejections / discarded / resent per worker and channel (cumulative counters; the
-  growth over `counter_window_min`, 5) and mean loop-lag p99 > 50 ms. `resent` is queried only if the column exists
-  and an ingest restart counts as +N for the first 5 min.
+- **`ingest_stats`**: growth of rejections / discarded / resent per source (`worker` column) and channel (cumulative counters; the
+  growth over `counter_window_min`, 5) and mean loop-lag p99 > 50 ms; an ingest restart counts as +N for the first 5 min.
 - WAL lag > 1000 txns, suspended tables, materialized view status not valid.
+- **View age**: newest bucket older than 60 s (`orderbooks_1s`), 90 s (`perps_trades_10s`) or 180 s
+  (`perps_liquidity_1m`); the ingest triggers the refreshes. Override with `--set view_age.<view>=s`.
 - **Write amplification** on trades / orderbooks / bbo / perps_liquidity / orderbooks_1s / perps_trades_10s:
   p90 > 10 always, p99 > 10 only from `write_amp_min_samples` = 500 commits (the histogram restarts with QuestDB
   and a few samples make p99 the single worst merge); per table `--set write_amp_p99.<table>=N`.
@@ -150,7 +151,9 @@ problem.
      `test/tds/`), latency (`test/measure.sh`).
    - Portal: the access matrix in its README (allowed / denied / revoke mid-stream / token expiry / offboarding).
    - Ingest: `docker/ingest/tests/integration.py` against a disposable QuestDB (kill -9 of the writer, QuestDB stopped
-     and killed, terminal rejection and recovery); it refuses the live ports.
+     and killed, terminal rejection and recovery, a fresh init against `golden/schema.json`); it refuses the live ports.
+     After a deliberate schema change regenerate the golden with `SCHEMA_UPDATE=1 bash docker/e2e/ingest_integration.sh`
+     and review the diff.
    - Everything together: the disposable stack in [docker/e2e](../docker/e2e/README.md).
 5. QuestDB source patch (`docker/questdb/questdb-patches/`: storage policies and the cold-storage writer steps). The
    image builds QuestDB from source at `QUESTDB_VERSION` with it (`QUESTDB_FLAVOR=stock` = the released image: no

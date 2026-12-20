@@ -134,7 +134,7 @@ jobs:
       - name: hadolint
         # Ignored rules and why: .hadolint.yaml
         run: |
-          for f in docker/*/Dockerfile; do
+          for f in docker/*/Dockerfile docker/e2e/Dockerfile.questdb; do
             echo "== $f"
             docker run --rm -i -v "$PWD/.hadolint.yaml:/.config/hadolint.yaml:ro" \
               hadolint/hadolint@sha256:32dac94127fd60b7b7e3fbfc65e1383b9b5e25c9bfd7b8536de7a539fe68a12d \
@@ -147,6 +147,7 @@ jobs:
           docker compose -f docker-compose.yml -f docker-compose.tenants.yml config -q
           docker compose -f docker-compose.yml -f docker-compose.tenants.yml \
             --profile keycloak --profile shared-dh config -q
+          docker compose -f docker-compose.yml -f docker/e2e/docker-compose.e2e.yml config -q
 
   pip-audit:
     # Known vulnerabilities in the pinned dependency sets. Report only: a new advisory must not
@@ -245,7 +246,8 @@ jobs:
           cache-from: type=gha,scope=ingest
           cache-to: type=gha,scope=ingest,mode=max
       - name: ingest creates the tables and views
-        # The service's start creates every table and view (the removed init_tables step did the same). It also
+        # The service's start creates every table and view (docker/e2e/ingest_integration.sh compares the schema
+        # with docker/ingest/tests/golden/schema.json). It also
         # tries the exchanges with the repo's config/; a refused feed must not stop it, and only the tables are
         # checked here. Then the container is stopped (SIGTERM) and must exit 0.
         run: |
@@ -271,6 +273,15 @@ jobs:
               raise SystemExit(f"missing: {sorted(tables - have_t)} {sorted(views - have_v)}")
           for name, ts in rows("select table_name, designatedTimestamp from tables() order by 1"):
               print(name, ts)
+          PY
+          # the created schema equals the frozen one (regenerate: docker/e2e/README.md)
+          python3 -B - <<'PY'
+          import sys
+          sys.path.insert(0, "docker/ingest/tests")
+          import integration
+          problems = integration.schema_problems(integration.schema_snapshot("localhost:9000"))
+          print("\n".join(problems) or "schema equals golden/schema.json")
+          sys.exit(1 if problems else 0)
           PY
           docker stop -t 30 ingest-ci
           [ "$(docker inspect -f '{{.State.ExitCode}}' ingest-ci)" = 0 ]

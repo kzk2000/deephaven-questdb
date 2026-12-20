@@ -57,7 +57,6 @@ fn connection() -> Connection {
         members,
         limits: Limits::default(),
         book_facts: Default::default(),
-        options: Default::default(),
         instruments: Arc::new(instruments),
     }
 }
@@ -387,7 +386,7 @@ fn side_is_the_takers_literal_buy_and_sell() {
 }
 
 #[test]
-fn subscribe_resubscribe_ping_and_options() {
+fn subscribe_resubscribe_and_ping() {
     let mut c = connection();
     let mut replay = Replay::open(&OKX, &c).unwrap();
     let json = |t: &str| serde_json::from_str::<Value>(t).unwrap();
@@ -423,12 +422,9 @@ fn subscribe_resubscribe_ping_and_options() {
     c.members[1].streams = Streams::of(&[Stream::Trades]);
     let sent = Replay::open(&OKX, &c).unwrap().rec.sent().len();
     assert_eq!(sent, 1);
-    // no bbo, no options
+    // no bbo
     c.members[0].streams = Streams::of(&[Stream::Bbo]);
     assert!(OKX.connect(&c).err().unwrap().contains("bbo"));
-    let mut c = connection();
-    c.options.insert("x".into(), 1.into());
-    assert!(OKX.connect(&c).err().unwrap().contains("unknown option"));
     assert_eq!(OKX.streams(), Streams::of(&[Stream::Trades, Stream::Books]));
 }
 

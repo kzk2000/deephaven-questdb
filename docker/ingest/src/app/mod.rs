@@ -6,6 +6,7 @@
 
 mod build;
 mod env;
+mod recover;
 mod report;
 
 pub use build::{Built, Disabled, Planned, Sizes, build};
@@ -16,7 +17,7 @@ use crate::config::{self, ExchangePlan, Plan};
 use crate::schema;
 use crate::sql::{SqlClient, SqlConfig};
 use crate::time::{self, SharedClock};
-use crate::transport::{ConnStats, Sink, Task, Timing, run as run_connection, stop_channel};
+use crate::transport::{ConnStats, Sink, Task, Timing, stop_channel, supervise};
 use crate::venues::{Adapter, Member, Registry, Stream};
 use crate::writer::{self, Writer};
 use std::collections::HashMap;
@@ -25,9 +26,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Exit codes of `run`: 0 clean stop, 2 configuration, 3 schema, 4 writer could not start.
+/// Exit codes of `run`: 0 clean stop, 2 configuration, 3 schema, 4 graceful stop on purpose because an instrument
+/// list that failed at start has arrived: the container's restart policy starts the service again with those
+/// symbols enabled (`recover.rs`).
 pub const EXIT_CONFIG: i32 = 2;
 pub const EXIT_SCHEMA: i32 = 3;
+pub const EXIT_RESTART: i32 = 4;
 
 fn sql_client(env: &Env) -> SqlClient {
     let mut cfg = SqlConfig::new(env.addr());
@@ -39,8 +43,12 @@ pub fn load_plan(dir: &Path, env: &Env) -> Result<Plan, String> {
     config::load(dir, None, &env.load).map_err(|e| e.to_string())
 }
 
-/// The venue's instrument list over HTTP, parsed by its adapter; a few tries.
-fn fetch_sizes(ex: &ExchangePlan, adapter: &'static dyn Adapter) -> Result<Sizes, String> {
+/// One request for the venue's instrument list, parsed by its adapter.
+fn fetch_once(
+    ex: &ExchangePlan,
+    adapter: &'static dyn Adapter,
+    timeout: Duration,
+) -> Result<Sizes, String> {
     let url = ex.connection.instruments_url.as_deref().ok_or_else(|| {
         format!(
             "{}: a symbol says from_instruments but the exchange file has no instruments.url",
@@ -48,19 +56,26 @@ fn fetch_sizes(ex: &ExchangePlan, adapter: &'static dyn Adapter) -> Result<Sizes
         )
     })?;
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
+        .timeout_global(Some(timeout))
         .build()
         .into();
+    agent
+        .get(url)
+        .call()
+        .map_err(|e| e.to_string())
+        .and_then(|mut r| r.body_mut().read_to_string().map_err(|e| e.to_string()))
+        .and_then(|body| adapter.contract_sizes(&body))
+        .map(|list| list.into_iter().collect())
+}
+
+/// The instrument list at start: a few tries.
+fn fetch_sizes(ex: &ExchangePlan, adapter: &'static dyn Adapter) -> Result<Sizes, String> {
+    let url = ex.connection.instruments_url.clone().unwrap_or_default();
     let mut last = String::new();
     for attempt in 1..=5u64 {
-        let got = agent
-            .get(url)
-            .call()
-            .map_err(|e| e.to_string())
-            .and_then(|mut r| r.body_mut().read_to_string().map_err(|e| e.to_string()))
-            .and_then(|body| adapter.contract_sizes(&body));
+        let got = fetch_once(ex, adapter, Duration::from_secs(20));
         match got {
-            Ok(list) => return Ok(list.into_iter().collect()),
+            Ok(list) => return Ok(list),
             Err(e) => {
                 log::warn!(
                     "{}: instrument list from {url} failed (try {attempt}): {e}",
@@ -156,15 +171,30 @@ fn spawn_tasks(
             stats,
             timing: Timing::default(),
         };
-        handles.push(rt.spawn(run_connection(task, stop.clone())));
+        handles.push(rt.spawn(supervise(task, stop.clone())));
     }
     (handles, all)
+}
+
+/// Name of the threads that run the connections.
+const FEED_THREADS: &str = "feeds";
+
+/// A panic on any thread but the connections' (which [`supervise`] restarts) ends the process: a service without its
+/// writer or its health thread looks alive and is not. Docker starts it again; the spool keeps the published rows.
+fn abort_on_panic() {
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        if std::thread::current().name() != Some(FEED_THREADS) {
+            std::process::abort();
+        }
+    }));
 }
 
 fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
-        .thread_name("feeds")
+        .thread_name(FEED_THREADS)
         .enable_all()
         .build()
 }
@@ -178,19 +208,21 @@ pub fn run(env: &Env, registry: &Registry) -> i32 {
             return EXIT_CONFIG;
         }
     };
+    abort_on_panic();
     let Ok(rt) = runtime() else {
         log::error!("cannot start the async runtime");
         return 1;
     };
     let (stop_tx, stop_rx) = stop_channel();
+    let stop_tx = Arc::new(stop_tx);
     let running = Arc::new(AtomicBool::new(false));
-    rt.spawn(stop_on_signal(stop_tx, Arc::clone(&running)));
+    rt.spawn(stop_on_signal(Arc::clone(&stop_tx), Arc::clone(&running)));
     let sql = sql_client(env);
     log::info!(
         "waiting for QuestDB at {} and creating the schema",
         env.addr()
     );
-    if let Err(e) = schema::init_retrying(&sql, &env.settings, None, |e, next| {
+    if let Err(e) = schema::init_retrying(&sql, &env.settings, |e, next| {
         log::warn!("schema: {e}; next try in {next:?}");
     }) {
         log::error!("schema: {e}");
@@ -248,7 +280,7 @@ pub fn run(env: &Env, registry: &Registry) -> i32 {
         feeds,
         disabled,
         writer.metrics(),
-        i32::try_from(built.instruments.len()).unwrap_or(0),
+        Arc::clone(&built.instruments),
     );
     let reporter = Arc::new(std::sync::Mutex::new(reporter));
     let threads = [
@@ -269,6 +301,16 @@ pub fn run(env: &Env, registry: &Registry) -> i32 {
     ];
     running.store(true, Ordering::SeqCst);
     log::info!("running");
+    // detached on purpose: a request in flight must not hold up the stop; the process exit ends it
+    let restart = Arc::new(AtomicBool::new(false));
+    spawn_list_recovery(
+        &plan,
+        registry,
+        &built.disabled,
+        Arc::clone(&halt),
+        Arc::clone(&stop_tx),
+        Arc::clone(&restart),
+    );
     let mut signalled = stop_rx.clone();
     let _ = rt.block_on(signalled.wait_for(|stop| *stop));
     log::info!("stopping");
@@ -292,12 +334,62 @@ pub fn run(env: &Env, registry: &Registry) -> i32 {
         snapshot.discarded(),
         snapshot.state.name()
     );
-    0
+    if restart.load(Ordering::SeqCst) {
+        EXIT_RESTART
+    } else {
+        0
+    }
+}
+
+/// When an instrument list failed at start, asks for it again in the background ([`recover`]). When a list arrives
+/// that enables a disabled symbol, it logs one line and stops the service the way SIGTERM does; `run` then returns
+/// [`EXIT_RESTART`]. No thread when nothing failed.
+fn spawn_list_recovery(
+    plan: &Plan,
+    registry: &Registry,
+    disabled: &[Disabled],
+    halt: Arc<AtomicBool>,
+    stop: Arc<tokio::sync::watch::Sender<bool>>,
+    restart: Arc<AtomicBool>,
+) {
+    let waits = recover::waiting(disabled);
+    if waits.is_empty() {
+        return;
+    }
+    let sources: Vec<_> = waits
+        .iter()
+        .filter_map(|w| {
+            let ex = plan.exchanges.iter().find(|e| e.name == w.exchange)?;
+            Some((w.exchange.clone(), ex.clone(), registry.get(&w.exchange)?))
+        })
+        .collect();
+    let spawned = std::thread::Builder::new()
+        .name("lists".into())
+        .spawn(move || {
+            let mut fetch = |w: &recover::Waiting| {
+                let (_, ex, adapter) = sources
+                    .iter()
+                    .find(|(name, _, _)| *name == w.exchange)
+                    .ok_or_else(|| "no adapter".to_string())?;
+                fetch_once(ex, *adapter, Duration::from_secs(10))
+            };
+            let mut sleep = |d: Duration| pause(&halt, d);
+            if let Some(exchange) = recover::run(&waits, &mut fetch, &mut sleep) {
+                log::warn!(
+                    "{exchange}: the instrument list arrived; stopping so that the service restarts with its symbols enabled"
+                );
+                restart.store(true, Ordering::SeqCst);
+                let _ = stop.send(true);
+            }
+        });
+    if let Err(e) = spawned {
+        log::error!("cannot start the instrument list thread: {e}");
+    }
 }
 
 /// Raises the stop flag on SIGTERM / SIGINT. Before the feeds run (QuestDB still away) it ends the process: nothing
 /// was received yet, and what an earlier run left in the spool stays there. Without a handler PID 1 ignores SIGTERM.
-async fn stop_on_signal(stop: tokio::sync::watch::Sender<bool>, running: Arc<AtomicBool>) {
+async fn stop_on_signal(stop: Arc<tokio::sync::watch::Sender<bool>>, running: Arc<AtomicBool>) {
     wait_for_signal().await;
     if !running.load(Ordering::SeqCst) {
         log::info!("stopped before the feeds started");
@@ -335,6 +427,26 @@ fn pause(halt: &AtomicBool, time: Duration) -> bool {
     }
 }
 
+/// Tracks an outage of the view refresh: the error to log once when it starts, `None` while it goes on. Only a
+/// refresh that really ran (`Ok(n)` with `n > 0`) ends the outage; a tick with no view due says nothing.
+fn refresh_outage<'a>(
+    failing: &mut bool,
+    result: &'a Result<usize, crate::sql::SqlError>,
+) -> Option<&'a crate::sql::SqlError> {
+    match result {
+        Err(e) => {
+            let first = !*failing;
+            *failing = true;
+            first.then_some(e)
+        }
+        Ok(0) => None,
+        Ok(_) => {
+            *failing = false;
+            None
+        }
+    }
+}
+
 /// Keeps the materialized views up to date ([`schema::Schedule`]).
 fn spawn_view_refresh(
     env: &Env,
@@ -349,12 +461,9 @@ fn spawn_view_refresh(
             let mut failing = false;
             while pause(&halt, Duration::from_millis(100)) {
                 let result = schedule.run_due(&sql, clock.now_ns());
-                if let Err(e) = &result
-                    && !failing
-                {
+                if let Some(e) = refresh_outage(&mut failing, &result) {
                     log::warn!("materialized views not refreshed, retrying: {e}");
                 }
-                failing = result.is_err();
             }
         })
         .map_err(|e| log::error!("cannot start the view refresh thread: {e}"))
@@ -399,13 +508,13 @@ fn spawn_health(
     std::thread::Builder::new()
         .name("health".into())
         .spawn(move || {
-            let mut rejected = None;
+            let mut watch = report::WriterHealth::default();
             loop {
                 let now = clock.now_ns();
                 // not the stats lock: a slow SQL write there must not make the service look dead
                 let text = reporter
                     .try_lock()
-                    .map_or_else(|_| format!("ok {now}"), |r| r.health(&mut rejected, now));
+                    .map_or_else(|_| format!("ok {now}"), |r| r.health(&mut watch, now));
                 let tmp = path.with_extension("tmp");
                 if std::fs::write(&tmp, &text)
                     .and_then(|()| std::fs::rename(&tmp, &path))
@@ -525,4 +634,32 @@ fn check_online(built: &Built) -> i32 {
         }
     }
     i32::from(bad > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refresh_outage;
+    use crate::sql::SqlError;
+
+    #[test]
+    fn the_refresh_warning_appears_once_per_outage() {
+        let down: Result<usize, SqlError> = Err(SqlError::Transport("down".into()));
+        let idle: Result<usize, SqlError> = Ok(0);
+        let done: Result<usize, SqlError> = Ok(2);
+        let mut failing = false;
+        assert!(
+            refresh_outage(&mut failing, &down).is_some(),
+            "first failure is logged"
+        );
+        // ticks with no view due in between do not end the outage
+        assert!(refresh_outage(&mut failing, &idle).is_none());
+        assert!(
+            refresh_outage(&mut failing, &down).is_none(),
+            "same outage: not logged again"
+        );
+        assert!(refresh_outage(&mut failing, &idle).is_none());
+        // a refresh that ran ends it; the next failure is a new outage
+        assert!(refresh_outage(&mut failing, &done).is_none());
+        assert!(refresh_outage(&mut failing, &down).is_some());
+    }
 }

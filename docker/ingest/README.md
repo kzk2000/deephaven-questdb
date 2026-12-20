@@ -33,14 +33,14 @@ writer means few, large commits, and one stamp counter means rows reach the tabl
 | `config` | reads `/config/feeds.yaml` and `/config/exchanges/*.yaml`, validates everything and reports all problems at once, builds the typed plan. `ingest check-config` prints it |
 | `instrument`, `rows` | the instrument (stored name, venue name, contract type, size unit and size) and one row type per market-data table; sizes are in base coin |
 | `decimal`, `events`, `book`, `derive` | exact decimals, normalised venue events, the order book with each venue's integrity rule (sequence, checksum, crossed book), and the rows derived from it: `orderbooks` (top levels, conflated, the last state is never lost), `bbo`, `perps_liquidity`, size conversion. No clock inside: every call gets the time |
-| `venues/<name>` | one adapter per exchange: its frames to events, its subscribe messages, its integrity rule (`coinbase`, `kraken`, `bitstamp` exist) |
-| `transport` | connections: connect timeout, backoff 1 s to 60 s with jitter (reset only by live data), watchdog from `silence_timeout_s`, subscribe pacing from the exchange file, `TCP_NODELAY`. A failing venue or refused symbol never stops another one |
+| `venues/<name>` | one adapter per exchange: its frames to events, its subscribe messages, its integrity rule (eight adapters: `coinbase`, `kraken`, `bitstamp`, `okx`, `deribit`, `hyperliquid`, `binance_futures`, `bybit`) |
+| `transport` | connections: connect timeout, backoff 1 s to 30 s with jitter (reset only by live data), restart of a connection whose code panicked, watchdog from `silence_timeout_s` (no live data) and 40 s (nothing received at all), subscribe pacing from the exchange file, `TCP_NODELAY`. A failing venue or refused symbol never stops another one |
 | `writer` | the only QWP sender: stamp, replay guard, batching, flush policy, spool, recovery after rejection or a dead connection, start sequence, bounded stop |
 | `schema` | creates what is missing, alters only what differs |
 | `stats`, `sql`, `time` | `ingest_stats` rows, the HTTP SQL client, the clock |
 | `app`, `main` | wiring, `run`, `check-config`, `healthcheck`, signals, the health thread |
 
-Nothing outside `venues/` and the exchange files names an exchange (a test checks the string literals).
+Nothing outside `venues/` and the exchange files names an exchange (`tests/no_exchange_names.rs` scans all of `src/` except `venues/` for the exchange names of `config/exchanges/*.yaml`).
 
 ## Commands
 
@@ -59,7 +59,7 @@ Start (`Writer::start`), in this order; rows are accepted only after the last st
 
 1. wait for QuestDB, create or update tables and views (`schema`: only an ALTER that is needed, because every ALTER
    ends the push subscriptions on that table; a missing core table is created; a `timestamp` that is not
-   `TIMESTAMP_NS` is an error that stops the start, with the table named: fix or drop it);
+   `TIMESTAMP_NS` is an error that stops the start with exit code 3, with the table named: fix or drop it; any other failure, a table not yet visible included, is retried);
 2. connect the sender; wait until QuestDB has confirmed every frame found in the spool (a killed predecessor's last
    frames), then until the WAL of the four tables is applied and has held still for a few polls;
 3. seed the stamp above the newest `timestamp` of the four tables, so a host clock behind the last stored stamp cannot
@@ -71,6 +71,9 @@ twice (a double fault: QuestDB down while the service restarts).
 
 While it runs, the service also refreshes the materialized views (`schema/refresh.rs`: `orderbooks_1s` and
 `perps_trades_10s` once per closed period, `perps_liquidity_1m` every 5 s); they stand still while it is stopped.
+
+A crash (panic) in the code of one connection restarts that connection only; on any other thread it ends the process,
+and the container's restart policy starts it again.
 
 Stop: SIGTERM; the feeds stop, the writer publishes what is queued and waits for QuestDB's last acknowledgements
 (5 s); the whole stop is bounded at 20 s (measured: 1.6 s with QuestDB up, 20.4 s with QuestDB down, exit code 0 in both;
@@ -94,9 +97,6 @@ when the trade arrived. The receipt join has no look-ahead (book receipt <= trad
 In QuestDB re-key both sides before joining on receipt:
 `SELECT * FROM (SELECT ... ORDER BY receipt_timestamp) TIMESTAMP(receipt_timestamp)` (the outer `SELECT *` is
 required), then `ASOF JOIN ... ON (exchange, symbol)`.
-
-There is no server-stamp option. `timestamp` of `trades` and `perps_liquidity` was a different clock on stores written
-by older builds: do not compare it across a database that holds rows of both.
 
 ## Delivery guarantees
 
@@ -124,6 +124,9 @@ Rows reach QuestDB exactly once for every row that reached the spool or QuestDB.
   running and rows wait in memory (100,000 rows), then in the queue (65,536 rows); beyond that new rows are dropped
   and counted in `ingest_stats.discarded` of their channel. The same happens when the spool is full or QuestDB stays
   away until it is.
+- **A full spool disk** recovers by itself once QuestDB answers: the writer keeps 16 MiB in reserve next to the spool
+  (`reserve.bin`), gives it up to send the old frames first, and takes new rows when the reserve is back. If something
+  else fills the disk, free space there. While rows only wait in memory for over a minute the container is `unhealthy`.
 - **A dead connection** with frames outstanding and no acknowledgement for 30 s is replaced.
 - Measured with `tests/integration.py` against a disposable QuestDB (`kill -9` of the writer, QuestDB stopped and
   killed, terminal rejection and recovery): every stored id 1..M, no hole, no duplicate, stamps strictly rising
@@ -132,8 +135,8 @@ Rows reach QuestDB exactly once for every row that reached the spool or QuestDB.
 ## Spool
 
 `QUESTDB_SF_DIR` (default `/var/spool/qdb`, volume `ingest-spool`) holds `sf-*` files for frames QuestDB has not
-acknowledged, plus lock files that always stay. An empty spool (no `sf-*` file) means everything published has been
-confirmed; `docs/operations.md` uses this to decide when it is safe to switch ingest builds or to delete the volume.
+acknowledged, plus lock files and `reserve.bin` (16 MiB kept for a full disk) that always stay. An empty spool (no `sf-*` file) means everything published has been
+confirmed; deleting the volume then loses nothing.
 The files are in the subdirectory `ingest` (the sender id); a clean stop with QuestDB up leaves only `.lock` files.
 `make rebuild` and `make clean` delete the volume.
 
@@ -144,11 +147,17 @@ The files are in the subdirectory `ingest` (the sender id); a clean stop with Qu
 - `trades.trade_id` is never NULL.
 - Binance and Bybit are WebSocket only (their REST endpoints are blocked from the host); Binance publishes 20 levels,
   so deeper depth buckets are lower bounds.
-- Binance USD-M needs two routes (`/public` for bookTicker and depth, `/market` for aggTrade): the wrong route accepts
+- Binance USD-M needs two routes (`/public` for the depth stream, `/market` for aggTrade): the wrong route accepts
   the subscription and stays silent.
 - Coinbase keeps sending book updates and heartbeats during maintenance without matches: no trades is not a dead feed.
 - A symbol the venue refuses or no longer lists disables only that symbol: it is logged, shows in `ingest_stats`
-  (`state`, `detail`) and in `ingest check-config --online`, and is retried slowly.
+  (`state`, `detail`) and in `ingest check-config --online`. The instrument list (OKX contract sizes) is fetched at
+  start, 5 tries over about 15 s. When it cannot be fetched, every symbol that needs it is disabled and the service
+  starts without them; `detail` says that the list could not be fetched and is being retried. A background thread asks
+  again (15 s, doubling to 5 min). When a list arrives that has a usable size for at least one of those symbols, the
+  service stops gracefully like on SIGTERM with exit code 4 and the container's `restart: unless-stopped` starts it
+  with the symbols enabled. A failed request, or a list without those symbols, never stops it, so there is no restart
+  loop. Other disabled symbols (refused or not in the list) stay disabled until a restart.
 
 ## `ingest_stats`
 
@@ -156,12 +165,13 @@ One row per worker and channel every `stats_seconds` (10 s, `feeds.yaml` default
 is the writer; every other worker is an exchange in lower case with one row per channel it runs (`trades`, `bbo`,
 `books`, `liquidity`). `msgs`, `rows`, `skipped`, `rejections`, `discarded`, `resent` are cumulative, the rates are per
 interval; `state` (`live`, `reconnecting`, `rejected`, ...), `last_live_age_s`, `reconnects`, `book_errors` and
-`detail` (free text, e.g. `disabled: BTC-USD refused by the venue`) say what is wrong. The view `ingest_health` is the
+`detail` (free text, e.g. `BTC-USD refused`, `BTC-USD subscribed, no data yet`, `disabled: ...`) say what is wrong. The view `ingest_health` is the
 newest row per worker and channel; `notebooks/ingest_dashboard.py` shows it, `scripts/health_check.py` evaluates it.
 The rows are written over HTTP, so they are lost while QuestDB is down.
 
 Feed rows fill `delay_p50_ms` / `delay_p99_ms` (receipt delay) and `loop_lag_*` from their connection tasks (percentiles
-of the interval's samples, see `src/app/report.rs`); the writer row fills `rejections`, `discarded`, `resent` and `state`.
+of the interval's samples, see `src/app/report.rs`); the writer row fills `rejections`, `discarded`, `resent`,
+`state` and the trades dropped by the replay guard (`skipped`, all exchanges together).
 
 ## Environment variables
 
@@ -176,7 +186,7 @@ of the interval's samples, see `src/app/report.rs`); the writer row fills `rejec
 | `QUESTDB_PARTITIONS` | built-in | partition size per table at CREATE, e.g. `orderbooks=5 MINUTES,bbo=15 MINUTES` (HOUR, DAY, WEEK, MONTH, YEAR, or 5, 10, 15, 20, 30 MINUTES); an existing table keeps its own, a mismatch is a warning. Empty = unset |
 | `QUESTDB_RETENTION` | `3 DAYS` | TTL of `trades`, `perps_liquidity` and the views without their own; an existing table is altered once when it differs, and a TTL must be a whole number of partitions |
 | `QUESTDB_BBO_TTL` | `1 DAYS` | TTL of `bbo` |
-| `QUESTDB_SYMBOL_CAPACITY` | `16384` | symbol capacity of the `exchange` / `symbol` columns (raised on a live table when smaller) |
+| `QUESTDB_SYMBOL_CAPACITY` | `16384` | symbol capacity of the `symbol` column: `bbo` is created with it, `trades` and `orderbooks` are raised to it when smaller (`exchange` keeps 256) |
 | `INGEST_HEALTH_FILE` | `/tmp/ingest.health` | file the service refreshes every 5 s and `ingest healthcheck` reads |
 | `RUST_LOG` | `info` | log level |
 
@@ -189,22 +199,20 @@ variable (queue 65,536 rows, pending 100,000, replay guard 20,000 ids per instru
 
 ## Tables the service creates
 
-All `timestamp` columns are `TIMESTAMP_NS`; all tables are WAL. The table list with partitions, TTLs and DEDUP keys
+The `timestamp` column of every table is `TIMESTAMP_NS` except `ingest_stats`, whose `timestamp` is a microsecond `TIMESTAMP` (a push or TDS table over it would fail); all tables are WAL. The table list with partitions, TTLs and DEDUP keys
 is in [CLAUDE.md](../../CLAUDE.md#schema); per-table notes: [orderbooks](../../docs/orderbooks.md),
-[perps](../../docs/perps.md). The definitions are `src/schema/ddl.rs`, written statement for statement from the
-reference [tests/reference/init_questdb_tables.py](../../tests/reference/init_questdb_tables.py), which an integration
-scenario compares against a fresh start (`tests/integration.py`).
+[perps](../../docs/perps.md). The definitions are `src/schema/ddl.rs`.
 
 ## Troubleshooting
 
 | Symptom | Look at | Likely cause |
 |---|---|---|
-| The container restarts at once | `make logs-ingest` | the config does not validate (all errors are listed: `make check-config`); a retired variable is set; a table has a `timestamp` that is not `TIMESTAMP_NS` (drop it, `make build_with_drop`) |
+| The container restarts at once | `make logs-ingest` | the config does not validate (all errors are listed: `make check-config`); a retired variable is set; a table has a `timestamp` that is not `TIMESTAMP_NS` (the process exits with code 3 at once and does not retry: drop that table and its views, or `make build_with_drop`) |
 | Starts, then waits | logs: schema / spool / WAL steps | QuestDB not reachable; frames from the spool still being confirmed (bounded 60 s) |
 | `docker compose ps` says unhealthy | `ingest healthcheck`, logs | writer rejected or service loop dead; a QuestDB outage alone should not |
 | One venue has no rows | `ingest_health`, `make check-config ARGS=--online` | `state` / `detail` of that worker and channel; the subscription accepted but silent (Binance wrong route); a refused symbol |
 | `discarded` grows | `ingest_stats` channel `writer` | QuestDB down or rejecting for longer than the queue holds, or the spool is full |
 | `rejections` > 0 | logs of the writer | schema mismatch of a table; fix the table, the spool replays the frames |
 | A ticker or exchange does not show up | `docker compose restart ingest` | the config is read at start only |
-| Old workers in `ingest_health` | `ingest_stats` keeps 30 days | rows of a previous build's workers (`w0`, `<host>-writer`) age out; they are not live |
+| A worker in `ingest_health` that no longer exists | `ingest_stats` keeps 30 days | its rows age out; they are not live |
 | Rows from before a restart appear twice | `trades` DEDUP keys | only if a wait at start ran into its bound (see "Start and stop"): the log says so |

@@ -37,7 +37,6 @@ fn benches(c: &mut Criterion) {
             }
         })
     });
-    let values: Vec<Decimal> = TEXTS.iter().map(|t| Decimal::parse(t).unwrap()).collect();
     c.bench_function("decimal/cmp same scale", |b| {
         let (x, y) = (
             Decimal::parse("45285.2").unwrap(),
@@ -51,16 +50,6 @@ fn benches(c: &mut Criterion) {
             Decimal::parse("45285.30").unwrap(),
         );
         b.iter(|| black_box(black_box(x).cmp(&black_box(y))))
-    });
-    c.bench_function("decimal/text (8 values)", |b| {
-        let mut out = Vec::with_capacity(256);
-        b.iter(|| {
-            out.clear();
-            for v in &values {
-                v.write_ascii(&mut out);
-            }
-            black_box(&out);
-        })
     });
 }
 

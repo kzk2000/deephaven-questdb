@@ -651,7 +651,7 @@ public final class TdsCoreTests {
         check(TotalOrder.sorted(s, ORDER) == s, "sorted batch is returned as is");
     }
 
-    // ---- phase 1: key store, horizon, pinned history, symbol filter, safety net, progress ----------------
+    // ---- key store, horizon, pinned history, symbol filter, safety net, progress ----------------
 
     static long hashOf(long i) {
         long h = i * 0x9E3779B97F4A7C15L;
@@ -673,7 +673,7 @@ public final class TdsCoreTests {
         check(k.contains(20, hashOf(20)) && k.contains(49, hashOf(49)), "kept");
     }
 
-    /** the brief's sizing case: 300 rows/s for 6 h = 6.48 M keys in 1 h buckets, 8-16 bytes per row */
+    /** the sizing case: 300 rows/s for 6 h = 6.48 M keys in 1 h buckets, 8-16 bytes per row */
     static void key_store_300_rows_per_second_for_6_hours() {
         long sec = 1_000_000_000L, hour = 3600 * sec;
         KeyStore k = new KeyStore(6 * hour, hour, 0);
@@ -869,7 +869,7 @@ public final class TdsCoreTests {
     /**
      * One writer stamping in commit order (one row per tick, a flush every 5 ticks, each commit delivered 3 ticks
      * after its flush): with W = now every row stamped between a flush and the delivery of that flush's commit
-     * arrives LATE in the next commit (the live-load late_rows of the shared writer); the stream watermark
+     * arrives LATE in the next commit (the late_rows of live load); the stream watermark
      * (W <= newest pushed ts + 1) publishes every row at once and none is late.
      */
     static void stream_watermark_keeps_in_flight_rows_on_time() throws Exception {

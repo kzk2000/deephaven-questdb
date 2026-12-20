@@ -1,9 +1,9 @@
 //! Bitstamp spot, WebSocket v2 (`wss://ws.bitstamp.net`): channels `live_trades_<pair>` and `order_book_<pair>`.
 //!
-//! **Sources.** Bitstamp's own documentation (<https://www.bitstamp.net/websocket/v2/>) is behind a bot wall
-//! (Incapsula: curl and the fetch tool get an empty page) and was NOT readable on 2026-12-19. Everything below is
-//! from the recording (`fixtures/bitstamp`), a live probe of the same day, and third-party client docs, and
-//! is marked where it is only that. Treat it as unverified against the official text.
+//! **Sources.** The venue's documentation is <https://www.bitstamp.net/websocket/v2/>. The statements below come from
+//! the recording of 2026-12-19 (`tests/fixtures/bitstamp/venue.jsonl`), from a live probe of the same day (not kept in
+//! the fixtures) and from third-party client docs; each says which. A statement marked "assumed" is not confirmed by
+//! the venue's docs.
 //!
 //! * subscribe `{"event":"bts:subscribe","data":{"channel":"live_trades_btcusd"}}`, answer
 //!   `{"event":"bts:subscription_succeeded","channel":..,"data":{}}`; the same with `bts:unsubscribe` /
@@ -20,13 +20,12 @@
 //!   "price":..,"price_str":"47023.35","type":0,"microtimestamp":"1797709006599000","buy_order_id":..,
 //!   "sell_order_id":..},"channel":..,"event":"trade"}`.
 //!
-//! **Taker side.** `type` 0 = buy, 1 = sell (third-party client docs: "Trade type (0 - buy; 1 - sell)"). Checked
-//! against the data of 2026-12-19: in all 25 recorded trades `type == 0` exactly when `buy_order_id >
-//! sell_order_id`, i.e. when the newer order, the taker, is the buy order, and the Python rows stored for the same
-//! 25 ids say `buy` for type 0 and `sell` for type 1. So `type` is the taker's side, and 0 is buy.
+//! **Taker side.** `type` 0 = buy, 1 = sell (third-party client docs: "Trade type (0 - buy; 1 - sell)"). In the
+//! recording, all 25 trades have `type == 0` exactly when `buy_order_id > sell_order_id`, i.e. when the newer order,
+//! the taker, is the buy order. So `type` is the taker's side, and 0 is buy.
 //!
-//! **Reconnect.** The server asks clients to reconnect with `{"event":"bts:request_reconnect",...}` (from the
-//! documentation as remembered and client libraries; not seen in 180 s of recording): the adapter answers with
+//! **Reconnect.** The server asks clients to reconnect with `{"event":"bts:request_reconnect",...}` (assumed from client
+//! libraries, not seen in 180 s of recording and not confirmed by the venue's docs): the adapter answers with
 //! `ctx.reconnect`. **Keepalive:** none sent by the client; a quiet pair is covered by the silence timeout.
 //! `bts:heartbeat`, if the server sends it, counts as alive.
 
@@ -63,9 +62,6 @@ impl Adapter for Bitstamp {
     }
 
     fn connect(&self, c: &Connection) -> Result<Box<dyn Venue>, String> {
-        if let Some(key) = c.options.keys().next() {
-            return Err(format!("BITSTAMP: unknown option {key:?}"));
-        }
         if let Some(m) = c.members.iter().find(|m| m.streams.has(Stream::Bbo)) {
             return Err(format!(
                 "BITSTAMP: {} asks for bbo, which Bitstamp does not offer",

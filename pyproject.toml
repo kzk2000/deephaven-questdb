@@ -3,29 +3,7 @@ name = "deephaven-questdb"
 version = "0.1.0"
 description = "Deephaven + QuestDB real-time streaming"
 requires-python = ">=3.12"
-authors = [
-    {name = "kzk2000"}
-]
-
-[project.optional-dependencies]
-# Note: ruff and pytest are run via uvx (no installation needed)
-# Install with: pip install -e ".[deephaven]"
-
-# keep in sync with docker/deephaven/Dockerfile (pyarrow etc. come with the Deephaven base image)
-deephaven = [
-    "questdb==6.1.0",
-    "PyYAML==6.0.5",
-    "pyarrow",
-    "deephaven-plugin-tradingview-lightweight==0.1.0",
-]
-
-[build-system]
-requires = ["hatchling==1.32.4"]
-build-backend = "hatchling.build"
-
-[tool.hatch.build.targets.wheel]
-# No importable package at the repo root; this file only carries deps and tool config
-bypass-selection = true
+# Not a package: this file carries the ruff and pytest configuration only (tools run via uvx)
 
 [tool.ruff]
 # Lowest interpreter that runs this code: py312 stays the floor so an older Deephaven image

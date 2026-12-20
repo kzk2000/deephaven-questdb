@@ -21,6 +21,7 @@ mod encode;
 mod guard;
 mod metrics;
 mod qwp;
+mod reserve;
 mod run;
 mod stamp;
 mod start;

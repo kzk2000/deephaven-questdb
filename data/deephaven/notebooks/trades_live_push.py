@@ -7,7 +7,7 @@
 #
 #   exec(open('/data/storage/notebooks/trades_live_push.py').read())
 
-from qdb_live import push_table, stats
+from qdb_live import push_table
 
 trades_log = push_table("trades", snapshot="15m", capacity=500_000)
 
@@ -16,6 +16,3 @@ trades = (
     .sort_descending(order_by=["timestamp"])
     .update_view(["latency_seconds = diffNanos(timestamp, now()) / 1e9"])
 )
-
-if False:
-    print(stats())

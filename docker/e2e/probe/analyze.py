@@ -38,7 +38,7 @@ def main():
         )
         rows.append(
             (
-                f"2 {src}: receipt -> QuestDB timestamp (flush + server stamp)",
+                f"2 {src}: receipt -> QuestDB timestamp (flush + the writer's stamp)",
                 [(int(r["ts_ns"]) - int(r["rx_ns"])) / ms for r in p],
             )
         )

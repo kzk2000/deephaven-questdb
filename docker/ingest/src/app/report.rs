@@ -1,5 +1,6 @@
 //! `ingest_stats` rows (one per exchange and channel, one for the writer) and the health file.
 
+use crate::instrument::{InstrumentId, Instruments};
 use crate::rows::Nanos;
 use crate::sql::Sql;
 use crate::stats::{StatsRow, rates, write};
@@ -22,13 +23,13 @@ pub struct Feed {
 /// Symbols that do not run, per exchange: shown in `detail`.
 pub type Disabled = Vec<(String, String, String)>;
 
-fn table_channel(channel: &str) -> Option<(TableChannel, usize, usize)> {
-    // (writer channel, index into ConnStats::rows, index into ConnStats::events)
+/// `(index into ConnStats::rows, index into ConnStats::events)` of a channel.
+fn counters_of(channel: &str) -> Option<(usize, usize)> {
     match channel {
-        "trades" => Some((TableChannel::Trades, 0, 0)),
-        "books" => Some((TableChannel::Orderbooks, 1, 2)),
-        "bbo" => Some((TableChannel::Bbo, 2, 1)),
-        "liquidity" => Some((TableChannel::Liquidity, 3, 2)),
+        "trades" => Some((0, 0)),
+        "books" => Some((1, 2)),
+        "bbo" => Some((2, 1)),
+        "liquidity" => Some((3, 2)),
         _ => None,
     }
 }
@@ -41,7 +42,7 @@ pub struct Reporter {
     feeds: Vec<Feed>,
     disabled: Disabled,
     metrics: Arc<Metrics>,
-    instruments: i32,
+    instruments: Arc<Instruments>,
     prev: HashMap<String, (i64, i64)>,
     last: Option<Nanos>,
 }
@@ -51,7 +52,7 @@ impl Reporter {
         feeds: Vec<Feed>,
         disabled: Disabled,
         metrics: Arc<Metrics>,
-        instruments: i32,
+        instruments: Arc<Instruments>,
     ) -> Self {
         Self {
             feeds,
@@ -75,6 +76,10 @@ impl Reporter {
         }
     }
 
+    fn symbol(&self, id: InstrumentId) -> &str {
+        self.instruments.get(id).map_or("?", |i| &i.symbol)
+    }
+
     fn detail(&self, feed: &Feed) -> Option<String> {
         let mut parts = Vec::new();
         let off: Vec<_> = self
@@ -90,9 +95,9 @@ impl Reporter {
         for c in &feed.connections {
             for (id, s) in &c.symbols {
                 if s.refused.load(Relaxed) {
-                    silent.push(format!("#{} refused", id.index()));
+                    silent.push(format!("{} refused", self.symbol(*id)));
                 } else if s.subscribed.load(Relaxed) != 0 && s.events.load(Relaxed) == 0 {
-                    silent.push(format!("#{} subscribed, no data yet", id.index()));
+                    silent.push(format!("{} subscribed, no data yet", self.symbol(*id)));
                 }
             }
             if let Ok(e) = c.last_error.lock()
@@ -131,7 +136,7 @@ impl Reporter {
             }
         }
         for feed in &self.feeds {
-            let Some((writer_channel, row_ix, event_ix)) = table_channel(feed.channel) else {
+            let Some((row_ix, event_ix)) = counters_of(feed.channel) else {
                 continue;
             };
             let sum =
@@ -141,7 +146,6 @@ impl Reporter {
             let key = format!("{}/{}", feed.exchange, feed.channel);
             let before = self.prev.insert(key, (msgs, rows)).unwrap_or((msgs, rows));
             let (msgs_per_s, rows_per_s) = rates(before, (msgs, rows), seconds);
-            let ch = snap.channel(writer_channel);
             let (delays, lags) = by_exchange
                 .get(feed.exchange.as_str())
                 .map_or((&[][..], &[][..]), |(d, l)| (d, l));
@@ -157,8 +161,8 @@ impl Reporter {
                 symbols: feed.symbols,
                 msgs,
                 rows,
-                skipped: ch.skipped as i64
-                    + (msgs - rows).max(0) * i64::from(feed.channel != "trades"),
+                // trades: the replay guard's drops are counted by the writer, for all exchanges together
+                skipped: (msgs - rows).max(0) * i64::from(feed.channel != "trades"),
                 msgs_per_s,
                 rows_per_s,
                 delay_p50_ms: percentile(delays, 0.5),
@@ -179,10 +183,10 @@ impl Reporter {
             worker: "ingest".into(),
             channel: "writer".into(),
             venues: String::new(),
-            symbols: self.instruments,
+            symbols: i32::try_from(self.instruments.len()).unwrap_or(i32::MAX),
             msgs: snap.frames as i64,
             rows: published,
-            skipped: 0,
+            skipped: snap.channel(TableChannel::Trades).skipped as i64,
             rejections: snap.rejections as i64,
             rss_mb: rss_mb(),
             discarded: snap.discarded() as i64,
@@ -203,17 +207,44 @@ impl Reporter {
         write(sql, now, &rows)
     }
 
-    /// `ok` unless the writer has been rejected for good for over five minutes (a wrong schema nobody fixed).
-    /// A QuestDB outage alone is `ok`: the spool holds the rows.
-    pub fn health(&self, rejected_since: &mut Option<Nanos>, now: Nanos) -> String {
-        match self.metrics.state() {
-            WriterState::Rejected => {
-                let since = *rejected_since.get_or_insert(now);
-                if now - since > 300_000_000_000 {
-                    return "bad writer rejected for over 5 minutes".into();
+    /// What the health file says; see [`WriterHealth`].
+    pub fn health(&self, watch: &mut WriterHealth, now: Nanos) -> String {
+        watch.judge(&self.metrics.snapshot(), now)
+    }
+}
+
+/// Judges the writer over time. A QuestDB outage alone is `ok`: the rows go to the spool. Not `ok`: rejected for good
+/// for over five minutes (a wrong schema nobody fixed), or rows waiting in memory for over a minute without one
+/// reaching the spool (its disk is full or not writable): a restart now would lose them.
+#[derive(Default)]
+pub struct WriterHealth {
+    rejected_since: Option<Nanos>,
+    /// Since when rows wait, and the published count then.
+    stuck_since: Option<(Nanos, u64)>,
+}
+
+impl WriterHealth {
+    fn judge(&mut self, snap: &crate::writer::Snapshot, now: Nanos) -> String {
+        const SECOND: Nanos = 1_000_000_000;
+        if snap.state == WriterState::Rejected {
+            let since = *self.rejected_since.get_or_insert(now);
+            self.stuck_since = None;
+            if now - since > 300 * SECOND {
+                return "bad writer rejected for over 5 minutes".into();
+            }
+            return format!("ok {now}");
+        }
+        self.rejected_since = None;
+        match self.stuck_since {
+            Some((since, published)) if snap.pending > 0 && snap.published == published => {
+                if now - since > 60 * SECOND {
+                    return format!(
+                        "bad {} rows wait in memory, none reached the spool for over a minute",
+                        snap.pending
+                    );
                 }
             }
-            _ => *rejected_since = None,
+            _ => self.stuck_since = (snap.pending > 0).then_some((now, snap.published)),
         }
         format!("ok {now}")
     }
@@ -248,8 +279,29 @@ pub fn check_health_file(path: &Path, now: Nanos, max_age_s: i64) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::instrument::InstrumentId;
+    use crate::instrument::{ContractType, Instrument, SizeUnit};
     use crate::venues::{Stream, Streams};
+
+    #[test]
+    fn rows_that_never_reach_the_spool_are_unhealthy_and_an_outage_is_not() {
+        const S: Nanos = 1_000_000_000;
+        let snap = |pending, published| {
+            let mut s = crate::writer::Snapshot::default();
+            (s.state, s.pending, s.published) = (WriterState::Reconnecting, pending, published);
+            s
+        };
+        let mut w = WriterHealth::default();
+        // QuestDB away, the spool takes the rows
+        for t in 0..40 {
+            assert!(w.judge(&snap(3, t as u64), t * 5 * S).starts_with("ok"));
+        }
+        // the spool takes nothing any more
+        let mut w = WriterHealth::default();
+        assert!(w.judge(&snap(10, 7), 0).starts_with("ok"));
+        assert!(w.judge(&snap(500, 7), 60 * S).starts_with("ok"));
+        assert!(w.judge(&snap(900, 7), 65 * S).starts_with("bad 900 rows"));
+        assert!(w.judge(&snap(2, 950), 70 * S).starts_with("ok"));
+    }
 
     #[test]
     fn health_file_must_be_fresh_and_ok() {
@@ -265,49 +317,84 @@ mod tests {
         assert!(check_health_file(&dir, 0, 30).is_err());
     }
 
-    #[test]
-    fn rows_cover_feeds_and_the_writer() {
+    fn instruments(symbols: &[&str]) -> (Arc<Instruments>, Vec<InstrumentId>) {
+        let mut all = Instruments::default();
+        let ids = symbols
+            .iter()
+            .map(|s| {
+                all.add(Instrument {
+                    exchange: "EXA".into(),
+                    symbol: (*s).into(),
+                    contract_type: ContractType::Spot,
+                    size_unit: SizeUnit::Base,
+                    contract_size: 1.0,
+                })
+            })
+            .collect();
+        (Arc::new(all), ids)
+    }
+
+    fn trades_feed(exchange: &str, ids: &[InstrumentId]) -> (Feed, Arc<ConnStats>) {
         let stats = Arc::new(ConnStats::new(
-            "EXA",
+            exchange,
             "public",
             Streams::of(&[Stream::Trades]),
-            &[],
+            ids,
         ));
-        stats.events[0].store(10, Relaxed);
-        stats.rows[0].store(8, Relaxed);
         let feed = Feed {
-            exchange: "EXA".into(),
+            exchange: exchange.into(),
             channel: "trades",
             symbols: 2,
-            connections: vec![stats],
+            connections: vec![Arc::clone(&stats)],
         };
+        (feed, stats)
+    }
+
+    #[test]
+    fn rows_cover_feeds_and_the_writer() {
+        let (feed, stats) = trades_feed("EXA", &[]);
+        stats.events[0].store(10, Relaxed);
+        stats.rows[0].store(8, Relaxed);
         let mut r = Reporter::new(
             vec![feed],
             vec![("EXA".into(), "X-USD".into(), "gone".into())],
             Arc::new(Metrics::default()),
-            2,
+            instruments(&["A-USD", "B-USD"]).0,
         );
         let rows = r.rows(1_000_000_000);
         assert_eq!(rows.len(), 2);
-        assert_eq!(
-            (
-                rows[0].worker.as_str(),
-                rows[0].channel.as_str(),
-                rows[0].msgs,
-                rows[0].rows
-            ),
-            ("exa", "trades", 10, 8)
-        );
-        assert!(
-            rows[0]
-                .detail
-                .as_deref()
-                .is_some_and(|d| d.contains("X-USD"))
-        );
-        assert_eq!(
-            (rows[1].worker.as_str(), rows[1].channel.as_str()),
-            ("ingest", "writer")
-        );
-        let _ = InstrumentId::index;
+        let of = |r: &StatsRow| (r.worker.clone(), r.channel.clone(), r.msgs, r.rows);
+        assert_eq!(of(&rows[0]), ("exa".into(), "trades".into(), 10, 8));
+        let detail = rows[0].detail.as_deref().unwrap_or("");
+        assert!(detail.contains("X-USD"), "{detail}");
+        assert_eq!(of(&rows[1]), ("ingest".into(), "writer".into(), 0, 0));
+        assert_eq!(rows[1].symbols, 2);
+    }
+
+    #[test]
+    fn replayed_trades_are_counted_once_on_the_writer_row() {
+        let metrics = Arc::new(Metrics::default());
+        metrics.skipped(TableChannel::Trades);
+        let feeds = vec![trades_feed("EXA", &[]).0, trades_feed("EXB", &[]).0];
+        let mut r = Reporter::new(feeds, vec![], metrics, instruments(&[]).0);
+        let skipped: Vec<i64> = r.rows(1).iter().map(|r| r.skipped).collect();
+        assert_eq!(skipped, [0, 0, 1]);
+    }
+
+    #[test]
+    fn detail_names_the_symbols() {
+        let (all, ids) = instruments(&["A-USD", "B-USD"]);
+        let (feed, stats) = trades_feed("EXA", &ids);
+        for (id, s) in &stats.symbols {
+            if *id == ids[0] {
+                s.refused.store(true, Relaxed);
+            } else {
+                s.subscribed.store(1, Relaxed);
+            }
+        }
+        let mut r = Reporter::new(vec![feed], vec![], Arc::new(Metrics::default()), all);
+        let detail = r.rows(1)[0].detail.clone().unwrap_or_default();
+        assert!(detail.contains("A-USD refused"), "{detail}");
+        assert!(detail.contains("B-USD subscribed, no data yet"), "{detail}");
     }
 }

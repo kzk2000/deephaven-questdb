@@ -9,7 +9,7 @@ use ingest::events::Stamp;
 use ingest::rows::Side;
 use ingest::venues::coinbase::Coinbase;
 use ingest::venues::testkit::{Recorded, Replay, spot_connection};
-use ingest::venues::{Adapter, Stream, Streams};
+use ingest::venues::{Stream, Streams};
 use serde_json::Value;
 
 fn frames(path: &str) -> Vec<(i64, String)> {
@@ -55,17 +55,6 @@ fn subscribes_each_product_alone_with_the_channels_of_its_streams() {
             r#"{"type":"subscribe","product_ids":["ETH-USD"],"channels":["heartbeat","matches","level2_batch"]}"#,
         ]
     );
-}
-
-#[test]
-fn an_unknown_option_is_refused() {
-    let mut c = spot_connection(
-        "COINBASE",
-        &[("BTC-USD", "BTC-USD")],
-        Streams::of(&Stream::ALL),
-    );
-    c.options.insert("x".into(), Value::Null);
-    assert!(Coinbase.connect(&c).is_err());
 }
 
 #[test]

@@ -79,7 +79,6 @@ fn bench(c: &mut Criterion) {
         }],
         limits: Limits::default(),
         book_facts: Default::default(),
-        options: Default::default(),
         instruments: Arc::new(instruments),
     };
     let mut venue = OKX.connect(&conn).unwrap();

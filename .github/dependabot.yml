@@ -1,7 +1,9 @@
 # Weekly update PRs, grouped per ecosystem to keep the noise down. Digest-pinned base images
 # (tag@sha256) are bumped together with their tag. Pins that must move together with code are
 # ignored here and bumped by hand (CLAUDE.md "Upgrading QuestDB or Deephaven"): pydeephaven
-# (equals the Deephaven server version), questdb-rs (matches the QuestDB server), the Rust toolchain image.
+# (equals the Deephaven server version; a Dockerfile ARG that Dependabot cannot read), questdb-rs (matches the
+# QuestDB server), the Rust toolchain image. Image tags in the compose files (traefik, oauth2-proxy, keycloak,
+# postgres, rclone) are bumped by hand too (docs/architecture.md lists them).
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -40,6 +42,7 @@ updates:
   - package-ecosystem: docker
     directories:
       - /docker/deephaven
+      - /docker/e2e
       - /docker/ingest
       - /docker/portal
       - /docker/questdb

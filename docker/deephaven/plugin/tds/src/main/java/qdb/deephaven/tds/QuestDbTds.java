@@ -33,7 +33,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
- * A QuestDB table as a Deephaven TableDataService table, in Java (spike of phase 0).
+ * A QuestDB table as a Deephaven TableDataService table, in Java.
  *
  * <pre>
  * t = QuestDbTds.live("questdb", 9000, 9010, "trades", Map.of("history_seconds", 600))   // Groovy / Java
@@ -650,7 +650,7 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         }
         Layout l = new Layout(cols, schema);
         if (cols.get(l.tsCol).wireType != QwpConstants.TYPE_TIMESTAMP_NANOS) {
-            throw new IllegalStateException("the TDS spike needs a TIMESTAMP_NS designated timestamp");
+            throw new IllegalStateException("the TDS needs a TIMESTAMP_NS designated timestamp");
         }
         dedup.setTicksPerMicro(1000);
         layout = l;

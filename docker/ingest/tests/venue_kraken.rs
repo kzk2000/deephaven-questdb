@@ -424,9 +424,6 @@ fn depth_rule() {
         KRAKEN.connect(&c).is_err(),
         "without books.depths no depth is known to be accepted"
     );
-    let mut c = connection(10);
-    c.options.insert("depth".into(), 25.into());
-    assert!(KRAKEN.connect(&c).err().unwrap().contains("unknown option"));
 }
 
 #[test]

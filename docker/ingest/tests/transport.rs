@@ -6,7 +6,7 @@ mod support;
 use ingest::derive::pipeline::PipelineConfig;
 use ingest::rows::{Row, RowData};
 use ingest::time;
-use ingest::transport::{ConnStats, LinkState, Sink, Task, Timing, run, stop_channel};
+use ingest::transport::{ConnStats, LinkState, Sink, Task, Timing, run, stop_channel, supervise};
 use ingest::venues::testkit::spot_connection;
 use ingest::venues::{Stream, Streams};
 use std::sync::atomic::Ordering::Relaxed;
@@ -58,6 +58,7 @@ fn timing() -> Timing {
         connect_timeout: Duration::from_millis(500),
         send_timeout: Duration::from_millis(500),
         close_timeout: Duration::from_millis(200),
+        dead_socket: Duration::from_secs(5),
         tick: Duration::from_millis(50),
         backoff: (Duration::from_millis(20), Duration::from_millis(100)),
         resubscribe: (Duration::from_millis(50), Duration::from_millis(200)),
@@ -193,6 +194,37 @@ async fn a_silent_server_is_reconnected_by_the_watchdog() {
 }
 
 #[tokio::test]
+async fn a_dead_socket_is_noticed_before_the_silence_timeout() {
+    let fake = Fake::start(Mode::Silent).await;
+    let mut connection = spot_connection("DUMMY", &[("BTC-USD", "BTC")], Streams::of(&Stream::ALL));
+    fake.url.clone_into(&mut connection.url);
+    connection.limits.silence_timeout = Duration::from_secs(3600);
+    let ids: Vec<_> = connection.members.iter().map(|m| m.id).collect();
+    let stats = Arc::new(ConnStats::new(
+        "DUMMY",
+        "public",
+        Streams::of(&Stream::ALL),
+        &ids,
+    ));
+    let (stop, rx) = stop_channel();
+    let task = Task {
+        adapter: &DUMMY,
+        connection,
+        sink: Arc::new(Collect::default()),
+        clock: time::system(),
+        stats: Arc::clone(&stats),
+        timing: Timing {
+            dead_socket: Duration::from_millis(200),
+            ..timing()
+        },
+    };
+    let join = tokio::spawn(run(task, rx));
+    until("two reconnects", || stats.reconnects.load(Relaxed) >= 2).await;
+    stop.send(true).expect("stop");
+    join.await.expect("task");
+}
+
+#[tokio::test]
 async fn snapshots_alone_do_not_count_as_a_live_feed() {
     let fake = Fake::start(Mode::SnapshotOnly).await;
     let r = start(&fake.url, &[("BTC-USD", "BTC")], None);
@@ -201,6 +233,50 @@ async fn snapshots_alone_do_not_count_as_a_live_feed() {
     assert_eq!(r.stats.last_live_ns.load(Relaxed), 0);
     assert_eq!(r.sink.trades(), 0);
     r.finish().await;
+}
+
+/// Panics at the first row, then collects: a bug in a connection's own code.
+#[derive(Default)]
+struct PanicOnce(std::sync::atomic::AtomicBool, Collect);
+
+impl Sink for PanicOnce {
+    fn send(&self, row: Row) -> bool {
+        assert!(self.0.swap(true, Relaxed), "simulated bug");
+        self.1.send(row)
+    }
+}
+
+#[tokio::test]
+async fn a_connection_whose_code_panics_is_started_again() {
+    let fake = Fake::start(Mode::Normal).await;
+    let mut connection = spot_connection("DUMMY", &[("BTC-USD", "BTC")], Streams::of(&Stream::ALL));
+    fake.url.clone_into(&mut connection.url);
+    let ids: Vec<_> = connection.members.iter().map(|m| m.id).collect();
+    let stats = Arc::new(ConnStats::new(
+        "DUMMY",
+        "public",
+        Streams::of(&Stream::ALL),
+        &ids,
+    ));
+    let sink = Arc::new(PanicOnce::default());
+    let (stop, rx) = stop_channel();
+    let task = Task {
+        adapter: &DUMMY,
+        connection,
+        sink: Arc::clone(&sink) as Arc<dyn Sink>,
+        clock: time::system(),
+        stats: Arc::clone(&stats),
+        timing: timing(),
+    };
+    let join = tokio::spawn(supervise(task, rx));
+    until("rows after the panic", || sink.1.trades() >= 5).await;
+    assert_eq!(stats.state(), LinkState::Live);
+    assert_eq!(stats.reconnects.load(Relaxed), 1);
+    stop.send(true).expect("stop");
+    tokio::time::timeout(Duration::from_secs(3), join)
+        .await
+        .expect("stop in time")
+        .expect("supervisor");
 }
 
 #[tokio::test]

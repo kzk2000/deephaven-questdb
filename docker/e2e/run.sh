@@ -1,5 +1,5 @@
 #!/bin/bash
-# Phase-2 driver of the disposable end-to-end stack (project `e2e`, ports 39000/39009/39010/39812/39100).
+# Driver of the disposable end-to-end stack (project `e2e`, ports 39000/39009/39010/39812/39100).
 # NEVER touches the live containers. Steps run one at a time, each waits until the 1-min load is < LOAD_MAX.
 #   docker/e2e/run.sh <step>...     steps: prepare build up plugin notebooks exact health backup resilience switch speed down all
 # Env: E2E_DIR (/tmp/e2e) LOAD_MAX (10) RES (results dir, $E2E_DIR/res) E2E_COMPOSE_EXTRA (one more compose file,
@@ -35,14 +35,14 @@ plugin() {  # every plugin / script test, against the e2e QuestDB (QDB_HTTP / QD
   run pubsub_checks "${PY[@]}" $T/pubsub_checks.py
   run hub_multiwal "${PY[@]}" $T/hub_multiwal.py 20 8 100        # needs QDB_ILP_PORT=39009
   run snapshot_race "${PY[@]}" $T/snapshot_race.py 300000
-  run snapshot_limit "${PY[@]}" $T/snapshot_limit.py             # 3M rows, ~3 min; IDLE_MILLIS=5000 is set by up() env below
+  run snapshot_limit "${PY[@]}" $T/snapshot_limit.py             # 3M rows, ~3 min; the hub idle close of 5 s is set in docker-compose.e2e.yml
   run storage_policy env QDB_URL=$Q bash docker/questdb/questdb-patches/test/storage_policy.sh   # needs STORAGE_POLICY_CHECK_INTERVAL=5000 (e2e env)
   run dh_resume env DH_PORT=39100 "${PYDH[@]}" docker/deephaven/plugin/test/resume.py     # DH :39100, see its docstring env
   # separate disposable servers (own ports, not the e2e project): ACL (acl_checks.py header recipe on 39600/39610)
   #   and cold tier (tier/build-runtime.sh, tier/e2e.py, tier/stress.py: 3 nodes + rclone S3, ~10 min, ~4 cores)
   run acl_checks env QDB_IMAGE="${QDB_IMAGE:-e2e-questdb:final}" bash docker/e2e/acl.sh
   run tier_e2e bash -c 'cd docker/questdb/plugin/test/tier && ./build-runtime.sh && python3 e2e.py'
-  run tds_core bash docker/deephaven/plugin/tds/test.sh           # integration branch / after java-tds merge only
+  run tds_core bash docker/deephaven/plugin/tds/test.sh        
   run unit_misc bash -c 'make pytest && python3 -m unittest discover -s docker/portal/test'
 }
 notebooks() { run notebooks "${PYDH[@]}" docker/e2e/run_notebooks.py --port 39100; }

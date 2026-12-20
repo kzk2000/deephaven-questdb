@@ -14,7 +14,7 @@ The :9010 probe needs the QuestDB SDK (QWP over WebSocket); without it the probe
 
 Checks: freshness per (table, venue) against `config/feeds.yaml` (+ `config/exchanges/`),
 `ingest_stats` counters (rejections / discarded / resent grew, loop lag), QuestDB WAL lag,
-suspended tables, materialized view status, write amplification of the tables the shared
+suspended tables, materialized view status and age, write amplification of the tables the shared
 writer's stamps / period refresh keep at ~1, free disk and size of `data/questdb`.
 """
 
@@ -49,7 +49,7 @@ def load_config(path=None, exchanges=None):
 
 DEFAULTS = {
     "counter_window_min": 5,  # rejections / discarded / resent growth looked at over this window
-    "lag_p99_ms": 50,  # mean of a worker's loop-lag p99 samples in the window
+    "lag_p99_ms": 50,  # mean of one source's loop-lag p99 samples in the window
     "stats_stale_s": 60,  # ingest_stats is written every 10 s
     "wal_lag_txn": 1000,  # sequencerTxn - writerTxn (~60 commits/s in total)
     "write_amp_p99": 10,  # per table: --set write_amp_p99.<table>=N
@@ -61,7 +61,10 @@ DEFAULTS = {
     "data_gb": 10,  # a held CHECKPOINT grew 2 GB to 42 GB (docs/performance.md)
     "pubsub_timeout_s": 8,
 }
-# the shared writer stamps trades, orderbooks, bbo and perps_liquidity from one clock (commits
+# Newest bucket start of each view, in seconds behind the server clock. The ingest triggers the refreshes, so
+# a view can stop while its status stays "valid". Normal: bucket length + refresh interval + delay.
+VIEW_AGES = {"orderbooks_1s": 60, "perps_trades_10s": 90, "perps_liquidity_1m": 180}
+# the writer stamps trades, orderbooks, bbo and perps_liquidity from one clock (commits
 # append in order); the views stay watched for the period-refresh fix.
 WRITE_AMP_TABLES = [
     "trades",
@@ -203,12 +206,10 @@ def collect(base, cfg, pubsub_addr=None, data_dir=DATA_DIR):
             f"select exchange, timestamp from {table} latest on timestamp partition by exchange"
         )
         snap["latest"][table] = {r["exchange"]: parse_ts(r["timestamp"]) for r in rows}
-    cols = {r["column"] for r in rest.rows("select \"column\" from table_columns('ingest_stats')")}
-    extra = ", max(resent) - min(resent) resent" if "resent" in cols else ""
     win = int(cfg["counter_window_min"])
     snap["counters"] = rest.rows(
         "select worker, channel, max(rejections) - min(rejections) rejections, "
-        f"max(discarded) - min(discarded) discarded{extra}, "
+        "max(discarded) - min(discarded) discarded, max(resent) - min(resent) resent, "
         "avg(loop_lag_p99_ms) lag_p99_ms, max(timestamp) last "
         f"from ingest_stats where timestamp > dateadd('m', -{win}, now()) group by worker, channel"
     )
@@ -229,6 +230,10 @@ def collect(base, cfg, pubsub_addr=None, data_dir=DATA_DIR):
             "select view_name, view_status, invalidation_reason from materialized_views()"
         )
     ]
+    for v in snap["views"]:
+        if v["name"] in VIEW_AGES:
+            newest = rest.rows(f"select max(timestamp) t from {v['name']}")
+            v["last"] = parse_ts(newest[0]["t"]) if newest else None
     snap["tables"] = rest.rows(
         "select table_name, table_write_amp_p90, table_write_amp_p99, table_write_amp_count, "
         "table_suspended from tables()"
@@ -247,8 +252,8 @@ def collect(base, cfg, pubsub_addr=None, data_dir=DATA_DIR):
 
 
 def _who(row):
-    """`worker/channel` of an ingest_stats row: counters are cumulative per worker AND channel (the
-    ingest writes one row per pair: worker `ingest` = the writer, others = one per exchange)."""
+    """`worker/channel` of an ingest_stats row: counters are cumulative per `worker` AND channel (the
+    ingest writes one row per pair: `ingest` = the writer, the others = one per exchange)."""
     return f"{row['worker']}/{row['channel']}" if row.get("channel") else row["worker"]
 
 
@@ -300,6 +305,17 @@ def evaluate(snap, cfg, ages):
     for v in snap.get("views", []):
         if v["status"] not in ("valid", "refreshing"):
             problems.append(f"view: {v['name']} status {v['status']} {v['reason'] or ''}".rstrip())
+        limit = cfg.get(f"view_age.{v['name']}", VIEW_AGES.get(v["name"]))
+        if limit is None or "last" not in v:
+            continue
+        if v["name"] == "orderbooks_1s" and not any(t == "orderbooks" for t, _ in ages):
+            continue  # INGEST_ORDERBOOKS=0: nothing to refresh from
+        if v["last"] is None:
+            problems.append(f"view: {v['name']} has no rows")
+        elif now - v["last"] > limit:
+            problems.append(
+                f"view: {v['name']} newest bucket {now - v['last']:.0f}s old (> {limit:g}s), not refreshed?"
+            )
     watch = cfg.get("write_amp_tables", WRITE_AMP_TABLES)
     for t in snap.get("tables", []):
         name = t["table_name"]
@@ -355,11 +371,12 @@ def build_config(overrides):
     for k, v in overrides.items():
         if k in cfg:
             cfg[k] = float(v)
-        elif k.startswith("write_amp_p90.") or k.startswith("write_amp_p99."):
+        elif k.startswith(("write_amp_p90.", "write_amp_p99.", "view_age.")):
             cfg[k] = float(v)
         elif not k.startswith("age."):
             raise SystemExit(
-                f"unknown threshold {k!r}; known: {', '.join(sorted(cfg))}, age.<table>.<VENUE>, write_amp_p90|p99.<table>"
+                f"unknown threshold {k!r}; known: {', '.join(sorted(cfg))}, age.<table>.<VENUE>, "
+                "view_age.<view>, write_amp_p90|p99.<table>"
             )
     return cfg
 

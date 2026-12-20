@@ -193,7 +193,7 @@ fn first_trade_and_book_are_as_recorded() {
 }
 
 #[test]
-fn subscribe_resubscribe_and_options() {
+fn subscribe_resubscribe() {
     let mut c = connection();
     let mut replay = Replay::open(&BITSTAMP, &c).unwrap();
     let json = |t: &str| serde_json::from_str::<Value>(t).unwrap();
@@ -222,18 +222,9 @@ fn subscribe_resubscribe_and_options() {
     // only the streams of a member
     c.members[1].streams = Streams::of(&[Stream::Trades]);
     assert_eq!(Replay::open(&BITSTAMP, &c).unwrap().rec.sent().len(), 3);
-    // no bbo, no options
+    // no bbo
     c.members[0].streams = Streams::of(&[Stream::Bbo]);
     assert!(BITSTAMP.connect(&c).err().unwrap().contains("bbo"));
-    let mut c = connection();
-    c.options.insert("x".into(), 1.into());
-    assert!(
-        BITSTAMP
-            .connect(&c)
-            .err()
-            .unwrap()
-            .contains("unknown option")
-    );
     assert_eq!(
         BITSTAMP.streams(),
         Streams::of(&[Stream::Trades, Stream::Books])

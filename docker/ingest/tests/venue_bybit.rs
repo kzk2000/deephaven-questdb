@@ -611,7 +611,7 @@ fn a_jump_in_u_is_a_gap_and_a_repeat_is_stale() {
 }
 
 #[test]
-fn subscribe_ping_resubscribe_routes_and_options() {
+fn subscribe_ping_resubscribe_routes() {
     let json = |t: &str| serde_json::from_str::<Value>(t).unwrap();
     let c = linear();
     let mut r = Replay::open(&BYBIT, &c).unwrap();
@@ -667,13 +667,10 @@ fn subscribe_ping_resubscribe_routes_and_options() {
     // USDC perpetuals: the native name is BTCPERP
     let usdc = connection(&[("BTC-USDC-PERP", "BTCPERP")], true);
     assert!(Replay::open(&BYBIT, &usdc).unwrap().rec.sent()[0].contains("publicTrade.BTCPERP"));
-    // no bbo, no options, no depths in the exchange file
+    // no bbo, no depths in the exchange file
     let mut c = linear();
     c.members[0].streams = Streams::of(&[Stream::Bbo]);
     assert!(BYBIT.connect(&c).err().unwrap().contains("bbo"));
-    let mut c = linear();
-    c.options.insert("x".into(), 1.into());
-    assert!(BYBIT.connect(&c).err().unwrap().contains("unknown option"));
     let mut c = linear();
     c.book_facts.depths.clear();
     assert!(BYBIT.connect(&c).err().unwrap().contains("books.depths"));

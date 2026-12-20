@@ -2,8 +2,8 @@
 
 Code: `docker/ingest/src/derive/` (`convert.rs` size conversion, `liquidity.rs` liquidity metrics, `bbo.rs`),
 `src/venues/<name>/` (one adapter per venue), the symbols and contract facts in `config/exchanges/<name>.yaml` and
-`config/feeds.yaml`. Perps are ordinary venues of the same service: no separate process. The Python versions the Rust
-code is checked against: `tests/reference/perps.py`, `liquidity.py`. Ingest in general:
+`config/feeds.yaml`. Perps are ordinary venues of the ingest: no separate process. The liquidity metrics are checked against frozen
+values (`docker/ingest/tests/golden/liquidity.json`, `tests/liquidity_golden.rs`). Ingest in general:
 [docker/ingest/README.md](../docker/ingest/README.md).
 
 ## Instruments and size columns
@@ -35,7 +35,7 @@ WebSocket hosts are reachable.
   linear USDT only).
 - Binance USD-M: static BTCUSDT/ETHUSDT/SOLUSDT list, `aggTrade` trades and the partial book stream
   `<symbol>@depth20@100ms` (an incremental book needs a REST snapshot, which is blocked). Two routes
-  (`/public` for quotes and depth, `/market` for trades): the wrong route accepts a subscription and stays silent. Only 20 levels, so reach is ~0.35 bps BTC / ~0.8 bps ETH and every depth
+  (`/public` for depth, `/market` for trades): the wrong route accepts a subscription and stays silent. Only 20 levels, so reach is ~0.35 bps BTC / ~0.8 bps ETH and every depth
   bucket from 1 bp up is a lower bound (shown as such); trades are complete (base-coin sizes,
   `notional_usd == size*price` verified live).
 
@@ -46,9 +46,8 @@ because the stored `orderbooks` top-20 reach only 0.4-4.7 bps from mid; the row 
 
 - Timestamps: `timestamp` = the writer's stamp; `receipt_timestamp` = receipt of the newest book update the
   row was computed from (Hyperliquid: raw or `nSigFigs` aggregated book, whichever is newer);
-  `exchange_timestamp` = venue time ([timestamps](../docker/ingest/README.md#timestamps)). Rows older than the shared
-  writer (2026-12, [why](performance.md#write-amplification-why-one-writer-hour-partitions-and-period-views)) carry
-  the venue's book time in `timestamp`: do not compare across it; `exchange_timestamp` / `receipt_timestamp` are NULL there.
+  `exchange_timestamp` = venue time ([which timestamp for what](architecture.md#data-model),
+  [why a writer stamp](performance.md#write-amplification-why-one-writer-hour-partitions-and-period-views)).
 - Columns: mid, best_bid/ask, spread_bps, bid/ask_levels, `bid_reach_bps` / `ask_reach_bps` (coverage),
   `bid_usd_{1,2,3,5,10,25,50,100}bp` / `ask_usd_...` (USD resting within N bps of mid, cumulative),
   `buy/sell_slip_bps_{10k,50k,100k,250k,500k,1m,5m}` (market order walk vs mid; NULL = the published book cannot

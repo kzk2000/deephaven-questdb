@@ -6,6 +6,7 @@
 //! queue between calls. `flush` itself never waits for the network: it writes the frame to the spool.
 
 use super::config::Config;
+use super::reserve::{Reserve, ReserveFile, is_full};
 use super::wire::{Connector, Stamped, Wire, WireError, WireStatus};
 use crate::instrument::Instrument;
 use questdb::ErrorCode;
@@ -143,14 +144,18 @@ impl Wire for QwpWire {
 /// Opens QWP connections for a [`Config`].
 pub struct QwpConnector {
     conf: String,
+    addr: String,
     sf_dir: std::path::PathBuf,
+    reserve: Reserve<ReserveFile>,
 }
 
 impl QwpConnector {
     pub fn new(config: &Config) -> Self {
         Self {
             conf: config.qwp_conf(),
+            addr: config.addr.clone(),
             sf_dir: config.sf_dir.clone(),
+            reserve: Reserve::new(ReserveFile::new(&config.sf_dir)),
         }
     }
 }
@@ -160,9 +165,21 @@ impl Connector for QwpConnector {
         std::fs::create_dir_all(&self.sf_dir).map_err(|e| {
             WireError::Other(format!("spool directory {}: {e}", self.sf_dir.display()))
         })?;
-        let sender = Sender::from_conf(&self.conf).map_err(|e| classify(&e))?;
-        Ok(Box::new(QwpWire::new(sender)))
+        let open = || -> Result<Box<dyn Wire>, WireError> {
+            let sender = Sender::from_conf(&self.conf).map_err(|e| classify(&e))?;
+            Ok(Box::new(QwpWire::new(sender)))
+        };
+        self.reserve
+            .connect(open, is_full, || reachable(&self.addr))
     }
+}
+
+/// Whether something accepts connections at `addr` (`host:port`).
+fn reachable(addr: &str) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    addr.to_socket_addrs().is_ok_and(|mut all| {
+        all.any(|a| TcpStream::connect_timeout(&a, Duration::from_secs(1)).is_ok())
+    })
 }
 
 #[cfg(test)]

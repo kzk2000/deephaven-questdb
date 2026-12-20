@@ -250,7 +250,8 @@ Set a JWT key and QuestDB starts with the bundled `qdb.acl` plugin (open-source 
 ```
 QDB_ACL_JWT_HS256_SECRET=...            # or QDB_ACL_JWT_RS256_PUBLIC_KEY_FILE=/path/key.pem
 QDB_ACL_GRANTS_FILE=/etc/qdb-acl/acl.conf
-QDB_ACL_JWT_ISSUER / QDB_ACL_JWT_AUDIENCE / QDB_ACL_JWT_GROUPS_CLAIM (groups) / QDB_ACL_ADMIN_GROUP (admin)
+QDB_ACL_JWT_ISSUER / QDB_ACL_JWT_AUDIENCE / QDB_ACL_JWT_GROUPS_CLAIM (groups) / QDB_ACL_JWT_PRINCIPAL_CLAIM (sub: names the user) / QDB_ACL_ADMIN_GROUP (admin)
+QDB_ACL_ENABLED=true                    # force it on without a key or grants file (default: on when a JWT key or a grants file is set)
 QDB_ACL_ILP_TCP_TRUSTED=true            # opt in to anonymous ILP over TCP (default: denied), trusted networks only
 QDB_HTTP_USER / QDB_HTTP_PASSWORD       # the admin (also QDB_PG_USER / QDB_PG_PASSWORD on 8812)
 ```

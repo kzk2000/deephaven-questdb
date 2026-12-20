@@ -12,7 +12,6 @@ connection:
   # Docs (.../api/rate-limits-and-user-limits), per IP: 10 connections, 1000 subscriptions, 2000
   # messages per minute. 5 subscriptions per symbol (trades, bbo, l2Book + 2 aggregated l2Book).
   max_symbols_per_connection: 100   # our choice
-  messages_per_minute: 2000
   ping_interval_s: 30             # our choice, works (recorded 2026-12-19): {"method":"ping"}, reply channel `pong` (fixtures/hyperliquid)
   silence_timeout_s: 60           # our choice
   # Probed 2026-12-19: an unknown coin or an nSigFigs outside 2..5 is not answered, the server closes the connection

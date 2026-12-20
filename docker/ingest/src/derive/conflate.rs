@@ -67,10 +67,6 @@ impl Conflator {
         }
     }
 
-    pub fn is_pending(&self) -> bool {
-        self.pending
-    }
-
     /// The next update is written at once, whatever was written last (the first uncrossed state).
     pub fn open(&mut self) {
         self.last_write = None;
@@ -85,56 +81,6 @@ impl Conflator {
     /// Held states that a newer one replaced before they were written.
     pub fn replaced(&self) -> u64 {
         self.replaced
-    }
-}
-
-/// Earliest deadline over many keys: the caller sleeps until [`DueQueue::earliest`], then pops due keys.
-#[derive(Debug, Default)]
-pub struct DueQueue {
-    current: Vec<Option<Nanos>>,
-    heap: std::collections::BinaryHeap<std::cmp::Reverse<(Nanos, usize)>>,
-}
-
-impl DueQueue {
-    /// Sets the deadline of `key` (a small index, e.g. the pipeline's slot); `None` clears it.
-    pub fn set(&mut self, key: usize, due: Option<Nanos>) {
-        if self.current.len() <= key {
-            self.current.resize(key + 1, None);
-        }
-        if self.current[key] == due {
-            return;
-        }
-        self.current[key] = due;
-        if let Some(due) = due {
-            self.heap.push(std::cmp::Reverse((due, key)));
-        }
-    }
-
-    fn drop_stale(&mut self) {
-        while let Some(&std::cmp::Reverse((due, key))) = self.heap.peek() {
-            if self.current.get(key) == Some(&Some(due)) {
-                break;
-            }
-            self.heap.pop();
-        }
-    }
-
-    /// The earliest deadline, to sleep until.
-    pub fn earliest(&mut self) -> Option<Nanos> {
-        self.drop_stale();
-        self.heap.peek().map(|r| r.0.0)
-    }
-
-    /// A key whose deadline is at or before `now`; it is cleared, `set` it again after servicing.
-    pub fn pop_due(&mut self, now: Nanos) -> Option<usize> {
-        self.drop_stale();
-        let &std::cmp::Reverse((due, key)) = self.heap.peek()?;
-        if due > now {
-            return None;
-        }
-        self.heap.pop();
-        self.current[key] = None;
-        Some(key)
     }
 }
 
@@ -177,22 +123,5 @@ mod tests {
         assert!(c.take_due(4_000));
         assert!(c.offer(3_000));
         assert!(c.offer(3_000 + 50));
-    }
-
-    #[test]
-    fn due_queue_orders_and_ignores_superseded_deadlines() {
-        let mut q = DueQueue::default();
-        q.set(0, Some(300));
-        q.set(1, Some(100));
-        q.set(2, Some(200));
-        q.set(1, Some(400));
-        assert_eq!(q.earliest(), Some(200));
-        assert_eq!(q.pop_due(150), None);
-        assert_eq!(q.pop_due(250), Some(2));
-        assert_eq!(q.pop_due(250), None);
-        q.set(0, None);
-        assert_eq!(q.earliest(), Some(400));
-        assert_eq!(q.pop_due(400), Some(1));
-        assert_eq!(q.earliest(), None);
     }
 }

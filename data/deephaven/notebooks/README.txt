@@ -12,7 +12,7 @@ Notebooks
   perps_dashboard.py         perps liquidity: Deribit vs other venues, depth, slippage, basis, flow
   crossarb_dashboard.py      arbitrage board for linear perps across venues; built at server
                              start (widget crossarb_dashboard), re-running it reuses the same state
-  ingest_dashboard.py        ingest health per worker and channel (rates, lag, rejections)
+  ingest_dashboard.py        ingest health per source and channel (rates, lag, rejections)
 
 examples/
   trades_static.py           static snapshot of recent trades: BTC filter, summary, 1-min candles
@@ -26,6 +26,7 @@ lib/ (imported by the notebooks, not run directly; on PYTHONPATH, e.g. `import q
   qdb_live.py                live tables in Java: push_table (pushed), tds_table (paged + pushed)
   qdb_feed.py                polled tables: feed_query (any SQL / view), feed_table (raw rows)
   qdb_qwp.py                 QuestDB WebSocket (QWP) reader to Arrow; used by qdb and qdb_feed
+  feeds_config.py            config/feeds.yaml + config/exchanges/*.yaml as Python objects (tickers, venues, labels)
   qdb_auth.py                adds the user's QuestDB token to connection strings (per-user servers)
   qdb_apps.py                published(app, table): tables of an app published in the portal
   crossarb_lib.py            pure math of the arbitrage dashboard (unit-tested)

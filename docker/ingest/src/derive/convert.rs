@@ -1,4 +1,4 @@
-//! Venue size units to base coin (port of `SizeSpec` in `tests/reference/perps.py`).
+//! Venue size units to base coin.
 
 use crate::events::TradeEvent;
 use crate::instrument::{ContractType, Instrument};

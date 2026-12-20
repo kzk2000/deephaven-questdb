@@ -1,20 +1,20 @@
 //! Bybit v5 public WebSocket (`wss://stream.bybit.com/v5/public/{linear,inverse}`): topics
 //! `orderbook.<depth>.<symbol>` and `publicTrade.<symbol>`. WebSocket only (REST is blocked from this host).
 //!
-//! **Sources.** The official documentation (<https://bybit-exchange.github.io/docs/v5/ws/connect>, the order book and
-//! public trade pages) could NOT be fetched on 2026-12-19 (the fetch tool was denied by the permission system). Everything
-//! below is from the recording of the same day (`fixtures/bybit`, 180 s, BTCUSDT on linear and BTCUSD on
-//! inverse), the facts the exchange file already cites with that link, and the stored rows. Treat it as unverified
-//! against the official text.
+//! **Sources.** The venue's documentation is <https://bybit-exchange.github.io/docs/v5/ws/connect> (with the order book
+//! and public trade pages). The statements below come from the recording of 2026-12-19
+//! (`tests/fixtures/bybit/venue.jsonl`, 180 s, BTCUSDT on linear and BTCUSD on inverse) and from the facts the
+//! exchange file cites with that link. A statement marked "assumed" is not in the recording and not confirmed by the
+//! venue's docs.
 //!
 //! * **One connection per category**: linear (USDT and USDC perpetuals) and inverse are separate endpoints
 //!   ([`Adapter::endpoint`], by the contract type of the instrument). USDC perpetuals are named `BTCPERP`, not
-//!   `BTCUSDC` (exchange file, checked on the live feed): that is the `native` of the symbol rule, nothing here.
+//!   `BTCUSDC` (exchange file): that is the `native` of the symbol rule, nothing here.
 //! * **Subscribe** `{"req_id":"s1","op":"subscribe","args":["orderbook.1000.BTCUSDT","publicTrade.BTCUSDT"]}`;
 //!   the answer `{"success":true,"ret_msg":"","conn_id":"..","req_id":"s1","op":"subscribe"}` names the request, not
 //!   the topics, so the adapter remembers the topics of each `req_id`. One request carries at most [`CHUNK`] topics
-//!   (our choice, not a documented limit). A failed answer (`"success":false`) is not in the recording, its shape
-//!   is assumed; a failed request that carried several topics is sent again one topic per request, so only the
+//!   (our choice, not a documented limit). A failed answer (`"success":false`) is not in the recording: its shape
+//!   is assumed, not confirmed by the venue's docs; a failed request that carried several topics is sent again one topic per request, so only the
 //!   wrong symbol is refused.
 //! * **Keepalive**: `{"req_id":"100001","op":"ping"}` every `ping_interval_s` (20 s, exchange file), answered by
 //!   `{"success":true,"ret_msg":"pong","conn_id":"..","req_id":"100001","op":"ping"}` (recording: 8 of 8). A pong is
@@ -23,9 +23,8 @@
 //!   "s":"BTCUSDT","S":"Buy","v":"0.007","p":"47036.70","L":"ZeroPlusTick","i":"3a33fdf7-185b-563e-9176-470c3ef6b5d9",
 //!   "BT":false,"RPI":false,"seq":..}]}`. **One frame carries several trades** (1 to 66 in the recording); every one
 //!   becomes an event, in order. `type` is always `snapshot` for trades (1,078 of 1,078 frames): it says nothing. `i` is a
-//!   UUID and is what the live service stores as `trade_id` (compared with the stored rows, see the live
-//!   comparison); `T` is the trade time and is stored as `exchange_timestamp`. `S` is the side of the taker (the
-//!   recorded buys and sells match the stored `side` of the same ids). `BT` (block trade) and `RPI` are false in
+//!   UUID and is stored as `trade_id`; `T` is the trade time and is stored as `exchange_timestamp`. `S` is the side
+//!   of the taker. `BT` (block trade) and `RPI` are false in
 //!   every recorded trade and are not interpreted: all trades are ingested.
 //! * **Sizes.** Linear `v` is in base coin. Inverse `v` is in USD (contracts of 1 USD, exchange file `unit: USD`):
 //!   the adapter passes the native size and the derivation divides by the price.
@@ -40,21 +39,21 @@
 //! * **Depth.** The topic depth is a fact of the exchange file (`books.depths`): the largest when the instrument
 //!   derives liquidity (the whole book), else the smallest that covers the stored depth. The local book is not
 //!   truncated: the venue sends the deletes.
-//! * **bbo.** The exchange file lists no `bbo` channel (the `tickers` topic is in the recording but is not
-//!   ingested): a member asking for it is an error.
+//! * **bbo.** The exchange file lists no `bbo` channel and the adapter subscribes no `tickers` topic: a member
+//!   asking for `bbo` is an error.
 //! * **Exchange time of the book** is the envelope `ts` (system time of the message). The matching engine time `cts` is 2 to 3 ms
-//!   earlier; the rows the Python service stored carry `ts` (live comparison: with `cts` not one of 7,001 orderbook rows
-//!   matched by exchange time, all of them were 3 ms off), so `ts` is kept to leave stored and new rows comparable.
+//!   earlier; `ts` is stored, so `exchange_timestamp` of Bybit books is the message's system time.
 
 mod wire;
 
+use super::common::{millis, subscribed_depth};
 use super::{Adapter, Connection, Ctx, Natives, Stream, Streams, Venue};
 use crate::book::rules::{IncreasingSeq, Integrity};
 use crate::decimal::Decimal;
 use crate::events::{BookDelta, BookSnapshot, Level, Marks, Stamp, TradeEvent};
 use crate::instrument::{ContractType, Instrument, InstrumentId};
 use crate::rows::{Nanos, Side};
-use wire::{Frame, book, millis, trades};
+use wire::{Frame, book, trades};
 
 pub struct Bybit;
 
@@ -69,17 +68,11 @@ const BOOK: &str = "orderbook.";
 /// Topic depth of one instrument: the largest accepted depth when the whole book is needed (liquidity), else the
 /// smallest that covers `wanted`; the largest if none does.
 pub fn book_depth(accepted: &[u32], wanted: usize, whole_book: bool) -> u32 {
-    let wanted = u32::try_from(wanted).unwrap_or(u32::MAX);
     if whole_book {
+        let wanted = u32::try_from(wanted).unwrap_or(u32::MAX);
         return accepted.iter().copied().max().unwrap_or(wanted);
     }
-    accepted
-        .iter()
-        .copied()
-        .filter(|&d| d >= wanted)
-        .min()
-        .or_else(|| accepted.iter().copied().max())
-        .unwrap_or(wanted)
+    subscribed_depth(accepted, wanted)
 }
 
 impl Adapter for Bybit {
@@ -105,9 +98,6 @@ impl Adapter for Bybit {
     }
 
     fn connect(&self, c: &Connection) -> Result<Box<dyn Venue>, String> {
-        if let Some(key) = c.options.keys().next() {
-            return Err(format!("BYBIT: unknown option {key:?}"));
-        }
         if let Some(m) = c.members.iter().find(|m| m.streams.has(Stream::Bbo)) {
             return Err(format!(
                 "BYBIT: {} asks for bbo, which is not ingested from Bybit",

@@ -9,7 +9,7 @@ literals); what differs per venue is a parameter the adapter supplies.
 | Per venue / instrument | Where |
 |---|---|
 | integrity rule | the `Integrity` type given to `Pipeline::new` (`book::rules`) |
-| crossed book allowed, subscribed depth, buffer before a REST snapshot | `book::Config` |
+| crossed book allowed, subscribed depth | `book::Config` |
 | orderbook depth and conflation, bbo conflation, liquidity interval | `derive::pipeline::PipelineConfig` |
 | size units | `derive::convert::SizeSpec::of(&Instrument)` |
 | aggregated books (Hyperliquid `nSigFigs`) | `Pipeline::aggregated` |
@@ -21,7 +21,7 @@ if let Some(reason) = pipe.snapshot(&BookSnapshot { instrument: id, stamp, bids:
     resubscribe(symbol, reason); // book invalid, nothing published
 }
 // on a delta frame: pipe.delta(&BookDelta { .. }, &mut rows); on a quote: pipe.quote(&q, &mut rows);
-// event loop: sleep until pipe.next_due() (or a DueQueue over all pipelines), then pipe.poll(now, &mut rows);
+// event loop: sleep until pipe.next_due() (the earliest over all pipelines), then pipe.poll(now, &mut rows);
 // on reconnect: pipe.reset().
 ```
 
@@ -51,7 +51,7 @@ Level is 32 bytes (two `Decimal` of 16). A book is 64 bytes per level pair plus 
 keeps scratch of 16 bytes a level and side (2x for 1,000 levels: 32 KB). A few hundred instruments at 400 levels
 are 10-20 MB.
 
-## Integrity rules (verified in the venues' public docs on 2026-12-19)
+## Integrity rules (source: the Docs column)
 
 | Venue | Rule | Docs |
 |---|---|---|
@@ -62,8 +62,7 @@ are 10-20 MB.
 | Coinbase `level2*` | none documented (`NoCheck`); size is the new absolute size, 0 deletes | https://docs.cdp.coinbase.com/exchange/websocket-feed/channels |
 | Binance `depth20`, Hyperliquid `l2Book`, Bitstamp full book | snapshots, `NoCheck` (Bitstamp page not readable; unverified) | |
 
-`kraken_checksum` is venue protocol living in `book::rules`; it only needs `BookView` and `Decimal::digits`, so it
-moves to `venues/kraken` unchanged.
+`kraken_checksum` is venue protocol and lives in `venues/kraken/checksum.rs`; it needs only `BookView` and `Decimal::digits`.
 
 Crossed books are a real state of any venue whose matching is paused (Coinbase during cancel-only maintenance:
 the recorded book was crossed from the first snapshot to the last update; OKX pre-open). A resubscribe does not end
@@ -81,13 +80,12 @@ which counts the reason `unparsable`, publishes nothing and asks for a resubscri
 Clock steps: `Conflator`, the liquidity interval and the crossed timers treat a `now` before the last write as an
 open interval; `due(now)` is then `now`. After a step back the event loop should `poll` every pipeline once.
 
-## Differences from the Python code
+## Behaviour of the pipeline
 
-* An invalid book publishes nothing and asks for a resubscribe of that symbol (Python kept publishing); a crossed one publishes nothing and asks only after 10 s.
-* A delta that changes nothing (heartbeat) publishes no orderbook row; Python wrote a row per message.
+* An invalid book publishes nothing and asks for a resubscribe of that symbol; a crossed one publishes nothing and asks only after 10 s.
+* A delta that changes nothing (heartbeat) publishes no orderbook row.
 * After a reconnect, the first book is published only if its top levels differ from the last published (hash of
-  the converted levels); a held conflated state of a book that is no longer live is dropped, Python wrote the stale object.
+  the converted levels); a held conflated state of a book that is no longer live is dropped.
   The same applies to liquidity (via the book's own change test). The first book after start is always published.
-* bbo: skip-unchanged is applied to every venue (Python's Hyperliquid bbo callback only throttled); sizes of an
-  inverse venue are converted before the comparison.
-* Conflation reports `due()` instead of being polled by a timer.
+* bbo: skip-unchanged is applied to every venue; sizes of an inverse venue are converted before the comparison.
+* Conflation reports `due()`; the event loop sleeps until the earliest `next_due()` and calls `poll`.

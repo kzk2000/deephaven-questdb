@@ -8,6 +8,7 @@ FROM ${BASE} AS base
 FROM ${JDK_IMAGE} AS build
 COPY --from=base /app /questdb-runtime
 COPY docker/questdb/plugin/src /src
+# hadolint ignore=SC2046
 RUN mkdir /classes && javac --system /questdb-runtime -nowarn -d /classes $(find /src/main/java -name '*.java') \
  && jar --create --file /questdb-pubsub.jar --main-class qdb.pubsub.PubSubServerMain -C /classes .
 FROM ${BASE}

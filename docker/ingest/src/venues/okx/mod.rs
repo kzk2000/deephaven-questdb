@@ -1,12 +1,10 @@
 //! OKX perpetual swaps, v5 public WebSocket (`wss://ws.okx.com/ws/v5/public`): channels `trades` and `books`.
 //!
-//! **Sources.** The official page <https://www.okx.com/docs-v5/en/> was only partly readable on 2026-12-19: the
-//! fetch tool returned the overview, subscribe / error / ping sections and the account chapters, but not the
-//! chapters on the order book channel, the trades channel and public instruments. What is stated about those
-//! comes from search excerpts of the same official page and its mirrors, from OKX's help article
+//! **Sources.** The venue's documentation is <https://www.okx.com/docs-v5/en/>; for the contract size OKX's help article
 //! <https://www.okx.com/en-us/help/how-can-i-do-derivatives-trading-with-the-jupyter-notebook> (notional =
-//! `ctVal * ctMult`, unit `ctValCcy`), from the recording (`fixtures/okx`, 180 s, BTC-USDT-SWAP and BTC-USD-SWAP),
-//! from live probes of the same day and from the live instrument list. Each fact says which.
+//! `ctVal * ctMult`, unit `ctValCcy`). Other statements come from the recording of 2026-12-19
+//! (`tests/fixtures/okx/`, 180 s, BTC-USDT-SWAP and BTC-USD-SWAP) and from live probes of the same day (not kept in
+//! the fixtures); each says which. A statement marked "assumed" is not confirmed by the venue's docs.
 //!
 //! * Keepalive (official page, "Connect"): send the text `ping` when nothing arrived for N < 30 s, the answer is
 //!   the text `pong`; the server drops a connection that got no subscription or no data for 30 s. `ping_interval`
@@ -18,7 +16,7 @@
 //!   channel:trades,instId:NOPE-USDT-SWAP doesn't exist. ...","code":"60018"}` **without** `arg` (probe, and the
 //!   other arguments of the same message are still subscribed): the symbol is taken from the text of `msg`.
 //!   A request the server does not understand gives code 60012 (probe) and disables nothing.
-//! * `books` (search excerpts of the official page, confirmed by the recording): the first message is a
+//! * `books` (recording): the first message is a
 //!   `snapshot` of 400 levels per side (`prevSeqId` -1), then `update` messages (~100 ms) whose levels carry the
 //!   new absolute size, size `0` deletes. A level is `[price, size, "0", orders]`. Every message has `seqId` and
 //!   `prevSeqId`; `prevSeqId` equals the `seqId` of the message before ([`PrevEqualsLast`], recording: 3,462
@@ -30,19 +28,15 @@
 //! * `books` carries the whole book as far as OKX keeps it (400 levels). The replay test compares the book
 //!   kept from the updates of 90 s with the fresh snapshot after the resubscribe: if levels pushed out of the 400
 //!   were never deleted by the venue, that test fails and the book would have to be truncated.
-//! * `bbo-tbt` is not used: the exchange file has no `bbo` channel for OKX (the recording has it, the stored data
-//!   never had OKX quotes).
+//! * `bbo-tbt` is not used: the exchange file has no `bbo` channel for OKX, so a member asking for `bbo` is an error.
 //!
-//! **Taker side.** `trades.side` is the taker's side: in the recording 1,722 of 1,732 buys print at or above the
-//! best ask and 1,791 of 1,796 sells at or below the best bid (best quotes from `bbo-tbt` of the same
-//! recording); stored as sent.
+//! **Taker side.** `trades.side` is stored as sent and taken to be the taker's side. This is assumed, not confirmed
+//! by the venue's docs; the recording has no quotes to compare it with.
 //!
 //! **Trades.** One message holds one element in `data` (recording: 3,529 of 3,529) with `tradeId` = "the last
-//! trade ID in the aggregation" and `count` = number of trades aggregated (search excerpt of the official
-//! page; the recording has 1,272 messages with `count` > 1, up to 104), `px` and `sz` of the aggregate, `source`
+//! trade ID in the aggregation" and `count` = number of trades aggregated (the recording has 1,272 messages with `count` > 1, up to 104), `px` and `sz` of the aggregate, `source`
 //! 0 or 1 and `seqId`. **One row per message is stored**: the id is `tradeId`, the size is `sz` as sent (the
-//! total of the aggregate), the price `px`; `count` is not stored. This is what the Python feed stored (checked
-//! against the live table, see the report), and the replay guard and DEDUP key (`trade_id`) fit it: the ids of
+//! total of the aggregate), the price `px`; `count` is not stored. The replay guard and DEDUP key (`trade_id`) fit it: the ids of
 //! the individual trades inside an aggregate are not known. `sz` is in contracts; the conversion to base coin
 //! is the instrument's `contract_size` ([`Adapter::contract_sizes`]).
 //!
@@ -53,15 +47,15 @@
 //! adapter returns that product; an empty `ctMult` counts as 1. In the live list of 2026-12-19 all 571 swaps
 //! have `ctMult` 1, so the factor changes nothing today (unit test with a synthetic 10).
 //!
-//! **Maintenance.** An `event: "notice"` frame (OKX announces a service upgrade this way; from the official docs
-//! as remembered, NOT seen in the recording or probes) makes the adapter ask for a reconnect.
+//! **Maintenance.** An `event: "notice"` frame (OKX is assumed to announce a service upgrade this way; not seen in
+//! the recording or probes and not confirmed by the venue's docs) makes the adapter ask for a reconnect.
 //!
 //! One book is resubscribed with `unsubscribe` + `subscribe` of `{"channel":"books","instId":..}`; the venue
 //! answers with a new snapshot (recording at 90 s, 4 snapshots). Deltas that arrive in between are dropped by
 //! the book while it waits for the snapshot.
 //!
 //! **Request budget.** OKX allows 480 subscribe / unsubscribe / login requests per connection per hour (exchange
-//! file, `subscribes_per_hour`). It is not enforced: one connection sends 1 request at the start (a reconnect is a
+//! file, as a comment only). It is not enforced: one connection sends 1 request at the start (a reconnect is a
 //! new connection with a fresh budget) and 2 per resubscribe of a book, and exceeding the budget needs every one of
 //! the 5 shipped symbols to fail continuously (the transport backs off 1 to 60 s per book: about 130 requests an
 //! hour per failing book, 225 if it is live 30 s between failures).
@@ -134,9 +128,6 @@ impl Adapter for Okx {
     }
 
     fn connect(&self, c: &Connection) -> Result<Box<dyn Venue>, String> {
-        if let Some(key) = c.options.keys().next() {
-            return Err(format!("OKX: unknown option {key:?}"));
-        }
         if let Some(m) = c.members.iter().find(|m| m.streams.has(Stream::Bbo)) {
             return Err(format!(
                 "OKX: {} asks for bbo, which this adapter does not offer",

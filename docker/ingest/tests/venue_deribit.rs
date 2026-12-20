@@ -70,7 +70,6 @@ fn connection() -> Connection {
             ..Limits::default()
         },
         book_facts: Default::default(),
-        options: Default::default(),
         instruments: Arc::new(instruments),
     }
 }
@@ -412,8 +411,7 @@ fn first_trade_snapshot_and_change_are_as_recorded() {
 }
 
 /// "buy" is always the taker's side. Deribit `direction` is "the trade direction of the taker" (docs, module
-/// docs). The recorded buy 493278910 (47077.5) and sell 493278929 (47089.5) are stored as `buy` / `sell` by the
-/// Python feed (see the report); relative to the order book, buys print mostly at the ask, sells at the bid.
+/// docs). The recorded buy 493278910 (47077.5) and sell 493278929 (47089.5) are `buy` / `sell` in the recording; relative to the order book, buys print mostly at the ask, sells at the bid.
 #[test]
 fn side_is_the_takers_literal_buy_and_sell() {
     let c = connection();
@@ -580,19 +578,10 @@ fn subscribe_answers_refusals_heartbeat_and_resubscribe() {
 }
 
 #[test]
-fn options_streams_and_the_heartbeat_range() {
+fn streams_and_the_heartbeat_range() {
     let mut c = connection();
     c.members[0].streams = Streams::of(&[Stream::Bbo]);
     assert!(DERIBIT.connect(&c).err().unwrap().contains("bbo"));
-    let mut c = connection();
-    c.options.insert("x".into(), 1.into());
-    assert!(
-        DERIBIT
-            .connect(&c)
-            .err()
-            .unwrap()
-            .contains("unknown option")
-    );
     for secs in [
         Duration::from_secs(9),
         Duration::from_secs(301),
