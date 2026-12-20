@@ -2,8 +2,8 @@
 
 Code: `docker/ingest/src/derive/` (`convert.rs` size conversion, `liquidity.rs` liquidity metrics, `bbo.rs`),
 `src/venues/<name>/` (one adapter per venue), the symbols and contract facts in `config/exchanges/<name>.yaml` and
-`config/feeds.yaml`. Perps are ordinary venues of the same service: no separate process. The Python versions the Rust
-code is checked against: `tests/reference/perps.py`, `liquidity.py`. Ingest in general:
+`config/feeds.yaml`. Perps are ordinary venues of the ingest: no separate process. The liquidity metrics are checked against frozen
+values (`docker/ingest/tests/golden/liquidity.json`, `tests/liquidity_golden.rs`). Ingest in general:
 [docker/ingest/README.md](../docker/ingest/README.md).
 
 ## Instruments and size columns

@@ -7,9 +7,8 @@ kill and start, and it must not hold data you need: the tests TRUNCATE trades.
 
   cargo build --release --examples          (the probe binary: target/release/examples/probe)
   docker/ingest/tests/integration.py --questdb 127.0.0.1:39400 --container rust-writer-q1 --probe <path to probe>
-  optional: --fresh-questdb A --python-questdb B: two EMPTY disposable QuestDBs; the Rust init runs on A, the reference
-  init (tests/reference/init_questdb_tables.py, host Python with numpy: run this script with
-  `uv run --no-project --with numpy==2.5.5 python`) on B, and tables(), table_columns(), materialized_views() are compared
+  optional: --fresh-questdb A: an EMPTY disposable QuestDB; the Rust init runs on A and tables(), table_columns(),
+  materialized_views() are compared with golden/schema.json (--update-golden rewrites that file instead)
 
 Guarantees checked (each is one scenario below): init idempotent; kill -9 of the writer; QuestDB stopped and started;
 QuestDB killed; terminal rejection and recovery. In each: no accepted row lost, no duplicate, stamps strictly rising.
@@ -338,48 +337,62 @@ def scenario_terminal(env):
     )
 
 
-def scenario_python_parity(a):
-    """A fresh Rust init and a fresh Python init give the same tables(), table_columns(), materialized_views()."""
-    rust, py = a.fresh_questdb, a.python_questdb
-    host, port = py.split(":")
-    ref = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "tests", "reference"
-    )
-    code = (
-        f"import sys; sys.path.insert(0, {ref!r}); import init_questdb_tables as i; "
-        f"i.init_tables(host={host!r}, http_port={int(port)}, wait_for_db=True)"
-    )
-    subprocess.run([sys.executable, "-I", "-c", code], check=True, capture_output=True)
-    probe = subprocess.run([a.probe, "init", f"addr={rust}"], capture_output=True, text=True)
-    if probe.returncode:
-        return report("schema parity with the Python init", [probe.stderr[-300:]])
-    tables = ("trades", "orderbooks", "bbo", "perps_liquidity", "ingest_stats")
+GOLDEN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "golden", "schema.json")
+SCHEMA_TABLES = ("trades", "orderbooks", "bbo", "perps_liquidity", "ingest_stats")
+
+
+def schema_snapshot(addr):
+    """tables(), table_columns() of each table and materialized_views() of one QuestDB, as JSON-able lists."""
     queries = {
         "tables": "select table_name, designatedTimestamp, partitionBy, walEnabled, dedup, ttlValue, ttlUnit, matView "
         "from tables() order by table_name",
         "views": "select view_name, refresh_type, base_table_name, period_length, period_delay, view_sql "
         "from materialized_views() order by view_name",
     }
-    for t in tables:
+    for t in SCHEMA_TABLES:
         queries[f"columns of {t}"] = (
             f"select \"column\", type, upsertKey, symbolCapacity, symbolCached from table_columns('{t}')"
         )
-    wait_all_applied(rust)
-    wait_all_applied(py)
+    wait_all_applied(addr)
+    return {name: [list(r) for r in rows(addr, q)] for name, q in queries.items()}
+
+
+def scenario_schema_golden(a):
+    """A fresh init gives the schema frozen in golden/schema.json (tables, columns, materialized views).
+
+    --fresh-questdb must be an EMPTY disposable QuestDB. `--update-golden` writes the file instead of comparing; do that
+    on purpose after a schema change and review the diff (the golden is the documented schema, see docs/architecture.md).
+    """
+    probe = subprocess.run(
+        [a.probe, "init", f"addr={a.fresh_questdb}"], capture_output=True, text=True
+    )
+    if probe.returncode:
+        return report("schema against the golden", [probe.stderr[-300:]])
+    got = schema_snapshot(a.fresh_questdb)
+    if a.update_golden:
+        with open(GOLDEN, "w") as f:  # one row per line: a schema change reads as a small diff
+            f.write("{\n")
+            f.write(
+                ",\n".join(
+                    f" {json.dumps(k)}: [\n"
+                    + ",\n".join("  " + json.dumps(r) for r in v)
+                    + "\n ]"
+                    for k, v in got.items()
+                )
+            )
+            f.write("\n}\n")
+        return report("schema golden rewritten", [])
+    with open(GOLDEN) as f:
+        want = json.load(f)
     problems = []
-    for name, q in queries.items():
-        a_rows, b_rows = rows(rust, q), rows(py, q)
-        if (
-            name == "columns of ingest_stats"
-        ):  # ingest_stats gained columns of its own; compare the rest
-            extra = {"state", "last_live_age_s", "reconnects", "book_errors", "detail"}
-            a_rows = [r for r in a_rows if r[0] not in extra]
-        if a_rows != b_rows:
-            diff = [r for r in a_rows if r not in b_rows][:3] + [
-                r for r in b_rows if r not in a_rows
+    for name in sorted(set(got) | set(want)):
+        g, w = got.get(name), want.get(name)
+        if g != w:
+            diff = [r for r in g or [] if r not in (w or [])][:3] + [
+                r for r in w or [] if r not in (g or [])
             ][:3]
-            problems.append(f"{name} differ: {diff}")
-    report("schema parity with the Python init (tables, columns, materialized views)", problems)
+            problems.append(f"{name} differ from golden/schema.json: {diff}")
+    report("schema against golden/schema.json (tables, columns, materialized views)", problems)
 
 
 def main():
@@ -389,13 +402,17 @@ def main():
     ap.add_argument(
         "--probe", default=os.environ.get("INGEST_TEST_PROBE", "target/release/examples/probe")
     )
-    ap.add_argument("--python-questdb", default=os.environ.get("INGEST_TEST_PYTHON_QUESTDB"))
     ap.add_argument("--fresh-questdb", default=os.environ.get("INGEST_TEST_FRESH_QUESTDB"))
+    ap.add_argument(
+        "--update-golden",
+        action="store_true",
+        help="write golden/schema.json from the fresh QuestDB instead of comparing",
+    )
     a = ap.parse_args()
     if not a.questdb:
         print("SKIPPED: no QuestDB given (--questdb host:port or INGEST_TEST_QUESTDB)")
         return 0
-    for addr in (a.questdb, a.python_questdb, a.fresh_questdb):
+    for addr in (a.questdb, a.fresh_questdb):
         if addr and addr.rsplit(":", 1)[-1] in LIVE_PORTS:
             print(f"REFUSED: {addr} is a live port ({', '.join(sorted(LIVE_PORTS))})")
             return 2
@@ -415,10 +432,9 @@ def main():
         scenario_long_outage(env)
         scenario_long_outage_kill9(env)
         scenario_terminal(env)
-        if a.python_questdb and a.fresh_questdb:
-            wait_up(a.python_questdb)
+        if a.fresh_questdb:
             wait_up(a.fresh_questdb)
-            scenario_python_parity(a)
+            scenario_schema_golden(a)
     finally:
         shutil.rmtree(env.tmp, ignore_errors=True)
     print(f"{sum(results)}/{len(results)} passed")

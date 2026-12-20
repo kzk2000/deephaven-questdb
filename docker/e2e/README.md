@@ -34,7 +34,7 @@ compose file (for example other image tags) to every command.
 
 | Step | What it runs |
 |---|---|
-| `plugin` | `ingest_integration.sh` (`docker/ingest/tests/integration.py`: kill -9 of the writer, QuestDB stop / kill, rejection and recovery; stops the e2e ingest meanwhile, builds the probe in a capped container), `pubsub_checks.py`, `hub_multiwal.py`, `snapshot_race.py`, `snapshot_limit.py`, `storage_policy.sh`, the Deephaven plugin's `resume.py`, `acl.sh` (its own ACL QuestDB on 39600 / 39610), the cold-tier `e2e.py`, the TDS core tests, the ops and portal unit tests |
+| `plugin` | `ingest_integration.sh` (`docker/ingest/tests/integration.py`: kill -9 of the writer, QuestDB stop / kill, rejection and recovery, a fresh init against `golden/schema.json` on a throwaway QuestDB at 39003 (`SCHEMA_UPDATE=1` rewrites the golden); stops the e2e ingest meanwhile, builds the probe in a capped container), `pubsub_checks.py`, `hub_multiwal.py`, `snapshot_race.py`, `snapshot_limit.py`, `storage_policy.sh`, the Deephaven plugin's `resume.py`, `acl.sh` (its own ACL QuestDB on 39600 / 39610), the cold-tier `e2e.py`, the TDS core tests, the ops and portal unit tests |
 | `notebooks` | `run_notebooks.py`: every notebook and example runs without an exception, its tables tick, the server log stays clean |
 | `exact` | `smooth_probe.py` + `smooth_exact.py`: Java TDS and push tables against QuestDB over a closed window |
 | `health` | `scripts/health_check.py` against the stack |
