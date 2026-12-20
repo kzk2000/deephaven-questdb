@@ -26,7 +26,7 @@ impl FromStr for FlushPolicy {
     /// `idle`, or a number of milliseconds (`25`, `25ms`).
     fn from_str(s: &str) -> Result<Self, String> {
         let s = s.trim().to_lowercase();
-        if s == "idle" || s == "empty" {
+        if s == "idle" {
             return Ok(Self::WhenIdle);
         }
         let digits = s.strip_suffix("ms").unwrap_or(&s);

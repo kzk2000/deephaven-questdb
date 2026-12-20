@@ -1,4 +1,4 @@
-//! The process environment (names fixed in HANDOVER section 11).
+//! The process environment; the variables are listed in `docker/ingest/README.md`.
 
 use crate::config::LoadOptions;
 use crate::schema::Settings;

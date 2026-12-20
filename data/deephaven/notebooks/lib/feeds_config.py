@@ -459,8 +459,6 @@ def _exchange(path: Path, errors: list) -> Exchange | None:
     per_conn = cc.integer("max_symbols_per_connection", minimum=1, required=True)
     for key in (
         "messages_per_second",
-        "messages_per_minute",
-        "subscribes_per_hour",
         "ping_interval_s",
         "heartbeat_interval_s",
     ):

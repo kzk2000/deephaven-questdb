@@ -67,10 +67,6 @@ impl LoadOptions {
         }
         o
     }
-
-    pub fn from_process_env() -> Self {
-        Self::from_env(|k| std::env::var(k).ok())
-    }
 }
 
 /// A file of the configuration as read: its name in messages and its text or the read error.
@@ -637,8 +633,6 @@ fn exchange(
         cc.err(errors, "max_symbols_per_connection", "must be >= 1");
     }
     let mps = cc.positive("messages_per_second", false, errors);
-    let mpm = cc.positive("messages_per_minute", false, errors);
-    let sph = cc.positive("subscribes_per_hour", false, errors);
     let ping = cc.positive("ping_interval_s", false, errors);
     let heartbeat = cc.positive("heartbeat_interval_s", false, errors);
     let silence = cc.positive("silence_timeout_s", true, errors);
@@ -749,8 +743,6 @@ fn exchange(
             endpoints,
             max_symbols_per_connection: usize::try_from(per_conn?).ok()?,
             messages_per_second: mps,
-            messages_per_minute: mpm,
-            subscribes_per_hour: sph,
             ping_interval_s: ping,
             heartbeat_interval_s: heartbeat,
             silence_timeout_s: silence?,

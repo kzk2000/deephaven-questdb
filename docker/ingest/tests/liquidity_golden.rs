@@ -1,4 +1,4 @@
-//! Liquidity against values computed by the Python code (`tests/golden/make_liquidity_golden.py`).
+//! Liquidity against the frozen values in `tests/golden/liquidity.json`.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod common;
 
@@ -32,7 +32,7 @@ fn close(got: f64, want: f64) -> bool {
 }
 
 #[test]
-fn matches_the_python_code() {
+fn matches_the_frozen_values() {
     let golden: Value = serde_json::from_str(include_str!("golden/liquidity.json")).unwrap();
     let columns: Vec<&str> = golden["columns"]
         .as_array()

@@ -1,19 +1,35 @@
-//! Shared code is venue-agnostic: no exchange name in a string literal of `decimal`, `events`, `book`
-//! or `derive`. Venue differences are parameters (integrity rule, `Config`, `PipelineConfig`).
+//! Shared code is venue-agnostic: no exchange name in a string literal anywhere in `src/` except `venues/`. Venue
+//! differences are parameters (integrity rule, `Config`, `PipelineConfig`). The names are those of the exchange
+//! files `config/exchanges/*.yaml` (the file name, upper case, and its first `_` segment: `BINANCE`).
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-const NAMES: [&str; 8] = [
-    "COINBASE",
-    "BITSTAMP",
-    "KRAKEN",
-    "DERIBIT",
-    "OKX",
-    "BINANCE",
-    "BYBIT",
-    "HYPERLIQUID",
-];
+use std::path::{Path, PathBuf};
 
-fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+fn repo() -> PathBuf {
+    if let Ok(r) = std::env::var("INGEST_REPO_ROOT") {
+        return PathBuf::from(r);
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Upper-case exchange names from `config/exchanges/*.yaml`.
+fn names() -> Vec<String> {
+    let dir = repo().join("config/exchanges");
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "yaml") {
+            let stem = path.file_stem().unwrap().to_string_lossy().to_uppercase();
+            names.push(stem.split('_').next().unwrap().to_string());
+            names.push(stem);
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if path.is_dir() {
@@ -26,13 +42,12 @@ fn rust_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
 
 #[test]
 fn no_exchange_name_in_a_string_literal() {
-    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let names = names();
+    assert!(names.len() >= 8, "exchange files found: {names:?}");
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
-    for module in ["book", "derive"] {
-        rust_files(&src.join(module), &mut files);
-    }
-    files.push(src.join("decimal.rs"));
-    files.push(src.join("events.rs"));
+    rust_files(&src, &mut files);
+    files.retain(|f| !f.starts_with(src.join("venues")));
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
         // tests inside a source file may name venues
@@ -43,8 +58,8 @@ fn no_exchange_name_in_a_string_literal() {
                 continue;
             }
             let upper = line.to_uppercase();
-            for name in NAMES {
-                if upper.contains(name) && line.contains('"') {
+            for name in &names {
+                if upper.contains(name.as_str()) && line.contains('"') {
                     panic!(
                         "{}:{}: exchange name {name} in code: {line}",
                         file.display(),

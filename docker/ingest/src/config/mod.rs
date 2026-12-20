@@ -154,8 +154,6 @@ pub struct ConnectionFacts {
     /// Effective limit: `max_symbols_per_connection` of the venue block, else of the exchange file.
     pub max_symbols_per_connection: usize,
     pub messages_per_second: Option<f64>,
-    pub messages_per_minute: Option<f64>,
-    pub subscribes_per_hour: Option<f64>,
     pub ping_interval_s: Option<f64>,
     pub heartbeat_interval_s: Option<f64>,
     pub silence_timeout_s: f64,
@@ -313,8 +311,6 @@ mod tests {
                 endpoints: vec![],
                 max_symbols_per_connection: 10,
                 messages_per_second: None,
-                messages_per_minute: None,
-                subscribes_per_hour: None,
                 ping_interval_s: None,
                 heartbeat_interval_s: None,
                 silence_timeout_s: 30.0,

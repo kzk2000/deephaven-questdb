@@ -216,12 +216,6 @@ impl Decimal {
         &buf[at..]
     }
 
-    /// Appends the venue text (`0.00100000`, `45285.2`, `-3`).
-    pub fn write_ascii(self, out: &mut Vec<u8>) {
-        let mut buf = [0u8; TEXT_LEN];
-        out.extend_from_slice(self.render(&mut buf));
-    }
-
     /// Renders the text right-aligned in `buf` and returns the used tail.
     fn render(self, buf: &mut [u8; TEXT_LEN]) -> &[u8] {
         let (mantissa, scale) = (self.mantissa(), self.scale());

@@ -1,4 +1,4 @@
-//! Top-of-book rows (table `bbo`), port of the former Python `BboHandler` (removed at the switch; semantics pinned by the tests of this module).
+//! Top-of-book rows (table `bbo`), semantics pinned by the tests of this module.
 //!
 //! An unchanged quote and a 0 / 0 quote are skipped. With a conflation interval at most one row per
 //! interval is written and the newest held quote is written when due.
@@ -28,7 +28,6 @@ pub struct BboRows {
     last_seen: Option<State>,
     held: Option<(State, Stamp)>,
     last_change: Option<Nanos>,
-    skipped: u64,
 }
 
 impl BboRows {
@@ -41,7 +40,6 @@ impl BboRows {
             last_seen: None,
             held: None,
             last_change: None,
-            skipped: 0,
         }
     }
 
@@ -53,7 +51,6 @@ impl BboRows {
             ask_size: self.spec.to_base(quote.ask, quote.ask_size),
         };
         if self.last_seen == Some(state) || (quote.bid == 0.0 && quote.ask == 0.0) {
-            self.skipped += 1;
             return None;
         }
         self.last_seen = Some(state);
@@ -84,11 +81,6 @@ impl BboRows {
     /// Receipt time of the last quote that differed from the one before.
     pub fn last_change(&self) -> Option<Nanos> {
         self.last_change
-    }
-
-    /// Quotes dropped as unchanged or empty.
-    pub fn skipped(&self) -> u64 {
-        self.skipped
     }
 
     /// Held quotes replaced by a newer one before they were written.

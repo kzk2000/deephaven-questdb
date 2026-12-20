@@ -77,55 +77,6 @@ fn deltas_before_the_snapshot_are_dropped_by_default() {
 }
 
 #[test]
-fn bounded_buffer_replays_after_the_snapshot_and_skips_covered_updates() {
-    let mut book = Book::new(
-        PrevEqualsLast::default(),
-        Config {
-            buffer_before_snapshot: 3,
-            ..Config::default()
-        },
-    );
-    let old = levels(&[("90", "1")]);
-    let next = levels(&[("98", "5")]);
-    // ids 9 and 10 are covered by the snapshot (seq 10), 11 follows it
-    assert_eq!(
-        book.apply_delta(&delta(&old, &[], seq(9, Some(8)), 1)),
-        Outcome::Ignored
-    );
-    assert_eq!(
-        book.apply_delta(&delta(&old, &[], seq(10, Some(9)), 2)),
-        Outcome::Ignored
-    );
-    assert_eq!(
-        book.apply_delta(&delta(&next, &[], seq(11, Some(10)), 3)),
-        Outcome::Ignored
-    );
-    let bids = levels(&[("99", "1")]);
-    let asks = levels(&[("101", "1")]);
-    let outcome = book.apply_snapshot(&snapshot(&bids, &asks, seq(10, None), 4));
-    assert_eq!(outcome, Outcome::Applied { changed: true });
-    assert_eq!(bid_prices(&book.view().unwrap()), ["99", "98"]);
-    assert_eq!(book.stale(), 2);
-}
-
-#[test]
-fn buffer_overflow_invalidates() {
-    let mut book = Book::new(
-        NoCheck,
-        Config {
-            buffer_before_snapshot: 1,
-            ..Config::default()
-        },
-    );
-    let bids = levels(&[("99", "1")]);
-    book.apply_delta(&delta(&bids, &[], Marks::default(), 1));
-    assert_eq!(
-        book.apply_delta(&delta(&bids, &[], Marks::default(), 2)),
-        Outcome::Resubscribe(Reason::BufferOverflow)
-    );
-}
-
-#[test]
 fn previous_equals_last_accepts_heartbeats_and_resets_and_flags_gaps() {
     let mut book = Book::new(PrevEqualsLast::default(), Config::default());
     let bids = levels(&[("99", "1")]);

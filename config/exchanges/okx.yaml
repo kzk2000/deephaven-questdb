@@ -12,7 +12,7 @@ connection:
   # may not exceed 64 KB; 3 channels per symbol at ~70 bytes each. 100 is our choice.
   max_symbols_per_connection: 100
   # Docs: 3 new connections per second per IP; 30 connections per channel per sub-account.
-  subscribes_per_hour: 480        # docs: subscribe / unsubscribe / login requests per connection per hour
+  # Docs: 480 subscribe / unsubscribe / login requests per connection per hour (not enforced, see the okx adapter).
   ping_interval_s: 20             # docs: send the text `ping` when nothing arrived for N < 30 s; reply is `pong`
   silence_timeout_s: 75           # our choice: above the ~60 s books heartbeat; pongs do not count
 instruments:
