@@ -7,7 +7,8 @@ it runs: trades, bbo, books, liquidity. Nothing here names an exchange: a new on
     exec(open('/data/storage/notebooks/ingest_dashboard.py').read())
 
 Tables
-  ingest_health   newest numbers per worker/channel; `status` flags workers that fall behind
+  ingest_health   newest numbers per worker/channel; `status` is the feed's state when it is not live,
+                  else it flags workers that fall behind
   ingest_rates    total messages and rows per second per channel (10 s buckets)
   ingest_lag      worst event-loop lag and receipt delay per worker (10 s buckets)
   ingest_configured  what config/feeds.yaml asks for: exchange, table, symbols, freshness limit
@@ -52,7 +53,8 @@ ingest_health = (
     ingest_stats.last_by(["worker", "channel"])
     .update(
         [
-            f"status = loop_lag_p99_ms > {LAG_WARN_MS} ? `SATURATED` : "
+            "status = state != null && state != `live` ? state.toUpperCase() : "
+            f"loop_lag_p99_ms > {LAG_WARN_MS} ? `SATURATED` : "
             f"(delay_p99_ms > {DELAY_WARN_MS} ? `SLOW FEED` : (rejections > 0 ? `REJECTIONS` : `ok`))",
         ]
     )
@@ -70,7 +72,13 @@ ingest_health = (
             "loop_lag_p99_ms",
             "delay_p50_ms",
             "delay_p99_ms",
+            "last_live_age_s",
+            "reconnects",
+            "book_errors",
             "rejections",
+            "discarded",
+            "resent",
+            "detail",
             "rss_mb",
             "venues",
             "age_s",

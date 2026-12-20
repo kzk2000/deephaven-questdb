@@ -161,7 +161,8 @@ newest row per worker and channel; `notebooks/ingest_dashboard.py` shows it, `sc
 The rows are written over HTTP, so they are lost while QuestDB is down.
 
 Feed rows fill `delay_p50_ms` / `delay_p99_ms` (receipt delay) and `loop_lag_*` from their connection tasks (percentiles
-of the interval's samples, see `src/app/report.rs`); the writer row fills `rejections`, `discarded`, `resent` and `state`.
+of the interval's samples, see `src/app/report.rs`); the writer row fills `rejections`, `discarded`, `resent`,
+`state` and the trades dropped by the replay guard (`skipped`, all exchanges together).
 
 ## Environment variables
 

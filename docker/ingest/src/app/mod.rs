@@ -248,7 +248,7 @@ pub fn run(env: &Env, registry: &Registry) -> i32 {
         feeds,
         disabled,
         writer.metrics(),
-        i32::try_from(built.instruments.len()).unwrap_or(0),
+        Arc::clone(&built.instruments),
     );
     let reporter = Arc::new(std::sync::Mutex::new(reporter));
     let threads = [
