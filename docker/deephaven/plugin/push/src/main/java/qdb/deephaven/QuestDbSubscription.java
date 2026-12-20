@@ -67,6 +67,8 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
     private final UpdateGraph updateGraph;
     private final PushStream stream;
     private volatile boolean closed;
+    /** append-only tables fail instead of skipping rows when a resume is over the server's queue limit */
+    private volatile boolean failOnGap;
     private int[] colMap;   // our column index -> batch column index; null = identical layout
     private volatile boolean verifyShape = true; // check the next batch's shape (first batch of each connection)
 
@@ -120,6 +122,24 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
                         .append(initialQuery).endl();
                 lastProblem = "table recreated: resubscribed with the original snapshot (ring / appendOnly tables"
                         + " still hold rows of the old table; close and recreate them)";
+            }
+
+            @Override
+            public boolean onResumeTooLarge() {
+                if (failOnGap) {
+                    return false; // append-only: a hole in the history is not allowed; the stream fails the table
+                }
+                // blink / ring: more than pubsub.max.pending.rows rows were committed since the newest row we
+                // have, so no resume can succeed. Forget the resume position and take the initial snapshot
+                // again: the rows in between are skipped; a ring may hold some rows of the snapshot twice.
+                synchronized (dedup) {
+                    dedup.reset();
+                }
+                caughtUpTxn = -1;
+                log.warn().append("questdb table ").append(table).append(": more than pubsub.max.pending.rows rows were"
+                        + " committed since the last row received, so they cannot be resent and are skipped;"
+                        + " resubscribing with ").append(initialQuery).endl();
+                return true;
             }
 
             @Override
@@ -203,6 +223,12 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
         s.adapter = new StreamToBlinkTableAdapter(s.definition, s, s.updateGraph, "questdb-" + table,
                 Map.of(), true);
         return s;
+    }
+
+    /** this subscription feeds an append-only table: a gap in its rows fails it instead of being skipped */
+    public QuestDbSubscription failOnGap() {
+        failOnGap = true;
+        return this;
     }
 
     public Table table() {

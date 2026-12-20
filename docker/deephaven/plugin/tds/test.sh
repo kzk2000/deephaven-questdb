@@ -14,6 +14,6 @@ fi
 OUT=${TDS_TEST_OUT:-$HERE/target}
 COMMON="$HERE/../common/src/main/java/qdb/deephaven/common"
 rm -rf "$OUT" && mkdir -p "$OUT"
-mapfile -t SRCS < <(find "$HERE/src" "$COMMON/StreamErrors.java" "$COMMON/ProgressMarkers.java" "$COMMON/FatalStreamException.java" "$COMMON/FailureTracker.java" -name "*.java" -print0 | xargs -0 grep -LE "^import (io\.deephaven|io\.questdb|qdb\.deephaven\.common)")
+mapfile -t SRCS < <(find "$HERE/src" "$COMMON/StreamErrors.java" "$COMMON/ProgressMarkers.java" "$COMMON/FatalStreamException.java" "$COMMON/FailureTracker.java" "$COMMON/ResumeOverflow.java" -name "*.java" -print0 | xargs -0 grep -LE "^import (io\.deephaven|io\.questdb|qdb\.deephaven\.common)")
 javac --release 25 -Xlint:all -d "$OUT" "${SRCS[@]}"
 java -Xmx512m -cp "$OUT" "qdb.deephaven.tds.$MAIN"

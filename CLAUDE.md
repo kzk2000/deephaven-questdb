@@ -65,7 +65,8 @@ warns on a mismatch) and a TTL must be a whole number of partitions.
 ## How to run
 
 - First run: `make build && make up`, `make ps` until all are healthy, `make test`. Deephaven http://localhost:10000, QuestDB http://localhost:9000.
-- Routine update: `make build && make up` (`make rebuild` and `make clean` delete the ingest spool volume).
+- Routine update: `make build && make up` (`make rebuild` and `make clean` delete the ingest spool volume; they and
+  `build_with_drop` ask first, `FORCE=1` skips the question; `make test` exits 1 when a check fails).
 - Wrong timestamp type on tables: `make build_with_drop` (deletes the market data). Format: `make format`.
   `make check-config` validates `config/` before an ingest restart.
 - Upgrading QuestDB or Deephaven: follow the runbook in [docs/operations.md](docs/operations.md). Verify on a

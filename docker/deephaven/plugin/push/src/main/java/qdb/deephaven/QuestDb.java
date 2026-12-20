@@ -129,7 +129,7 @@ public final class QuestDb {
     }
 
     public static Table appendOnly(String host, int port, String table, String snapshot, String where) {
-        return BlinkTableTools.blinkToAppendOnly(subscription(host, port, table, snapshot, 0, where, true).table());
+        return BlinkTableTools.blinkToAppendOnly(subscription(host, port, table, snapshot, 0, where, true).failOnGap().table());
     }
 
     /** {@code "column" IN ('v1','v2',...)} with quotes escaped, for the {@code where} arguments */

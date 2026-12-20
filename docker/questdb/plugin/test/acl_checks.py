@@ -438,6 +438,72 @@ r = qwp_on(conn, "select * from acl_a")
 ok(not isinstance(r, int), f"open :9000 QWP connection after revoke: select acl_a denied ({r})")
 grants(GRANT_ALICE)
 
+print("--- catalogue functions and SHOW for a table without a grant")
+# Objects a principal may not read are hidden: the answer is the one for a table that does not exist.
+GRANT_ALICE_QUANT = "user:alice select acl_a\ngroup:quant select acl_a(ts, sym, px)\nuser:ops admin\n"
+grants(GRANT_ALICE_QUANT)
+for stmt in (
+    "select * from table_columns('{t}')",
+    "select * from table_partitions('{t}')",
+    "show columns from {t}",
+    "show partitions from {t}",
+    "show create table {t}",
+):
+    c1, d1 = sql(stmt.format(t="acl_b"), alice)  # exists, no grant
+    c2, d2 = sql(stmt.format(t="acl_no_such_table"), alice)  # does not exist
+    e1 = str(d1.get("error", "")).replace("acl_b", "T")
+    e2 = str(d2.get("error", "")).replace("acl_no_such_table", "T")
+    ok(c1 >= 400 and e1 == e2 and "does not exist" in e1, f"alice: {stmt.split('{')[0].strip()} ... acl_b is hidden ({e1})")
+    ok(allowed(stmt.format(t="acl_a"), alice), f"alice: {stmt.split('{')[0].strip()} ... acl_a (granted) works")
+    ok(allowed(stmt.format(t="acl_b"), ops), f"admin: {stmt.split('{')[0].strip()} ... acl_b works")
+code, d = sql("show tables", alice)
+ok(code == 200 and [r[0] for r in d["dataset"]] == ["acl_a"], f"alice: SHOW TABLES lists only acl_a ({d.get('dataset')})")
+for fn in ("tables()", "wal_tables()", "table_storage()"):
+    code, d = sql(f"select * from {fn}", alice)
+    ok(code == 200 and "acl_b" not in json.dumps(d["dataset"]), f"alice: {fn} does not list acl_b")
+# read_parquet() has no security hook in QuestDB: it reads only below the import directory and refuses ..
+for path in ("../db/acl_b~1/x/data.parquet", "/etc/passwd"):
+    code, d = sql(f"select * from read_parquet('{path}')", alice)
+    ok(code >= 400, f"alice: read_parquet('{path}') refused ({str(d.get('error'))[:80]})")
+code, d = sql("select * from table_columns('acl_a')", quant)
+if code == 200 and any(r[0] == "secret" for r in d["dataset"]):
+    print("NOTE  a column-limited principal sees the names of the columns it may not read (catalogue functions)")
+grants(GRANT_ALICE)
+
+print("--- a missing table is answered like one the principal may not read (pub/sub)")
+for statement in (
+    "SUBSCRIBE {t} SNAPSHOT ALL",
+    "HISTOGRAM {t} FROM 0 TO 4000000000000000 BUCKET 86400000000",
+):
+    k1, v1 = Stream(statement.format(t="acl_b"), nobody).wait("ROWS", 10)
+    k2, v2 = Stream(statement.format(t="acl_missing"), nobody).wait("ROWS", 10)
+    n1, n2 = str(v1).replace("acl_b", "T"), str(v2).replace("acl_missing", "T")
+    ok(k1 == "END" and "denied" in n1 and n1 == n2, f"no grants, {statement.split()[0]}: same answer for both ({n1} / {n2})")
+    k3, v3 = Stream(statement.format(t="acl_missing"), ops).wait("ROWS", 10)
+    ok(k3 == "END" and "does not exist" in str(v3), f"admin, {statement.split()[0]}: a missing table is reported ({v3})")
+
+print("--- :9000 QWP connection: token expiry and a revoked admin")
+conn = questdb.connect(f"ws::addr={QWP};token={jwt('alice', exp_in=8)};")
+ok(isinstance(qwp_on(conn, "select * from acl_a"), int), "token valid: select acl_a")
+time.sleep(10)
+r = qwp_on(conn, "select * from acl_a")
+ok(isinstance(r, int), f"within the 30 s clock skew the verifier allows the token still works ({r})")
+time.sleep(32)
+r = qwp_on(conn, "select * from acl_a")
+ok(not isinstance(r, int), f"after exp (+30 s skew): the open connection is refused ({r})")
+ok(isinstance(qwp_rows("select * from acl_a", alice), int), "a fresh token connects")
+grants("user:ops admin\nuser:alice select acl_a\n")
+conn = questdb.connect(f"ws::addr={QWP};token={ops};")
+ok(isinstance(qwp_on(conn, "select * from files('/')"), int), "admin: files() on an open connection")
+grants("user:ops select acl_a\nuser:alice select acl_a\n")  # admin line removed
+r = qwp_on(conn, "select * from files('/')")
+ok(not isinstance(r, int), f"revoked admin: files() on the same open connection is refused ({r})")
+ok(isinstance(qwp_on(conn, "select * from acl_a"), int), "revoked admin keeps its table grant")
+grants("user:ops admin\nuser:alice select acl_a\n")
+r = qwp_on(conn, "select * from files('/')")
+ok(isinstance(r, int), f"admin line restored: the same connection works again ({r})")
+grants(GRANT_ALICE)
+
 sql("drop table if exists acl_a", basic=ADMIN)
 sql("drop table if exists acl_b", basic=ADMIN)
 print(f"passed={PASS} failed={FAIL}")

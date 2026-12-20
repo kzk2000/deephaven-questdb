@@ -12,9 +12,10 @@ import java.util.List;
 import java.util.Set;
 
 /**
- * Maps an authenticated principal to a security context: administrators (the configured
- * HTTP/PGWire admin user, members of the admin group, or {@code admin} in the grants file) get
- * allow-all; everyone else gets {@link AclSecurityContext} built from their grants.
+ * Maps an authenticated principal to a security context: the configured HTTP/PGWire admin user (password
+ * login) gets allow-all; everyone else gets a {@link RevocableSecurityContext}: allow-all while they are an
+ * administrator (member of the admin group, or {@code admin} in the grants file, checked on every call),
+ * otherwise {@link AclSecurityContext} built from their grants, and nothing once their token expired.
  */
 public final class AclSecurityContextFactory implements SecurityContextFactory {
     private final AclConfig cfg;
@@ -41,14 +42,21 @@ public final class AclSecurityContextFactory implements SecurityContextFactory {
                 groups.add(g.getQuick(i).toString());
             }
         }
-        if ((principalContext.getAuthType() == SecurityContext.AUTH_TYPE_CREDENTIALS
-                && adminUsers.contains(principal)) || groups.contains(cfg.adminGroup)) {
+        boolean configuredAdmin = principalContext.getAuthType() == SecurityContext.AUTH_TYPE_CREDENTIALS
+                && adminUsers.contains(principal);
+        if (configuredAdmin) {
             return AllowAllSecurityContext.INSTANCE.forPrincipal(principal);
         }
-        Grants.Perms perms = grants.resolve(principal, groups);
-        if (perms.isAdmin()) {
-            return AllowAllSecurityContext.INSTANCE.forPrincipal(principal);
+        // a token's lifetime bounds the connection it opened (the same 30 s of clock skew the verifier allows)
+        long expiresAt = Long.MAX_VALUE;
+        if (principalContext instanceof AclHttpAuthenticator a && a.getAuthType() == SecurityContext.AUTH_TYPE_JWK_TOKEN
+                && a.getExpSeconds() >= 0 && a.getExpSeconds() < Long.MAX_VALUE / 1000L - 60) {
+            expiresAt = (a.getExpSeconds() + 30) * 1000L;
         }
-        return new AclSecurityContext(principal, groups, grants, perms);
+        AclSecurityContext acl = new AclSecurityContext(principal, groups, grants, grants.resolve(principal, groups), expiresAt);
+        // admin (group of the token, or the grants file) is decided on every call: a revoked admin loses it
+        // on connections that are already open
+        return new RevocableSecurityContext(acl, AllowAllSecurityContext.INSTANCE.forPrincipal(principal),
+                groups.contains(cfg.adminGroup));
     }
 }

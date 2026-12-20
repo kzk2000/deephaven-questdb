@@ -41,11 +41,16 @@ setup.
   `python3 -B scripts/stack_down.py --dry-run`. `restart` then runs `docker compose up -d` (the base stack).
 - `rebuild` and `clean` run `docker compose down -v`: the named volumes go, including the ingest spool
   `ingest-spool` (rows QuestDB has not yet acknowledged: stop the ingest cleanly and check the spool first, see
-  [Ingest](#ingest)); `./data/questdb` is a bind mount and stays. `clean` asks first (`FORCE=1` skips).
-- `build_with_drop` stops the ingest, drops `orderbooks_1s`, `perps_trades_10s`, `orderbooks` and `trades`, then
-  builds (for tables created with the wrong timestamp type). The ingest stays stopped because a running one would let
-  QuestDB auto-create the names again with microsecond timestamps; `make up` starts it and it recreates the tables.
-- `test` checks that QuestDB, Deephaven and the main tables answer. `health` is the real health check (below).
+  [Ingest](#ingest)); `./data/questdb` is a bind mount and stays. `rebuild` also builds every image without cache and
+  starts the stack. `rebuild`, `clean` and `build_with_drop` print what they delete and ask for a word (`rebuild`,
+  `clean`, `drop`) first; `FORCE=1` skips the question (`make rebuild FORCE=1`), and a missing answer (no terminal)
+  cancels with exit 1.
+- `build_with_drop` stops the ingest, drops the tables `trades`, `orderbooks`, `bbo`, `perps_liquidity` and the views
+  `orderbooks_1s`, `perps_trades_10s`, `perps_liquidity_1m` (their rows are gone; `ingest_stats` and the spool stay),
+  then builds (for tables created with the wrong timestamp type). The ingest stays stopped because a running one would
+  let QuestDB auto-create the names again with microsecond timestamps; `make up` starts it and it recreates the tables.
+- `test` checks that QuestDB, Deephaven and the main tables answer; it runs every check and exits 1 when one failed.
+  `health` is the real health check (below).
 - `pytest` runs `tests` (notebook libraries, ops scripts) with pinned tool and library versions
   through `uvx`. `test-ingest` runs `scripts/ingest_checks.sh` in the pinned rust image (`RUST_IMAGE`), capped at
   4 CPUs / 8 GB, with the repository mounted read-only: `cargo fmt --check`, clippy with `-D warnings`, `cargo test`
@@ -64,6 +69,7 @@ setup.
 
 - `make backup` = `CHECKPOINT CREATE` + an uncompressed `tar` of `data/questdb` into `backups/` (gitignored) +
   `CHECKPOINT RELEASE`. The newest `BACKUP_KEEP` tars are kept (default 7), pruned after a successful backup.
+  The `.pre-restore-*` directories of earlier restores are not archived.
   `QDB_URL` and `QDB_TOKEN` point it at another or an authenticated QuestDB.
 - Hold the checkpoint only for the copy, and compress afterwards: QuestDB keeps every rewritten partition version
   while a checkpoint is held, so the data directory grows quickly under write load
@@ -73,7 +79,8 @@ setup.
   `30 3 * * * cd /path/to/deephaven-questdb && make backup BACKUP_KEEP=7 >> backups/cron.log 2>&1`
 - `make restore-drill BACKUP=backups/<file>.tar` (`scripts/restore_drill.sh`) proves a backup is usable without
   touching the live stack: it unpacks into a temporary directory, starts a throwaway container `qdb-restore-drill`
-  (ports 39000 / 39010 / 39812, `DRILL_PORT_BASE`), checks tables, view status, row counts, DEDUP keys and a pub/sub
+  (published on 127.0.0.1 only, ports 39000 / 39010 / 39812, `DRILL_PORT_BASE`; it stops with an error when the server
+  does not answer, or the container dies), checks tables, view status, row counts, DEDUP keys and a pub/sub
   `SUBSCRIBE`, then removes both.
 - `make restore BACKUP=backups/<file>.tar` stops QuestDB, moves the current contents into
   `data/questdb/.pre-restore-<timestamp>/` (delete it once the restore is verified), unpacks the backup, places
@@ -91,7 +98,7 @@ cancels the older one.
 | `ingest-rust` | `docker/ingest` through `scripts/ingest_checks.sh` in the pinned `rust` image: fmt, clippy `-D warnings`, tests (fails on a SKIPPED test) |
 | `ingest-deny` | `cargo deny`: licences (only permissive ones, `docker/ingest/deny.toml`), sources and banned crates block; advisories are reported only |
 | `notebook-lib-py312` | `pytest tests` (notebook libraries, ops scripts) on Python 3.12 |
-| `tds` | the pure-Java TDS core tests (`docker/deephaven/plugin/tds/test.sh`, JDK 25) |
+| `tds` | the pure-Java TDS core tests and the pure classes of the Deephaven plugin's `common` (`docker/deephaven/plugin/tds/test.sh`, JDK 25) |
 | `portal` | portal unit tests (needs the built frontend and pydeephaven) |
 | `static` | actionlint, shellcheck `-S warning`, hadolint of every Dockerfile including `docker/e2e/Dockerfile.questdb` (ignored rules: `.hadolint.yaml`), `docker compose config -q` of the compose files including the e2e overlay |
 | `pip-audit` | known advisories of the pinned Python dependency sets (report only) |
@@ -115,14 +122,16 @@ problem.
   30 s books / bbo / liquidity, 60 s perps trades, 120 s spot trades, Hyperliquid books / liquidity 90 s;
   override with `--set age.<table>.<VENUE>=s`.
 - **`ingest_stats`**: growth of rejections / discarded / resent per source (`worker` column) and channel (cumulative counters; the
-  growth over `counter_window_min`, 5) and mean loop-lag p99 > 50 ms; an ingest restart counts as +N for the first 5 min.
+  growth over `counter_window_min`, 5: the increases between consecutive rows are added up, and a value below the
+  row before it is an ingest restart (the counters start at 0), so only growth inside the window counts) and mean
+  loop-lag p99 > 50 ms.
 - WAL lag > 1000 txns, suspended tables, materialized view status not valid.
 - **View age**: newest bucket older than 60 s (`orderbooks_1s`), 90 s (`perps_trades_10s`) or 180 s
   (`perps_liquidity_1m`); the ingest triggers the refreshes. Override with `--set view_age.<view>=s`.
 - **Write amplification** on trades / orderbooks / bbo / perps_liquidity / orderbooks_1s / perps_trades_10s:
   p90 > 10 always, p99 > 10 only from `write_amp_min_samples` = 500 commits (the histogram restarts with QuestDB
   and a few samples make p99 the single worst merge); per table `--set write_amp_p99.<table>=N`.
-- Free disk < 20 GB / 10 %, `data/questdb` > 10 GB; with `--pubsub` (`make health` does) a `SUBSCRIBE bbo`
+- Free disk < 20 GB / 10 %, `data/questdb` > 10 GB (without `.pre-restore-*`); with `--pubsub` (`make health` does) a `SUBSCRIBE bbo`
   batch within 8 s (needs the questdb SDK, skipped without).
 - `--orderbooks on|off|auto` (auto: `INGEST_ORDERBOOKS` from the environment, else from
   `docker inspect ingest`, best effort; off = no `orderbooks` freshness checks, one INFO line instead);

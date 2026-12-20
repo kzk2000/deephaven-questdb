@@ -268,3 +268,55 @@ def test_ingest_container_flag(monkeypatch):
     assert hc.main(["--url", "http://127.0.0.1:1"]) == 0
     assert hc.main(["--url", "http://127.0.0.1:1", "--orderbooks", "on"]) == 0  # not inspected
     assert seen == ["ingest", "e2e-ingest", "side-ingest"]
+
+
+def _stat(t, rej, disc, resent=0, lag=1.0, worker="w", channel="c"):
+    return {
+        "worker": worker,
+        "channel": channel,
+        "rejections": rej,
+        "discarded": disc,
+        "resent": resent,
+        "loop_lag_p99_ms": lag,
+        "timestamp": f"2026-12-19T10:00:{t:02d}.000000Z",
+    }
+
+
+def test_counter_growth_sums_increases():
+    rows = [_stat(0, 5, 100), _stat(1, 5, 110), _stat(2, 7, 110, resent=3)]
+    (g,) = hc.counter_growth(rows)
+    assert (g["rejections"], g["discarded"], g["resent"]) == (2, 10, 3)
+    assert g["lag_p99_ms"] == 1.0 and g["last"] is not None
+
+
+def test_counter_growth_ignores_what_predates_a_restart():
+    # discarded was 500 hours ago; the process restarted (counters from 0) and nothing grew since
+    rows = [_stat(0, 0, 500), _stat(1, 0, 500), _stat(2, 0, 0), _stat(3, 0, 0)]
+    (g,) = hc.counter_growth(rows)
+    assert g["discarded"] == 0
+    # growth after the restart counts, growth before it too
+    rows = [_stat(0, 0, 500), _stat(1, 0, 510), _stat(2, 0, 0), _stat(3, 0, 4)]
+    (g,) = hc.counter_growth(rows)
+    assert g["discarded"] == 10 + 0 + 4
+
+
+def test_counter_growth_per_worker_and_nulls():
+    rows = [
+        _stat(0, 0, 0, worker="a"),
+        _stat(1, None, None, worker="b"),
+        _stat(2, 3, 0, worker="a"),
+    ]
+    got = {g["worker"]: g for g in hc.counter_growth(rows)}
+    assert got["a"]["rejections"] == 3
+    assert got["b"]["rejections"] is None
+    problems = hc.evaluate(snap(counters=list(got.values())), cfg(), AGES)
+    assert any("a/c rejections +3" in x for x in problems)
+
+
+def test_dir_size_leaves_out_pre_restore(tmp_path):
+    (tmp_path / "db").mkdir()
+    (tmp_path / "db" / "f").write_bytes(b"x" * 200_000)
+    (tmp_path / "db" / ".pre-restore-20260101-000000").mkdir()
+    (tmp_path / "db" / ".pre-restore-20260101-000000" / "old").write_bytes(b"x" * 5_000_000)
+    size = hc.dir_size(tmp_path / "db")
+    assert size is not None and size < 1_000_000

@@ -247,7 +247,7 @@ public final class PubSubServer implements AutoCloseable {
         }
         TableToken token = engine.getTableTokenIfExists(req.table);
         if (token == null) {
-            return "table does not exist: " + req.table;
+            return GatewayAuth.missingTable(c.securityContext, req.table);
         }
         String denied = GatewayAuth.authorizeSubscribe(engine, c.securityContext, token, req.table);
         if (denied != null) {
