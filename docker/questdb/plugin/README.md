@@ -195,6 +195,10 @@ QuestDB it runs in). Outside Docker:
    `AclSecurityContext` denies them unless the identity holds the `admin` grant (otherwise every token could
    call `files()`, `glob()`, `reload_config()` and see every user's `query_activity()`); grep the new
    `SecurityContext` for any other `authorize*` / `is*` method the read-only base allows.
+   `test/unit/SecurityContextCheck.java` (run by `test/unit/run.sh`) does this against the runtime of the
+   image: it fails when a principal without grants passes an `authorize*` method (other than the three protocol
+   gates `authorizeHttp`, `authorizeLineTcp`, `authorizePGWire`) or when `RevocableSecurityContext` does not
+   forward a method of `SecurityContext`.
 5. Re-run the checks against a disposable container (never the live stack; each script takes
    `QDB_HTTP` / `QDB_PUBSUB`): `test/pubsub_checks.py` (SUBSCRIBE / SNAPSHOT / SINCE / WHERE /
    HISTOGRAM / PROGRESS / end-of-stream events),
@@ -311,7 +315,22 @@ Set each as `-Dpubsub.x=` or the environment variable `QDB_PUBSUB_X`.
   event. A never-ending result would therefore pin a network worker on port 9000.
 - **Grants file** (`QDB_ACL_GRANTS_FILE`) is hot-reloaded on change; REST, QWP and the :9010 port share one `AclSecurityContext` through QuestDB's `FactoryProvider` hook, and `/settings` is read-only.
   A change reaches open connections too: :9000 within about a second or two (:8812 uses the same context, not tested), :9010 at the next query (live streams by the
-  server's timer). Exception: an `admin` principal keeps its rights on an open :9000 / :8812 connection until it reconnects.
+  server's timer). The same holds for an `admin` principal: its context (`RevocableSecurityContext`) asks the
+  grants on every call, so an `admin` line removed from the grants file takes effect on open connections at once
+  (an administrator by the admin group of its token, or by the configured `http.user` password login, keeps that
+  for the life of the connection or of the token).
+- **A token bounds the connection it opened.** A context made for a JWT principal answers like a principal without
+  grants once the token's `exp` (plus the 30 s of clock skew the verifier allows) has passed, also on an open
+  :9000 WebSocket / QWP connection (`token expired, permission denied`); the connection itself stays open and
+  its client must reconnect with a fresh token. The :9010 port ends its streams at `exp` itself.
+- **Names are not disclosed.** For a table the principal may not read, `SUBSCRIBE`, `HISTOGRAM`, `table_columns()`,
+  `table_partitions()` and `SHOW COLUMNS / PARTITIONS / CREATE TABLE` answer as for a table that does not exist
+  (SQL: catalogue hiding; :9010: the grant check comes before the existence check, so both cases give the same
+  `permission denied` text); `SHOW TABLES`, `tables()`, `wal_tables()` and `table_storage()` do not list it.
+  Limits QuestDB 10.3.0 leaves to the plugin: `table_columns()` / `SHOW CREATE TABLE` of a table the principal
+  may read in part list all its column names; `read_parquet()` has no security hook, so any principal with a
+  select grant can read parquet files directly below the server's import directory (`sql.copy.root`/`import`,
+  `..` and absolute paths are refused): keep data that not everybody may read out of it.
 - **Version lock.** The plugin uses internal, unstable APIs. Rebuild for every QuestDB upgrade,
   and compile it against each new tag (`docker compose build questdb`; CI builds the image and runs the pub/sub and ACL checks).
 
@@ -344,8 +363,8 @@ All take `QDB_HTTP` / `QDB_PUBSUB` and create and drop throwaway tables; never p
 | `test/snapshot_race.py` | a SNAPSHOT under ~30 commits/s is one pinned scan: every row exactly once (snapshot + live, count equal to QuestDB), a bystander's gap, no reader of the table left in use (`QDB_CONTAINER=<name>` also checks the hub log) |
 | `test/hub_multiwal.py` | many concurrent WALs: exactly-once, in order, latency; ALTER ends the stream and `SINCE` resumes |
 | `test/snapshot_limit.py` | a 3M-row `SNAPSHOT ALL` over `pubsub.max.pending.rows`: fails fast with the message, scan aborted, bystander gap, the ended subscriber not registered (hub closes idle with its client still connected) |
-| `test/acl_checks.py` | `qdb.acl`: REST, QWP, ILP/HTTP and pub/sub grants, column grants, revoke mid-stream, a stream ending at its token's `exp`, a removed group grant, expired and forged tokens, system-admin functions (`files()`, `glob()`, `reload_config()`) denied to non-admins |
-| `test/unit/run.sh <QuestDB runtime dir>` | pure logic (`Guards`: dropped-table decision, handshake cap/timeout, JWT `exp` from Bearer/Basic, PROGRESS emit rules and syntax) and `NullRecordCheck` (every getter of an absent column / PROGRESS marker cell returns NULL, run with the runtime's own java); compiles the plugin, no server, JDK 25 on PATH |
+| `test/acl_checks.py` | `qdb.acl`: REST, QWP, ILP/HTTP and pub/sub grants, column grants, revoke mid-stream, a stream ending at its token's `exp`, an open :9000 connection after `exp` and after an `admin` line was removed, a removed group grant, expired and forged tokens, system-admin functions (`files()`, `glob()`, `reload_config()`) denied to non-admins, catalogue functions / `SHOW` / `read_parquet()` for tables without a grant, the same answer for a missing and an unreadable table |
+| `test/unit/run.sh <QuestDB runtime dir>` | pure logic (`Guards`: dropped-table decision, handshake cap/timeout, JWT `exp` from Bearer/Basic, PROGRESS emit rules and syntax) `NullRecordCheck` (every getter of an absent column / PROGRESS marker cell returns NULL, run with the runtime's own java), `GrantsCheck` and `SecurityContextCheck` (a principal without grants passes no `authorize*` method; `RevocableSecurityContext` forwards every `SecurityContext` method; a removed `admin` line and an expired token take effect on one context); compiles the plugin, no server, JDK 25 on PATH |
 | `test/tier/` | cold storage (`tier/README.md`) |
 | `test/_qdb.py` | shared REST helper of these scripts (`QDB_HTTP`, or `QDB_HOST` + `QDB_HTTP_PORT`; default localhost:9000) |
 

@@ -131,6 +131,20 @@ final class GatewayAuth {
         }
     }
 
+    /**
+     * The answer for a table that does not exist. The grant check comes first: a principal that may not read
+     * a table of that name gets the very text it gets for an existing table it may not read (names are not
+     * disclosed to it); only one with a grant that covers the name (an admin, {@code *}) hears that there is none.
+     */
+    static String missingTable(SecurityContext sc, String name) {
+        try {
+            sc.authorizeSelectOnAnyColumn(new TableToken(name, name, null, 0, true, false, false));
+        } catch (Throwable t) {
+            return "permission denied: " + t.getMessage();
+        }
+        return "table does not exist: " + name;
+    }
+
     /** HISTOGRAM discloses row counts only: any column grant suffices. */
     static String authorizeCounts(SecurityContext sc, TableToken token, String asked) {
         try {

@@ -248,18 +248,22 @@ public final class TierAgent implements Closeable {
                 LOG.error().$("table ").$(name).$(" failed: ").$(e.toString()).$();
             }
         }
-        Set<String> refs = localRefs();
+        Set<String> refs = null;
         try {
+            // a list that could not be read in full is never published: neither a heartbeat with a shorter
+            // list nor a GC that trusts it; this cycle skips both and the next one tries again
+            refs = localRefs();
             lease.heartbeat(refs);
             if (lease.stillLeader()) {
                 gc.run();
             }
         } catch (IOException e) {
             err = "heartbeat/gc: " + e.getMessage();
+            LOG.error().$("tier: heartbeat and GC skipped this cycle: ").$(e.getMessage()).$();
         }
         summary.put("node", cfg.node);
         summary.put("leader", lease.isLeader());
-        summary.put("remoteObjectsInUse", refs.size());
+        summary.put("remoteObjectsInUse", refs == null ? -1 : refs.size());
         summary.put("tables", tables);
         lastSummary = summary;
         lastError = err;
@@ -874,7 +878,14 @@ public final class TierAgent implements Closeable {
      */
     private void checkRefs() {
         List<String> missing = new ArrayList<>();
-        for (String k : localRefs()) {
+        final Set<String> refs;
+        try {
+            refs = localRefs();
+        } catch (IOException e) {
+            LOG.error().$("cannot list the objects this node reads: ").$(e.getMessage()).$();
+            return;
+        }
+        for (String k : refs) {
             try {
                 if (s3.head(cfg.prefix + k) < 0) {
                     missing.add(k);
@@ -888,8 +899,11 @@ public final class TierAgent implements Closeable {
         missingObjects = missing;
     }
 
-    /** keys (relative to the prefix) this node's partitions read through the mount */
-    private Set<String> localRefs() {
+    /**
+     * keys (relative to the prefix) this node's partitions read through the mount; an I/O error (other than a
+     * partition that vanished while listing) is thrown, never turned into a shorter list
+     */
+    private Set<String> localRefs() throws IOException {
         Set<String> refs = new HashSet<>();
         Path base = mount.resolve(cfg.prefix.isEmpty() ? "." : cfg.prefix).normalize();
         try (DirectoryStream<Path> tables = Files.newDirectoryStream(dbRoot)) {
@@ -907,10 +921,12 @@ public final class TierAgent implements Closeable {
                             }
                         }
                     }
-                } catch (IOException ignored) {
+                } catch (NoSuchFileException gone) {
+                    // the table or partition was dropped while listing: it references nothing any more
                 }
             }
-        } catch (IOException ignored) {
+        } catch (NoSuchFileException gone) {
+            // no database directory: nothing is read from the bucket
         }
         // backups and pins are local files; nothing else references the bucket
         return refs;

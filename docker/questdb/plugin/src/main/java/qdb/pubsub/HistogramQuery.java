@@ -60,9 +60,10 @@ final class HistogramQuery {
             if (t.length != 8 || !t[2].equalsIgnoreCase("FROM") || !t[4].equalsIgnoreCase("TO") || !t[6].equalsIgnoreCase("BUCKET")) {
                 throw new IllegalArgumentException("usage: HISTOGRAM <table> FROM <lo> TO <hi> BUCKET <width> [WHERE <symbol column> IN ('a', ...)]");
             }
-            token = engine.getTableTokenIfExists(t[1].replace("\"", "").replace("'", ""));
+            final String asked = t[1].replace("\"", "").replace("'", "");
+            token = engine.getTableTokenIfExists(asked);
             if (token == null) {
-                throw new IllegalArgumentException("table does not exist: " + t[1]);
+                throw new IllegalArgumentException(GatewayAuth.missingTable(security, asked));
             }
             // unfiltered: any column grant suffices; filtered: the filter column must be granted too
             String denied = filter == null

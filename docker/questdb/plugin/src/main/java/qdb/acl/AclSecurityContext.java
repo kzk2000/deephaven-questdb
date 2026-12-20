@@ -26,6 +26,7 @@ public final class AclSecurityContext extends AbstractReadOnlySecurityContext {
     private final Grants grants;
     private volatile Grants.Perms perms;
     private volatile long resolvedAt;
+    private final long expiresAtMillis;
 
     /**
      * QuestDB keeps one context for the life of a WebSocket / PG connection, so the context re-resolves the
@@ -33,7 +34,13 @@ public final class AclSecurityContext extends AbstractReadOnlySecurityContext {
      * reaches connections that are already open.
      */
     public AclSecurityContext(String principal, List<String> groups, Grants grants, Grants.Perms perms) {
+        this(principal, groups, grants, perms, Long.MAX_VALUE);
+    }
+
+    /** @param expiresAtMillis from then on the principal has no grants at all (its token expired; Long.MAX_VALUE = never) */
+    public AclSecurityContext(String principal, List<String> groups, Grants grants, Grants.Perms perms, long expiresAtMillis) {
         super(true, principal); // true: /settings is read-only
+        this.expiresAtMillis = expiresAtMillis;
         this.principal = principal;
         this.groups = groups;
         this.grants = grants;
@@ -41,7 +48,15 @@ public final class AclSecurityContext extends AbstractReadOnlySecurityContext {
         this.resolvedAt = System.nanoTime();
     }
 
+    /** true once the token this connection was opened with expired */
+    boolean expired() {
+        return System.currentTimeMillis() >= expiresAtMillis;
+    }
+
     public Grants.Perms perms() {
+        if (expired()) {
+            return Grants.Perms.NONE;
+        }
         long now = System.nanoTime();
         if (now - resolvedAt > REFRESH_NANOS) {
             perms = grants.resolve(principal, groups);
@@ -51,7 +66,8 @@ public final class AclSecurityContext extends AbstractReadOnlySecurityContext {
     }
 
     private CairoException denied(String what, String object) {
-        return CairoException.authorization().put("permission denied [principal=").put(principal)
+        return CairoException.authorization().put(expired() ? "token expired, permission denied [principal="
+                : "permission denied [principal=").put(principal)
                 .put(", ").put(what).put('=').put(object).put(']');
     }
 

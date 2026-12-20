@@ -86,7 +86,9 @@ in the QuestDB container. Inside the container, rclone mounts the bucket read-on
 - **GC.** The leader deletes an object once it has been out of the manifest for
   `QDB_TIER_GC_GRACE_SECONDS`, provided neither a node's heartbeat (`_qdb/nodes/<node>.json`) nor
   the newest snapshot still lists it. Orphans, such as an upload whose manifest write failed, are
-  retired the same way; superseded snapshot tars too. A node silent for longer than
+  retired the same way; superseded snapshot tars too. A node that cannot list the objects its partitions read
+  (an I/O error on its data directory) skips that cycle's heartbeat and the leader's GC, and a snapshot fails:
+  a partial list is never published (`tier_status()` shows `heartbeat/gc: ...`). A node silent for longer than
   `QDB_TIER_NODE_TIMEOUT_SECONDS` (7 days) no longer protects its objects: on return it checks
   every object it reads, logs `missing_object` and lists them in `tier_status()`; re-bootstrap it.
 - **Bootstrap.** `SELECT tier_snapshot()` uploads a `CHECKPOINT` of the node as a tar. Remote
