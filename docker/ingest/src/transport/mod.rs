@@ -7,7 +7,8 @@
 //! * Receipt time is read right after the frame is read, before any parsing.
 //! * Backoff 1 s .. 30 s with jitter, reset only when the connection saw live data (a trade, quote, delta or
 //!   heartbeat; a snapshot is not live data).
-//! * Watchdog: no live data for `silence_timeout` reconnects. Pongs and acks do not count.
+//! * Watchdog: no live data for `silence_timeout` reconnects (pongs and acks do not count), and so does nothing at all
+//!   for `dead_socket`: every venue sends data, heartbeats or pongs at least every 30 s.
 //! * Subscribe messages leave at the exchange's `messages_per_second`.
 //! * A book that becomes invalid is reset and resubscribed alone, with its own backoff; the others go on.
 //! * A failing or silent connection never touches another connection: every task is independent. Also when the code of
@@ -52,6 +53,8 @@ pub struct Timing {
     pub connect_timeout: Duration,
     pub send_timeout: Duration,
     pub close_timeout: Duration,
+    /// No frame of any kind for this long: the connection is dead although nobody closed it.
+    pub dead_socket: Duration,
     /// Period of the venue tick, the watchdog check and the lag measurement.
     pub tick: Duration,
     /// Reconnect backoff.
@@ -67,6 +70,7 @@ impl Default for Timing {
             connect_timeout: Duration::from_secs(10),
             send_timeout: Duration::from_secs(5),
             close_timeout: Duration::from_secs(1),
+            dead_socket: Duration::from_secs(40),
             tick: Duration::from_secs(1),
             backoff: (min, max),
             resubscribe: (min, max),
@@ -232,6 +236,7 @@ async fn session(
     let mut tick = interval(timing.tick);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut last_tick = Instant::now();
+    let mut last_frame = Instant::now();
     let mut ping = limits.ping_interval.map(|d| {
         let mut i = interval(d);
         i.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -251,6 +256,7 @@ async fn session(
             }
             msg = ws.next() => {
                 let receipt = core.now();
+                last_frame = Instant::now();
                 match msg {
                     None => return Exit::Ended("connection closed".into()),
                     Some(Err(e)) => return Exit::Ended(format!("read: {e}")),
@@ -288,6 +294,9 @@ async fn session(
                 core.stats.lag(late.as_secs_f64() * 1e3);
                 let now = core.now();
                 venue.tick(now, core);
+                if last_frame.elapsed() > timing.dead_socket {
+                    return Exit::Ended(format!("nothing received for {:?}", timing.dead_socket));
+                }
                 if now - core.last_data > silence {
                     return Exit::Ended(format!("no live data for {:?}", limits.silence_timeout));
                 }

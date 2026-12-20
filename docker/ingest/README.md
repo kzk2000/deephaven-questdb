@@ -34,7 +34,7 @@ writer means few, large commits, and one stamp counter means rows reach the tabl
 | `instrument`, `rows` | the instrument (stored name, venue name, contract type, size unit and size) and one row type per market-data table; sizes are in base coin |
 | `decimal`, `events`, `book`, `derive` | exact decimals, normalised venue events, the order book with each venue's integrity rule (sequence, checksum, crossed book), and the rows derived from it: `orderbooks` (top levels, conflated, the last state is never lost), `bbo`, `perps_liquidity`, size conversion. No clock inside: every call gets the time |
 | `venues/<name>` | one adapter per exchange: its frames to events, its subscribe messages, its integrity rule (eight adapters: `coinbase`, `kraken`, `bitstamp`, `okx`, `deribit`, `hyperliquid`, `binance_futures`, `bybit`) |
-| `transport` | connections: connect timeout, backoff 1 s to 30 s with jitter (reset only by live data), restart of a connection whose code panicked, watchdog from `silence_timeout_s`, subscribe pacing from the exchange file, `TCP_NODELAY`. A failing venue or refused symbol never stops another one |
+| `transport` | connections: connect timeout, backoff 1 s to 30 s with jitter (reset only by live data), restart of a connection whose code panicked, watchdog from `silence_timeout_s` (no live data) and 40 s (nothing received at all), subscribe pacing from the exchange file, `TCP_NODELAY`. A failing venue or refused symbol never stops another one |
 | `writer` | the only QWP sender: stamp, replay guard, batching, flush policy, spool, recovery after rejection or a dead connection, start sequence, bounded stop |
 | `schema` | creates what is missing, alters only what differs |
 | `stats`, `sql`, `time` | `ingest_stats` rows, the HTTP SQL client, the clock |
@@ -72,6 +72,9 @@ twice (a double fault: QuestDB down while the service restarts).
 While it runs, the service also refreshes the materialized views (`schema/refresh.rs`: `orderbooks_1s` and
 `perps_trades_10s` once per closed period, `perps_liquidity_1m` every 5 s); they stand still while it is stopped.
 
+A crash (panic) in the code of one connection restarts that connection only; on any other thread it ends the process,
+and the container's restart policy starts it again.
+
 Stop: SIGTERM; the feeds stop, the writer publishes what is queued and waits for QuestDB's last acknowledgements
 (5 s); the whole stop is bounded at 20 s (measured: 1.6 s with QuestDB up, 20.4 s with QuestDB down, exit code 0 in both;
 rows already published stay in the spool), inside the container's `stop_grace_period: 30s`.
@@ -94,9 +97,6 @@ when the trade arrived. The receipt join has no look-ahead (book receipt <= trad
 In QuestDB re-key both sides before joining on receipt:
 `SELECT * FROM (SELECT ... ORDER BY receipt_timestamp) TIMESTAMP(receipt_timestamp)` (the outer `SELECT *` is
 required), then `ASOF JOIN ... ON (exchange, symbol)`.
-
-`timestamp` of `trades` and `perps_liquidity` is the writer's stamp; rows stored before the one shared writer was
-introduced (2026-12) carry another clock, so do not compare `timestamp` across a database that holds rows of both.
 
 ## Delivery guarantees
 
