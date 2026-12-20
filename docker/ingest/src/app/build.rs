@@ -22,6 +22,10 @@ pub struct Disabled {
     pub exchange: String,
     pub symbol: String,
     pub reason: String,
+    /// The venue's name of the symbol.
+    pub native: String,
+    /// Disabled because the exchange's instrument list could not be fetched (and is retried in the background).
+    pub list_failed: bool,
 }
 
 pub struct Built {
@@ -125,9 +129,10 @@ pub fn build(
             let instrument = match sym.to_instrument(resolved) {
                 Ok(i) => i,
                 Err(_) => {
+                    let list_failed = table.is_err();
                     let why = match &table {
                         Err(e) => format!(
-                            "the instrument list could not be fetched ({e}); restart the ingest to fetch it again"
+                            "the instrument list could not be fetched ({e}); it is retried in the background and the ingest restarts itself when it arrives"
                         ),
                         Ok(_) => format!("{} is not in the venue's instrument list", sym.native),
                     };
@@ -135,6 +140,8 @@ pub fn build(
                         exchange: ex.name.clone(),
                         symbol: sym.symbol.clone(),
                         reason: why,
+                        native: sym.native.clone(),
+                        list_failed,
                     });
                     continue;
                 }

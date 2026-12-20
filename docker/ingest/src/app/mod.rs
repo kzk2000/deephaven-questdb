@@ -6,6 +6,7 @@
 
 mod build;
 mod env;
+mod recover;
 mod report;
 
 pub use build::{Built, Disabled, Planned, Sizes, build};
@@ -25,9 +26,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Exit codes of `run`: 0 clean stop, 2 configuration, 3 schema.
+/// Exit codes of `run`: 0 clean stop, 2 configuration, 3 schema, 4 graceful stop on purpose because an instrument
+/// list that failed at start has arrived: the container's restart policy starts the service again with those
+/// symbols enabled (`recover.rs`).
 pub const EXIT_CONFIG: i32 = 2;
 pub const EXIT_SCHEMA: i32 = 3;
+pub const EXIT_RESTART: i32 = 4;
 
 fn sql_client(env: &Env) -> SqlClient {
     let mut cfg = SqlConfig::new(env.addr());
@@ -39,8 +43,12 @@ pub fn load_plan(dir: &Path, env: &Env) -> Result<Plan, String> {
     config::load(dir, None, &env.load).map_err(|e| e.to_string())
 }
 
-/// The venue's instrument list over HTTP, parsed by its adapter; a few tries.
-fn fetch_sizes(ex: &ExchangePlan, adapter: &'static dyn Adapter) -> Result<Sizes, String> {
+/// One request for the venue's instrument list, parsed by its adapter.
+fn fetch_once(
+    ex: &ExchangePlan,
+    adapter: &'static dyn Adapter,
+    timeout: Duration,
+) -> Result<Sizes, String> {
     let url = ex.connection.instruments_url.as_deref().ok_or_else(|| {
         format!(
             "{}: a symbol says from_instruments but the exchange file has no instruments.url",
@@ -48,19 +56,26 @@ fn fetch_sizes(ex: &ExchangePlan, adapter: &'static dyn Adapter) -> Result<Sizes
         )
     })?;
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
+        .timeout_global(Some(timeout))
         .build()
         .into();
+    agent
+        .get(url)
+        .call()
+        .map_err(|e| e.to_string())
+        .and_then(|mut r| r.body_mut().read_to_string().map_err(|e| e.to_string()))
+        .and_then(|body| adapter.contract_sizes(&body))
+        .map(|list| list.into_iter().collect())
+}
+
+/// The instrument list at start: a few tries.
+fn fetch_sizes(ex: &ExchangePlan, adapter: &'static dyn Adapter) -> Result<Sizes, String> {
+    let url = ex.connection.instruments_url.clone().unwrap_or_default();
     let mut last = String::new();
     for attempt in 1..=5u64 {
-        let got = agent
-            .get(url)
-            .call()
-            .map_err(|e| e.to_string())
-            .and_then(|mut r| r.body_mut().read_to_string().map_err(|e| e.to_string()))
-            .and_then(|body| adapter.contract_sizes(&body));
+        let got = fetch_once(ex, adapter, Duration::from_secs(20));
         match got {
-            Ok(list) => return Ok(list.into_iter().collect()),
+            Ok(list) => return Ok(list),
             Err(e) => {
                 log::warn!(
                     "{}: instrument list from {url} failed (try {attempt}): {e}",
@@ -183,8 +198,9 @@ pub fn run(env: &Env, registry: &Registry) -> i32 {
         return 1;
     };
     let (stop_tx, stop_rx) = stop_channel();
+    let stop_tx = Arc::new(stop_tx);
     let running = Arc::new(AtomicBool::new(false));
-    rt.spawn(stop_on_signal(stop_tx, Arc::clone(&running)));
+    rt.spawn(stop_on_signal(Arc::clone(&stop_tx), Arc::clone(&running)));
     let sql = sql_client(env);
     log::info!(
         "waiting for QuestDB at {} and creating the schema",
@@ -269,6 +285,16 @@ pub fn run(env: &Env, registry: &Registry) -> i32 {
     ];
     running.store(true, Ordering::SeqCst);
     log::info!("running");
+    // detached on purpose: a request in flight must not hold up the stop; the process exit ends it
+    let restart = Arc::new(AtomicBool::new(false));
+    spawn_list_recovery(
+        &plan,
+        registry,
+        &built.disabled,
+        Arc::clone(&halt),
+        Arc::clone(&stop_tx),
+        Arc::clone(&restart),
+    );
     let mut signalled = stop_rx.clone();
     let _ = rt.block_on(signalled.wait_for(|stop| *stop));
     log::info!("stopping");
@@ -292,12 +318,62 @@ pub fn run(env: &Env, registry: &Registry) -> i32 {
         snapshot.discarded(),
         snapshot.state.name()
     );
-    0
+    if restart.load(Ordering::SeqCst) {
+        EXIT_RESTART
+    } else {
+        0
+    }
+}
+
+/// When an instrument list failed at start, asks for it again in the background ([`recover`]). When a list arrives
+/// that enables a disabled symbol, it logs one line and stops the service the way SIGTERM does; `run` then returns
+/// [`EXIT_RESTART`]. No thread when nothing failed.
+fn spawn_list_recovery(
+    plan: &Plan,
+    registry: &Registry,
+    disabled: &[Disabled],
+    halt: Arc<AtomicBool>,
+    stop: Arc<tokio::sync::watch::Sender<bool>>,
+    restart: Arc<AtomicBool>,
+) {
+    let waits = recover::waiting(disabled);
+    if waits.is_empty() {
+        return;
+    }
+    let sources: Vec<_> = waits
+        .iter()
+        .filter_map(|w| {
+            let ex = plan.exchanges.iter().find(|e| e.name == w.exchange)?;
+            Some((w.exchange.clone(), ex.clone(), registry.get(&w.exchange)?))
+        })
+        .collect();
+    let spawned = std::thread::Builder::new()
+        .name("lists".into())
+        .spawn(move || {
+            let mut fetch = |w: &recover::Waiting| {
+                let (_, ex, adapter) = sources
+                    .iter()
+                    .find(|(name, _, _)| *name == w.exchange)
+                    .ok_or_else(|| "no adapter".to_string())?;
+                fetch_once(ex, *adapter, Duration::from_secs(10))
+            };
+            let mut sleep = |d: Duration| pause(&halt, d);
+            if let Some(exchange) = recover::run(&waits, &mut fetch, &mut sleep) {
+                log::warn!(
+                    "{exchange}: the instrument list arrived; stopping so that the service restarts with its symbols enabled"
+                );
+                restart.store(true, Ordering::SeqCst);
+                let _ = stop.send(true);
+            }
+        });
+    if let Err(e) = spawned {
+        log::error!("cannot start the instrument list thread: {e}");
+    }
 }
 
 /// Raises the stop flag on SIGTERM / SIGINT. Before the feeds run (QuestDB still away) it ends the process: nothing
 /// was received yet, and what an earlier run left in the spool stays there. Without a handler PID 1 ignores SIGTERM.
-async fn stop_on_signal(stop: tokio::sync::watch::Sender<bool>, running: Arc<AtomicBool>) {
+async fn stop_on_signal(stop: Arc<tokio::sync::watch::Sender<bool>>, running: Arc<AtomicBool>) {
     wait_for_signal().await;
     if !running.load(Ordering::SeqCst) {
         log::info!("stopped before the feeds started");
@@ -335,7 +411,6 @@ fn pause(halt: &AtomicBool, time: Duration) -> bool {
     }
 }
 
-/// Keeps the materialized views up to date ([`schema::Schedule`]).
 /// Tracks an outage of the view refresh: the error to log once when it starts, `None` while it goes on. Only a
 /// refresh that really ran (`Ok(n)` with `n > 0`) ends the outage; a tick with no view due says nothing.
 fn refresh_outage<'a>(
@@ -356,6 +431,7 @@ fn refresh_outage<'a>(
     }
 }
 
+/// Keeps the materialized views up to date ([`schema::Schedule`]).
 fn spawn_view_refresh(
     env: &Env,
     clock: SharedClock,

@@ -148,10 +148,13 @@ The files are in the subdirectory `ingest` (the sender id); a clean stop with Qu
   the subscription and stays silent.
 - Coinbase keeps sending book updates and heartbeats during maintenance without matches: no trades is not a dead feed.
 - A symbol the venue refuses or no longer lists disables only that symbol: it is logged, shows in `ingest_stats`
-  (`state`, `detail`) and in `ingest check-config --online`. A symbol disabled at start stays disabled until the ingest
-  restarts: the instrument list (OKX contract sizes) is fetched once at start, 5 tries over about 15 s, and when it
-  cannot be fetched every symbol that needs it is disabled, with `detail` saying that the list could not be fetched
-  and that a restart of the ingest is needed.
+  (`state`, `detail`) and in `ingest check-config --online`. The instrument list (OKX contract sizes) is fetched at
+  start, 5 tries over about 15 s. When it cannot be fetched, every symbol that needs it is disabled and the service
+  starts without them; `detail` says that the list could not be fetched and is being retried. A background thread asks
+  again (15 s, doubling to 5 min). When a list arrives that has a usable size for at least one of those symbols, the
+  service stops gracefully like on SIGTERM with exit code 4 and the container's `restart: unless-stopped` starts it
+  with the symbols enabled. A failed request, or a list without those symbols, never stops it, so there is no restart
+  loop. Other disabled symbols (refused or not in the list) stay disabled until a restart.
 
 ## `ingest_stats`
 
