@@ -88,7 +88,7 @@ resumes exactly (SINCE + row-hash dedup) when access returns. The TDS sends the 
 
 | Module (dir) | Jar | Package | Contents |
 |---|---|---|---|
-| `common/` | `qdb-deephaven-common.jar` | `qdb.deephaven.common` | shared public API: `PushStream` (connect, bearer token, `SUBSCRIBE`, reconnect backoff, stall watchdog; hands batches to a `Handler`), `QwpColumns` (QWP wire column -> Deephaven column), `ResumeDedup`, `QdbToken`, `ProgressMarkers`, `StreamErrors`, `FailureTracker`, `ArrivalLatency` |
+| `common/` | `qdb-deephaven-common.jar` | `qdb.deephaven.common` | shared public API: `PushStream` (connect, bearer token, `SUBSCRIBE`, reconnect backoff, stall watchdog; hands batches to a `Handler`), `QwpColumns` (QWP wire column -> Deephaven column), `ResumeDedup`, `QdbToken`, `ProgressMarkers`, `StreamErrors`, `FailureTracker`, `ResumeOverflow` (a resume over the server's limit: retry, restart or fail), `SqlText` (quoted SQL text), `ArrivalLatency` |
 | `push/` | `qdb-deephaven-push.jar` | `qdb.deephaven` | `QuestDb.blink/ring/appendOnly` and `QuestDbSubscription` (a `PushStream` feeding a `StreamToBlinkTableAdapter`); what `qdb_live.py` calls |
 | `tds/` | `qdb-deephaven-tds.jar` | `qdb.deephaven.tds` | the Java TableDataService (`QuestDbTds`) |
 

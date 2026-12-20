@@ -81,8 +81,11 @@ cold-up:
 cold-down:
 	docker compose -f docker-compose.yml -f docker-compose.cold.yml down
 
-# Start all services
+# Start all services. When this will replace QuestDB, the ingest stops first: Compose stops both at once, and an
+# ingest that cannot deliver its last rows waits 20 s for a QuestDB that is gone.
 up:
+	@if docker compose up -d --dry-run 2>&1 | grep -qE 'questdb +Recreate *$$'; then \
+		echo "QuestDB will be replaced: stopping the ingest first"; docker compose stop ingest; fi
 	docker compose up -d
 	@echo ""
 	@echo "✓ Services starting..."
