@@ -1,5 +1,7 @@
 package qdb.tier;
 
+import qdb.util.Json;
+
 import io.questdb.cairo.CairoEngine;
 import io.questdb.cairo.TableToken;
 import io.questdb.std.ObjHashSet;

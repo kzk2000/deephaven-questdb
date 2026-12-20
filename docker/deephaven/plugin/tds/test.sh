@@ -4,11 +4,12 @@
 # Without a local JDK 25 the same script runs itself in eclipse-temurin:25-jdk.
 #   ./test.sh            unit tests (TdsCoreTests)
 #   ./test.sh bench      TdsCoreBench
+#   ONLY=<name part> REPEAT=<n> BURN=<n> ./test.sh    repeat some tests, with n CPU-burning threads beside them
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 MAIN=${1:-TdsCoreTests}; [ "$MAIN" = bench ] && MAIN=TdsCoreBench
 if ! { command -v javac >/dev/null && grep -q ' 25' <<<"$(javac -version 2>&1)"; }; then
-  exec nice -n 15 docker run --rm --cpus=2 --memory=2g -e TDS_TEST_OUT=/tmp/o -v "$HERE/..":/w -w /w/tds \
+  exec nice -n 15 docker run --rm --cpus=2 --memory=2g -e TDS_TEST_OUT=/tmp/o -e ONLY -e REPEAT -e BURN -v "$HERE/..":/w -w /w/tds \
     eclipse-temurin:25-jdk bash /w/tds/test.sh "$@"
 fi
 OUT=${TDS_TEST_OUT:-$HERE/target}

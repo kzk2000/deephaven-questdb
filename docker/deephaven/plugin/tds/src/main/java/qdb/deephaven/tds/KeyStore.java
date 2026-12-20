@@ -104,13 +104,6 @@ public final class KeyStore {
         coveredFrom = Math.max(coveredFrom, firstKept * bucketTicks);
     }
 
-    /** rehashes every bucket but the newest to load ~0.8 (normally automatic when a newer bucket starts) */
-    public void sealAll() {
-        for (Map.Entry<Long, LongSet> e : buckets.entrySet()) {
-            if (e.getKey() != newest) e.getValue().seal();
-        }
-    }
-
     public long size() {
         long n = 0;
         for (LongSet s : buckets.values()) n += s.size;

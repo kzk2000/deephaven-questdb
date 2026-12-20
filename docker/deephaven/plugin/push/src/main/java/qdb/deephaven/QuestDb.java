@@ -3,6 +3,7 @@ package qdb.deephaven;
 import io.deephaven.engine.table.Table;
 import io.deephaven.engine.table.impl.sources.ring.RingTableTools;
 import io.deephaven.engine.table.impl.BlinkTableTools;
+import qdb.deephaven.common.SqlText;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -140,11 +141,7 @@ public final class QuestDb {
 
     /** {@code "column" IN ('v1','v2',...)} with quotes escaped, for the {@code where} arguments */
     public static String symbolFilter(String column, String... values) {
-        StringBuilder sb = new StringBuilder("\"").append(column.replace("\"", "\"\"")).append("\" IN (");
-        for (int i = 0; i < values.length; i++) {
-            sb.append(i == 0 ? "" : ",").append('\'').append(values[i].replace("'", "''")).append('\'');
-        }
-        return sb.append(')').toString();
+        return SqlText.symbolFilter(column, List.of(values));
     }
 
     public static String stats() {

@@ -17,6 +17,7 @@ import qdb.deephaven.common.QdbToken;
 import qdb.deephaven.common.PushStream;
 import qdb.deephaven.common.QwpColumns;
 import qdb.deephaven.common.ResumeDedup;
+import qdb.deephaven.common.SqlText;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -149,7 +150,7 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         return v == null ? def : v.toString();
     }
 
-    /** {@code "col" IN ('a','b')} (same text as QuestDb.symbolFilter in the push jar), or null for no values */
+    /** {@code "col" IN ('a','b')}, or null for no values */
     static String symbolFilter(String column, Object values) {
         List<String> vals = new ArrayList<>();
         if (values instanceof Collection<?> c) {
@@ -168,11 +169,7 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         if (vals.isEmpty()) {
             return null;
         }
-        StringBuilder sb = new StringBuilder("\"").append(column.replace("\"", "\"\"")).append("\" IN (");
-        for (int i = 0; i < vals.size(); i++) {
-            sb.append(i == 0 ? "" : ",").append('\'').append(vals.get(i).replace("'", "''")).append('\'');
-        }
-        return sb.append(')').toString();
+        return SqlText.symbolFilter(column, vals);
     }
 
     private static long num(Map<String, Object> o, String k, long def) {
@@ -442,7 +439,7 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
             sb.append(k == 0 ? "" : ",").append(quote(layout.names[hc[k]]));
         }
         String ts = quote(schema.tsColumn);
-        sb.append(" FROM '").append(tableName.replace("'", "''")).append("' WHERE ").append(ts).append(" >= cast(")
+        sb.append(" FROM ").append(SqlText.literal(tableName)).append(" WHERE ").append(ts).append(" >= cast(")
                 .append(lo).append(" as TIMESTAMP_NS) AND ").append(ts).append(" < cast(").append(w0)
                 .append(" as TIMESTAMP_NS)").append(where == null ? "" : " AND " + where);
         int tsInHash = -1;
@@ -817,7 +814,7 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
             sb.append(i == 0 ? "" : ",").append('"').append(layout.names[i].replace("\"", "\"\"")).append('"');
         }
         String ts = '"' + schema.tsColumn.replace("\"", "\"\"") + '"';
-        sb.append(" FROM '").append(tableName.replace("'", "''")).append("' WHERE ").append(ts)
+        sb.append(" FROM ").append(SqlText.literal(tableName)).append(" WHERE ").append(ts)
                 .append(" >= cast(").append(lo).append(" as TIMESTAMP_NS) AND ").append(ts).append(" < cast(")
                 .append(hi).append(" as TIMESTAMP_NS)").append(where == null ? "" : " AND " + where)
                 .append(" ORDER BY ").append(ts);
