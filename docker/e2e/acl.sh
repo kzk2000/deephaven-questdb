@@ -9,7 +9,7 @@ sleep 25
 QDB_HTTP=http://127.0.0.1:39600 QDB_PUBSUB=127.0.0.1:39610 ACL_FILE="$D/acl.conf" ACL_SECRET=acl-test-secret-0123456789abcdef \
   uv run --no-project --with questdb==6.1.0 --with pyarrow==26.0.0 python docker/questdb/plugin/test/acl_checks.py
 rc=$?
-# Basic user:<jwt> expiry on the same ACL server (hardening branch)
+# Basic user:<jwt> expiry on the same ACL server
 QDB_HTTP=http://127.0.0.1:39600 QDB_PUBSUB=127.0.0.1:39610 ACL_FILE="$D/acl.conf" ACL_SECRET=acl-test-secret-0123456789abcdef \
   uv run --no-project --with questdb==6.1.0 --with pyarrow==26.0.0 python docker/e2e/hardening_checks.py basicjwt || rc=1
 docker rm -f e2e-acl >/dev/null; rm -rf "$D"; exit $rc

@@ -1,6 +1,6 @@
 // Browser receipt hop. Open any page on the Deephaven origin (e.g. http://localhost:19100/jsapi/dh-core.js)
 // and evaluate this in the console (or Playwright page.evaluate) while the feed runs. The table `tds` is the
-// app's TDS table over test_tds_books (server-stamped `timestamp`, client `receipt_timestamp`); the page
+// app's TDS table over test_tds_books (write-time `timestamp`, client `receipt_timestamp`); the page
 // subscribes to its newest rows over the real jsapi / Barrage websocket and records Date.now() - row time.
 async () => {
   const dh = (await import('/jsapi/dh-core.js')).default;

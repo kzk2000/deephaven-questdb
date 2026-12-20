@@ -36,26 +36,3 @@ def conf(base):
     if not t or "token=" in base or "username=" in base:
         return base
     return base + ("" if base.endswith(";") else ";") + f"token={t};"
-
-
-def headers():
-    """HTTP headers for QuestDB's REST API (/exec)."""
-    t = token()
-    return {"Authorization": f"Bearer {t}"} if t else {}
-
-
-def symbol_filter(values, column="symbol"):
-    """`WHERE` clause for push subscriptions: only rows whose SYMBOL column is one of `values`
-    (QuestDB filters before sending). None/empty -> "" (all rows).
-
-    Python subscribers build the statement text
-    here; the Java path (qdb_live) passes the symbols to the plugin's `QuestDb.symbolFilter`,
-    which builds the same clause in Java because the plugin writes the statement itself and
-    re-issues it on every resubscribe. Keep the two in step when the clause changes."""
-    if not values:
-        return ""
-    if isinstance(values, str):
-        values = [values]
-    col = '"' + column.replace('"', '""') + '"'
-    vals = ",".join("'" + str(v).replace("'", "''") + "'" for v in values)
-    return f" WHERE {col} IN ({vals})"

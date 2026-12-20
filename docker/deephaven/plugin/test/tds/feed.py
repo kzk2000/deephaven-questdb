@@ -1,6 +1,6 @@
 """QWP feed into test_tds_* tables: several writer threads, each with its own sender
 (a flush when the oldest buffered row is FLUSH_MS old, default 50 ms, a typical client flush interval; the SDK checks its own interval only on the next append, so it is flushed here on time), client-stamped trades (receipt time) or
-server-stamped books (receipt_timestamp client side), at a total of RATE rows/s.
+books with a write-time `timestamp` (receipt_timestamp client side), at a total of RATE rows/s.
 
   python feed.py <seconds> <rate/s> [host:port] [trades|books]
 

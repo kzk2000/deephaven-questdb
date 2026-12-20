@@ -38,9 +38,12 @@ Deephaven --Barrage--> browser
 
 ## Data model
 
-Created by the ingest at every start (`docker/ingest/src/schema/`). Every table is WAL with a nanosecond designated
-`timestamp`. An existing table can differ from these creation defaults: check `SHOW CREATE TABLE` and
-`table_partitions()` before changing retention or schema.
+Created by the ingest at every start (`docker/ingest/src/schema/`); this section is the one home of the schema and
+timestamp tables. Every table is WAL. The designated `timestamp` is TIMESTAMP_NS (nanoseconds), except `ingest_stats`,
+which is a plain TIMESTAMP (microseconds, the time the row was written): Deephaven rejects microsecond tables, so
+read it with static or polled reads (`qdb.to_table()`, `qdb_feed`), not with `push_table` / `tds_table`. An existing
+table can differ from these creation defaults: check `SHOW CREATE TABLE` and `table_partitions()` before changing
+retention or schema. A fresh init is checked against the frozen `docker/ingest/tests/golden/schema.json`.
 
 | Object | Contents | Partition | TTL | DEDUP keys |
 |---|---|---|---|---|
@@ -48,11 +51,11 @@ Created by the ingest at every start (`docker/ingest/src/schema/`). Every table 
 | `orderbooks` | Book snapshots, `bids` / `asks` as `DOUBLE[][]` ([orderbooks.md](orderbooks.md)) | 5 MINUTES | 1 HOUR | `timestamp, exchange, symbol, receipt_timestamp` |
 | `bbo` | Top of book: Coinbase and Kraken spot, Hyperliquid perps | HOUR | 1 DAY (`QUESTDB_BBO_TTL`) | as `orderbooks` |
 | `perps_liquidity` | Spread, depth, slippage and book reach per instrument, ~1 row/s | HOUR | 3 DAYS | as `orderbooks` |
-| `ingest_stats` | Counters and lag per worker and channel, every 10 s | DAY | 30 DAYS | none |
+| `ingest_stats` | Counters, state and lag per source (`worker` column) and channel, every 10 s | DAY | 30 DAYS | none |
 | `orderbooks_1s` | Materialized view: 1 s book snapshots, written per closed 5 s period (~6 s behind) | HOUR | 3 DAYS | |
 | `perps_trades_10s` | Materialized view: price / volume / flow per closed 10 s bucket (+ 2 s delay) | HOUR | 2 DAYS | |
 | `perps_liquidity_1m` | Materialized view: liquidity aggregates, refreshed every 5 s | HOUR | 3 DAYS | |
-| `ingest_health` | SQL view: newest `ingest_stats` row per worker and channel | | | |
+| `ingest_health` | SQL view: newest `ingest_stats` row per source and channel | | | |
 
 **Which timestamp for what** (the same on `trades`, `orderbooks`, `bbo`, `perps_liquidity`):
 
@@ -64,7 +67,7 @@ Created by the ingest at every start (`docker/ingest/src/schema/`). Every table 
 
 Details, joins and the delivery guarantees: [ingest README](../docker/ingest/README.md#timestamps).
 
-The period views write closed buckets only: a reader that needs the open bucket takes it from the base table. The ingest
+The materialized views write closed buckets only: a reader that needs the open bucket takes it from the base table. The ingest
 ALTERs a live table only when its state differs, because every ALTER ends the push subscriptions on that table.
 Partition size is fixed at CREATE (`QUESTDB_PARTITIONS`, e.g. `bbo=15 MINUTES`); only `orderbooks` uses minute
 partitions, so its 1 hour TTL keeps about 1 h 05 and drops 5 minutes at a time
@@ -125,7 +128,8 @@ stages (`TO REMOTE`, `DROP REMOTE`) need the cold tier, `make cold-up`. Guides:
 ## What is and is not verified
 
 CI ([operations.md](operations.md#ci)) builds every image, runs the Python and Rust unit suites, the plugin checks and
-the ingest's table creation against a real QuestDB; the ingest's kill / restart scenarios
+the ingest's table creation against a real QuestDB (compared with the frozen
+`docker/ingest/tests/golden/schema.json`); the ingest's kill / restart scenarios
 (`docker/ingest/tests/integration.py`) run in the disposable stack. The disposable end-to-end stack
 ([docker/e2e](../docker/e2e/README.md)) covers live ingest, notebooks, exactness of the Deephaven tables, kills and
 restarts, backup and restore; it is run by hand before a release. The tenant stack (SSO, access matrix), the cold

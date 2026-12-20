@@ -7,7 +7,7 @@ cd "$(dirname "$0")/../.." || exit 1
 E2E_DIR=${E2E_DIR:?E2E_DIR}; export E2E_DIR
 bash docker/e2e/run.sh down 2>&1 | tail -3
 mkdir -p "$E2E_DIR/data"   # else docker creates it as root and `prepare` cannot copy the notebooks
-docker run --rm -v "$E2E_DIR/data":/d alpine:latest rm -rf /d/questdb /d/deephaven
+docker run --rm -v "$E2E_DIR/data":/d alpine:3 rm -rf /d/questdb /d/deephaven
 bash docker/e2e/run.sh prepare
 if [ -n "${NOTEBOOKS_FROM:-}" ]; then rm -rf "$E2E_DIR/data/deephaven"; cp -R "$NOTEBOOKS_FROM/data/deephaven" "$E2E_DIR/data/deephaven"; fi
 bash docker/e2e/run.sh up 2>&1 | tail -3

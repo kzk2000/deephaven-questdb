@@ -167,7 +167,7 @@ def test_write_amp_only_watched_tables():
         )
 
     assert hc.evaluate(amp("ingest_stats"), cfg(), AGES) == []
-    for name in ("trades", "perps_liquidity"):  # stamped by the shared writer: append-only
+    for name in ("trades", "perps_liquidity"):  # stamped by the writer: append-only
         assert any("write amp" in x for x in hc.evaluate(amp(name), cfg(), AGES)), name
 
 

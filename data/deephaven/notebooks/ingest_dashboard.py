@@ -1,16 +1,16 @@
-"""Ingest health: one row per worker and channel, live (pushed from QuestDB's ingest_stats).
+"""Ingest health: one row per `worker` and channel, live (pushed from QuestDB's ingest_stats).
 
-Workers: `ingest` is the writer (channel `writer`: the one QWP sender, its rejections / discarded / resent
-counters); every other worker is an exchange in lower case (`coinbase`, `okx`, ...) with one row per channel
+Column `worker`: `ingest` is the writer (channel `writer`: the one QWP sender, its rejections / discarded / resent
+counters); every other value is an exchange in lower case (`coinbase`, `okx`, ...) with one row per channel
 it runs: trades, bbo, books, liquidity. Nothing here names an exchange: a new one appears by itself.
 
     exec(open('/data/storage/notebooks/ingest_dashboard.py').read())
 
 Tables
-  ingest_health   newest numbers per worker/channel; `status` is the feed's state when it is not live,
-                  else it flags workers that fall behind
+  ingest_health   newest numbers per `worker`/channel; `status` is the feed's state when it is not live,
+                  else it flags sources that fall behind
   ingest_rates    total messages and rows per second per channel (10 s buckets)
-  ingest_lag      worst event-loop lag and receipt delay per worker (10 s buckets)
+  ingest_lag      worst event-loop lag and receipt delay per `worker` (10 s buckets)
   ingest_configured  what config/feeds.yaml asks for: exchange, table, symbols, freshness limit
 Figures
   ingest_rates_fig, ingest_lag_fig
@@ -58,7 +58,7 @@ ingest_health = (
             f"(delay_p99_ms > {DELAY_WARN_MS} ? `SLOW FEED` : (rejections > 0 ? `REJECTIONS` : `ok`))",
         ]
     )
-    # a view column is evaluated when read, so age_s keeps growing for a worker that stopped
+    # a view column is evaluated when read, so age_s keeps growing for a source that stopped
     # writing (an `update` column would be fixed when the row arrived and never age)
     .update_view("age_s = (epochMillis(now()) - epochMillis(timestamp)) / 1000.0")
     .view(
@@ -110,6 +110,6 @@ ingest_lag_fig = (
     .plot_xy(
         series_name="loop lag p99 (ms)", t=ingest_lag, x="t", y="loop_lag_p99_ms", by=["worker"]
     )
-    .chart_title(title="Event-loop lag p99 per worker (ms): above 50 = saturated")
+    .chart_title(title="Event-loop lag p99 per source (ms): above 50 = saturated")
     .show()
 )

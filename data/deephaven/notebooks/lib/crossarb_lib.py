@@ -189,12 +189,6 @@ def venue_order(labels, cfg=None) -> list:
     return sorted(labels, key=lambda v: (order.get(v, len(order)), v))
 
 
-def venue_label(exchange: str, cfg=None) -> str:
-    """Display name of an `exchange` column value (unknown venues: Title Case)."""
-    cfg = cfg if cfg is not None else feeds_config.load()
-    return cfg.label(exchange)
-
-
 def preset_fees(preset: str, labels, cfg=None) -> dict:
     """Fee (bps) per venue label for a preset; every label present."""
     if preset == ZERO_PRESET:
@@ -337,10 +331,6 @@ class Episode:
     @property
     def status(self) -> str:
         return "OPEN" if self.end_ns is None else "CLOSED"
-
-    @property
-    def duration_s(self) -> float:
-        return ((self.end_ns if self.end_ns is not None else self.last_ns) - self.start_ns) / 1e9
 
 
 KEEP_EPISODES = 5_000  # closed episodes kept (the smaller of this and KEEP_HOURS applies)
