@@ -148,56 +148,34 @@ def _ca_quote_view(push, bid, bid_sz, ask, ask_sz):
 with _ca_persist.open():
     # blink tables: only rows of the current cycle are held; the aggregation below keeps one row
     # per key. Each is subscribed once for the life of the server (a re-run reuses it).
-    # orderbooks also holds every spot book and the other perps: QuestDB sends only the compared
-    # perp symbols. A subscription made without that filter is closed and replaced.
-    # a subscription that stopped for good (its table's schema changed) is replaced by a re-run,
-    # together with the merged quote tables built on it
-    for _ca_k, _ca_t in (("books_q", "orderbooks"), ("bbo_q", "bbo")):
-        if _ca_k in _ca_registry and not qdb_live.push_live(_ca_t):
-            del _ca_registry[_ca_k]
+    # Both tables also hold spot and other perps: QuestDB sends only the compared perp symbols.
+    for _ca_table, _ca_key, _ca_syms_key, _ca_syms, _ca_quote in (
+        (
+            "orderbooks",
+            "books_q",
+            "book_syms",
+            ca_lib.book_symbols(),
+            [ca_lib.best_level_expr(side, i) for side in ("bids", "asks") for i in (0, 1)],
+        ),
+        ("bbo", "bbo_q", "bbo_syms", ca_lib.bbo_symbols(), ["bid", "bid_size", "ask", "ask_size"]),
+    ):
+        # a subscription that stopped for good (its table's schema changed) is replaced by a re-run,
+        # together with the merged quote tables built on it
+        if _ca_key in _ca_registry and not qdb_live.push_live(_ca_table):
+            del _ca_registry[_ca_key]
             _ca_registry.pop("latest_base", None)
             _ca_registry.pop("latest_ext", None)
-    _ca_book_syms = ca_lib.book_symbols()
-    if _ca_registry.get("book_syms") != _ca_book_syms:
-        if "books_q" in _ca_registry:
-            qdb_live.push_close(
-                "orderbooks", symbols=_ca_registry.get("book_syms")
-            )  # the old filter: only ours
-            del _ca_registry["books_q"]
-        _ca_registry["book_syms"] = _ca_book_syms
-    if "books_q" not in _ca_registry:
-        # a new subscription: one made before receipt_timestamp existed lacks that column
-        _ca_push = qdb_live.push_table(
-            "orderbooks", snapshot=CA_SNAPSHOT, capacity=0, symbols=_ca_book_syms
-        )
-        _ca_registry["books_q"] = (
-            _ca_push,
-            _ca_quote_view(
-                _ca_push,
-                ca_lib.best_level_expr("bids", 0),
-                ca_lib.best_level_expr("bids", 1),
-                ca_lib.best_level_expr("asks", 0),
-                ca_lib.best_level_expr("asks", 1),
-            ),
-        )
-    # bbo also holds spot top of book (Coinbase / Kraken BTC-USD ...): QuestDB sends only the
-    # compared perp symbols. A subscription made without that filter is closed and replaced.
-    _ca_bbo_syms = ca_lib.bbo_symbols()
-    if _ca_registry.get("bbo_syms") != _ca_bbo_syms:
-        if "bbo_q" in _ca_registry:
-            qdb_live.push_close(
-                "bbo", symbols=_ca_registry.get("bbo_syms")
-            )  # the old filter: only ours
-            del _ca_registry["bbo_q"]
-        _ca_registry["bbo_syms"] = _ca_bbo_syms
-    if "bbo_q" not in _ca_registry:
-        _ca_bbo_push = qdb_live.push_table(
-            "bbo", snapshot=CA_SNAPSHOT, capacity=0, symbols=_ca_bbo_syms
-        )
-        _ca_registry["bbo_q"] = (
-            _ca_bbo_push,
-            _ca_quote_view(_ca_bbo_push, "bid", "bid_size", "ask", "ask_size"),
-        )
+        # one made with another filter is closed (only ours: by its symbols) and replaced
+        if _ca_registry.get(_ca_syms_key) != _ca_syms:
+            if _ca_key in _ca_registry:
+                qdb_live.push_close(_ca_table, symbols=_ca_registry.get(_ca_syms_key))
+                del _ca_registry[_ca_key]
+            _ca_registry[_ca_syms_key] = _ca_syms
+        if _ca_key not in _ca_registry:
+            _ca_blink = qdb_live.push_table(
+                _ca_table, snapshot=CA_SNAPSHOT, capacity=0, symbols=_ca_syms
+            )
+            _ca_registry[_ca_key] = (_ca_blink, _ca_quote_view(_ca_blink, *_ca_quote))
 ca_push, ca_books_q = _ca_registry["books_q"]
 ca_bbo_push, ca_bbo_q = _ca_registry["bbo_q"]
 
