@@ -68,7 +68,7 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
     private final PushStream stream;
     private volatile boolean closed;
     /** append-only tables fail instead of skipping rows when a resume is over the server's queue limit */
-    private volatile boolean failOnGap;
+    private final boolean failOnGap;
     private int[] colMap;   // our column index -> batch column index; null = identical layout
     private volatile boolean verifyShape = true; // check the next batch's shape (first batch of each connection)
 
@@ -95,7 +95,8 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
     private final ArrivalLatency arrival = new ArrivalLatency();
 
     private QuestDbSubscription(String host, int port, String table, String initialQuery, String where,
-            boolean progress, long overlapMicros, long minRefreshNanos, UpdateGraph updateGraph) {
+            boolean progress, boolean failOnGap, long overlapMicros, long minRefreshNanos, UpdateGraph updateGraph) {
+        this.failOnGap = failOnGap;
         this.where = where;
         this.progress = progress;
         this.table = table;
@@ -210,13 +211,19 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
     /** @param progress ask for PROGRESS markers (falls back to none when the plugin does not know them) */
     public static QuestDbSubscription start(String host, int port, String table, String snapshot,
             long minRefreshMillis, String where, boolean progress) throws InterruptedException {
+        return start(host, port, table, snapshot, minRefreshMillis, where, progress, false);
+    }
+
+    /** @param failOnGap an append-only table: a gap in its rows fails it instead of being skipped */
+    static QuestDbSubscription start(String host, int port, String table, String snapshot,
+            long minRefreshMillis, String where, boolean progress, boolean failOnGap) throws InterruptedException {
         String w = where == null || where.isBlank() ? "" : " WHERE " + where.trim();
         String q = "SUBSCRIBE " + table;
         if (snapshot != null && !snapshot.isEmpty()) {
             q += snapshot.regionMatches(true, 0, "SINCE", 0, 5) ? " " + snapshot : " SNAPSHOT " + snapshot;
         }
         q += w + (progress ? ProgressMarkers.clause(0) : "");
-        QuestDbSubscription s = new QuestDbSubscription(host, port, table, q, w, progress, 5_000_000L,
+        QuestDbSubscription s = new QuestDbSubscription(host, port, table, q, w, progress, failOnGap, 5_000_000L,
                 TimeUnit.MILLISECONDS.toNanos(minRefreshMillis), ExecutionContext.getContext().getUpdateGraph());
         try {
             s.stream.start();
@@ -225,19 +232,13 @@ public final class QuestDbSubscription implements StreamPublisher, AutoCloseable
             if (progress && (m.contains("usage:") || m.contains("only accepts"))) {
                 log.warn().append("questdb pub/sub plugin has no PROGRESS marker; subscribing to ").append(table)
                         .append(" without").endl();
-                return start(host, port, table, snapshot, minRefreshMillis, where, false);
+                return start(host, port, table, snapshot, minRefreshMillis, where, false, failOnGap);
             }
             throw e;
         }
         s.adapter = new StreamToBlinkTableAdapter(s.definition, s, s.updateGraph, "questdb-" + table,
                 Map.of(), true);
         return s;
-    }
-
-    /** this subscription feeds an append-only table: a gap in its rows fails it instead of being skipped */
-    public QuestDbSubscription failOnGap() {
-        failOnGap = true;
-        return this;
     }
 
     public Table table() {

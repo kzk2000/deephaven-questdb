@@ -120,17 +120,12 @@ impl Reporter {
         self.last = Some(now);
         let snap = self.metrics.snapshot();
         let mut out = Vec::new();
-        // delay and lag samples of an exchange come from every distinct connection of it (Binance has trades on one
-        // and books on another), each read and emptied once
+        // delay and lag samples of an exchange come from every connection of it (Binance has trades on one and
+        // books on another); one that carries several feeds gives its samples to the first, taking them empties it
         let mut by_exchange: HashMap<&str, (Vec<f64>, Vec<f64>)> = HashMap::new();
-        let mut taken: Vec<*const ConnStats> = Vec::new();
         for feed in &self.feeds {
             let entry = by_exchange.entry(feed.exchange.as_str()).or_default();
             for c in &feed.connections {
-                if taken.contains(&Arc::as_ptr(c)) {
-                    continue;
-                }
-                taken.push(Arc::as_ptr(c));
                 if let Ok(mut r) = c.delay_ms.lock() {
                     entry.0.extend(r.take_values());
                 }

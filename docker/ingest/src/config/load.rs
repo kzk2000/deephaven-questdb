@@ -434,6 +434,14 @@ fn nonneg(c: &Checker<'_>, key: &str, v: i64, errs: &mut Vec<String>) -> Option<
     r
 }
 
+fn positive(c: &Checker<'_>, key: &str, v: i64, errs: &mut Vec<String>) -> Option<u32> {
+    let r = u32::try_from(v).ok().filter(|v| *v >= 1);
+    if r.is_none() {
+        c.err(errs, key, &format!("must be >= 1, got {v}"));
+    }
+    r
+}
+
 // ---- exchange files -----------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq)]
@@ -888,14 +896,9 @@ fn feeds_file(
     let mut dc = c.sub("defaults", false, errors);
     let mut d = Defaults::default();
     let mut bd = dc.sub("books", false, errors);
-    d.depth = match bd.integer("depth", false, errors) {
-        Some(v) if v >= 1 => u32::try_from(v).ok(),
-        Some(v) => {
-            bd.err(errors, "depth", &format!("must be >= 1, got {v}"));
-            None
-        }
-        None => None,
-    };
+    d.depth = bd
+        .integer("depth", false, errors)
+        .and_then(|v| positive(&bd, "depth", v, errors));
     d.interval_ms = bd
         .integer("interval_ms", false, errors)
         .and_then(|v| nonneg(&bd, "interval_ms", v, errors));
@@ -1061,14 +1064,9 @@ fn venue(
     }
     if let Some(m) = books_raw {
         let mut b = Checker::new(m, file, format!("venues[{n}].books."));
-        let depth = match b.integer("depth", false, errs) {
-            Some(v) if v >= 1 => u32::try_from(v).ok(),
-            Some(v) => {
-                b.err(errs, "depth", &format!("must be >= 1, got {v}"));
-                None
-            }
-            None => None,
-        };
+        let depth = b
+            .integer("depth", false, errs)
+            .and_then(|v| positive(&b, "depth", v, errs));
         let interval = b
             .integer("interval_ms", false, errs)
             .and_then(|v| nonneg(&b, "interval_ms", v, errs));

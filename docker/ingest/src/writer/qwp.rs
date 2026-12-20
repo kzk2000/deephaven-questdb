@@ -14,6 +14,7 @@ use super::config::Config;
 use super::reserve::{Reserve, ReserveFile, is_full};
 use super::wire::{Connector, Stamped, Wire, WireError, WireStatus};
 use crate::instrument::Instrument;
+use crate::sql::{Sql, SqlClient, SqlConfig, SqlError};
 use questdb::ErrorCode;
 use questdb::ingress::{Buffer, QwpWsErrorPolicy, Sender};
 use std::time::{Duration, Instant};
@@ -149,11 +150,9 @@ impl Wire for QwpWire {
 /// Opens QWP connections for a [`Config`].
 pub struct QwpConnector {
     conf: String,
-    addr: String,
-    token: Option<String>,
     sf_dir: std::path::PathBuf,
     reserve: Reserve<ReserveFile>,
-    http: ureq::Agent,
+    sql: SqlClient,
 }
 
 /// How long the question "does QuestDB answer" waits: it runs on the writer thread.
@@ -163,13 +162,11 @@ impl QwpConnector {
     pub fn new(config: &Config) -> Self {
         Self {
             conf: config.qwp_conf(),
-            addr: config.addr.clone(),
-            token: config.token.clone(),
-            http: ureq::Agent::config_builder()
-                .timeout_global(Some(ANSWER_TIMEOUT))
-                .http_status_as_error(false)
-                .build()
-                .into(),
+            sql: SqlClient::new(&SqlConfig {
+                addr: config.addr.clone(),
+                token: config.token.clone(),
+                timeout: ANSWER_TIMEOUT,
+            }),
             sf_dir: config.sf_dir.clone(),
             reserve: Reserve::new(ReserveFile::new(&config.sf_dir)),
         }
@@ -185,26 +182,18 @@ impl Connector for QwpConnector {
             let sender = Sender::from_conf(&self.conf).map_err(|e| classify(&e))?;
             Ok(Box::new(QwpWire::new(sender)))
         };
-        let (http, addr, token) = (&self.http, &self.addr, &self.token);
-        self.reserve
-            .connect(open, is_full, || answers(http, addr, token.as_deref()))
+        self.reserve.connect(open, is_full, || answers(&self.sql))
     }
 
     fn responds(&mut self) -> bool {
-        answers(&self.http, &self.addr, self.token.as_deref())
+        answers(&self.sql)
     }
 }
 
-/// Whether QuestDB answers `SELECT 1` over HTTP within [`ANSWER_TIMEOUT`]; any status counts as an answer. A QuestDB
-/// that is paused (`docker pause`, a long stall) still accepts TCP connections, so a connect proves nothing.
-fn answers(http: &ureq::Agent, addr: &str, token: Option<&str>) -> bool {
-    let mut request = http
-        .get(format!("http://{addr}/exec"))
-        .query("query", "SELECT 1");
-    if let Some(token) = token {
-        request = request.header("Authorization", format!("Bearer {token}"));
-    }
-    request.call().is_ok()
+/// Whether QuestDB answers `SELECT 1` within [`ANSWER_TIMEOUT`]; an error it reports is an answer too. A QuestDB that is
+/// paused (`docker pause`, a long stall) still accepts TCP connections, so a connect proves nothing.
+fn answers(sql: &SqlClient) -> bool {
+    !matches!(sql.exec("SELECT 1"), Err(SqlError::Transport(_)))
 }
 
 #[cfg(test)]

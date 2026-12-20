@@ -142,10 +142,13 @@ impl Core {
     pub fn sent(&mut self) {
         if self.outbox.is_empty() {
             self.outbox_free_since = self.now();
-            if let Some(due) = self.snapshot_due() {
-                self.wake = Some(self.wake.map_or(due, |w| w.min(due)));
-            }
+            self.wake_for_snapshots();
         }
+    }
+
+    /// Something is due at `due`: wake up then at the latest.
+    fn wake_by(&mut self, due: Nanos) {
+        self.wake = Some(self.wake.map_or(due, |w| w.min(due)));
     }
 
     /// Whether this book asked the venue for a snapshot that has not come, and is not already scheduled again or
@@ -157,18 +160,22 @@ impl Core {
             .then_some(since)
     }
 
-    /// When the first watched book runs out of time; `None` while the outbox still holds subscribes.
-    fn snapshot_due(&self) -> Option<Nanos> {
-        if !self.outbox.is_empty() {
-            return None;
-        }
+    /// When this book, if watched, runs out of time (counted from when the outbox was empty).
+    fn deadline(&self, slot: &Slot) -> Option<Nanos> {
         let limit = i64::try_from(self.snapshot_timeout.as_nanos()).unwrap_or(i64::MAX);
-        self.slots
-            .iter()
-            .flatten()
-            .filter_map(|s| self.watching(s))
-            .map(|since| since.max(self.outbox_free_since).saturating_add(limit))
-            .min()
+        let since = self.watching(slot)?.max(self.outbox_free_since);
+        Some(since.saturating_add(limit))
+    }
+
+    /// Wake up when the first watched book runs out of time; not while the outbox still holds subscribes.
+    fn wake_for_snapshots(&mut self) {
+        if !self.outbox.is_empty() {
+            return;
+        }
+        let first = self.slots.iter().flatten();
+        if let Some(due) = first.filter_map(|s| self.deadline(s)).min() {
+            self.wake_by(due);
+        }
     }
 
     /// Time until something is due, if anything.
@@ -223,37 +230,28 @@ impl Core {
     /// A book whose snapshot did not come in time is handled like an invalid one: counted in `book_errors`, asked
     /// for again after the backoff. Not while a subscribe waits in the outbox, nor for a refused symbol.
     fn ask_again_for_silent_books(&mut self) {
-        let now = self.now();
-        if let Some(due) = self.snapshot_due() {
-            if due <= now {
-                let late: Vec<usize> = self
-                    .slots
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, s)| {
-                        let slot = s.as_ref()?;
-                        let since = self.watching(slot)?;
-                        let limit = i64::try_from(self.snapshot_timeout.as_nanos()).ok()?;
-                        (since.max(self.outbox_free_since).saturating_add(limit) <= now)
-                            .then_some(i)
-                    })
-                    .collect();
-                for i in late {
+        if self.outbox.is_empty() {
+            let now = self.now();
+            let late: Vec<usize> = (0..self.slots.len())
+                .filter(|i| {
+                    let slot = self.slots[*i].as_ref();
+                    slot.and_then(|s| self.deadline(s))
+                        .is_some_and(|due| due <= now)
+                })
+                .collect();
+            for i in late {
+                if let Some(slot) = &self.slots[i] {
                     log::warn!(
                         "{} instrument #{}: no book snapshot for {:?}",
                         self.stats.exchange,
-                        self.stats.symbols[self.slots[i].as_ref().map_or(0, |s| s.local)]
-                            .0
-                            .index(),
+                        self.stats.symbols[slot.local].0.index(),
                         self.snapshot_timeout
                     );
-                    self.schedule(i);
                 }
-            }
-            if let Some(due) = self.snapshot_due() {
-                self.wake = Some(self.wake.map_or(due, |w| w.min(due)));
+                self.schedule(i);
             }
         }
+        self.wake_for_snapshots();
     }
 
     fn flush(&mut self) {
@@ -282,7 +280,7 @@ impl Core {
         slot.resub_due = Some(due);
         slot.waiting_since = None;
         let local = slot.local;
-        self.wake = Some(self.wake.map_or(due, |w| w.min(due)));
+        self.wake_by(due);
         self.stats.book_errors.fetch_add(1, Relaxed);
         log::warn!(
             "{} instrument #{}: book invalid, resubscribe in {delay:?}",
@@ -331,7 +329,7 @@ impl Core {
                 slot.attempt = 0;
             }
             if let Some(due) = slot.pipe.next_due(receipt) {
-                self.wake = Some(self.wake.map_or(due, |w| w.min(due)));
+                self.wake_by(due);
             }
         }
         self.flush();
