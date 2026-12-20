@@ -78,10 +78,12 @@ pub(super) fn full_refresh_sql(view: &str) -> String {
     format!("REFRESH MATERIALIZED VIEW {view} FULL")
 }
 
-/// The query for the status of one view (`valid` or `invalid`).
-fn status_sql(view: &str) -> String {
-    format!("SELECT view_status FROM materialized_views() WHERE view_name = '{view}'")
-}
+/// The views that are invalid; also what `ensure` asks at start.
+pub(super) const INVALID_VIEWS_SQL: &str =
+    "SELECT view_name FROM materialized_views() WHERE view_status = 'invalid'";
+
+/// How often the views are checked for being invalid.
+const CHECK_EVERY: i64 = 10 * NS;
 
 /// The least time between two repairs of the same view.
 const REPAIR_EVERY: i64 = 5 * 60 * NS;
@@ -89,6 +91,7 @@ const REPAIR_EVERY: i64 = 5 * 60 * NS;
 /// The due times of all views.
 pub struct Schedule {
     due: [(ViewRefresh, i64); VIEW_REFRESHES.len()],
+    next_check: i64,
     /// When each view was last repaired (a full refresh).
     repaired: [Option<i64>; VIEW_REFRESHES.len()],
 }
@@ -98,59 +101,49 @@ impl Schedule {
     pub fn new(now: i64) -> Self {
         Self {
             due: VIEW_REFRESHES.map(|r| (r, now)),
+            next_check: now,
             repaired: [None; VIEW_REFRESHES.len()],
         }
     }
 
-    /// A view whose incremental refresh failed may have become invalid (its base table was truncated, say): the
-    /// incremental refresh then fails for ever. Ask for its status and, when invalid, rebuild it in full, at most
-    /// once every few minutes. Only the view is touched. True when the view is valid again.
-    fn repair(&mut self, sql: &dyn Sql, index: usize, now: i64) -> bool {
-        if self.repaired[index].is_some_and(|at| now.saturating_sub(at) < REPAIR_EVERY) {
-            return false;
+    /// Rebuild invalid views in full. A view becomes invalid when its base table is truncated, for example; QuestDB
+    /// then still answers OK to an incremental refresh but does nothing, so the status has to be asked for. Only the
+    /// view is touched, at most once every few minutes (the statement returns before the rebuild is done).
+    fn repair(&mut self, sql: &dyn Sql, now: i64) -> Result<(), SqlError> {
+        if now < self.next_check {
+            return Ok(());
         }
-        let name = self.due[index].0.view.name();
-        let invalid = sql
-            .query(&status_sql(name))
-            .ok()
-            .and_then(|rows| rows.scalar().and_then(|v| v.as_str().map(str::to_owned)))
-            .is_some_and(|status| status.eq_ignore_ascii_case("invalid"));
-        if !invalid {
-            return false;
-        }
-        self.repaired[index] = Some(now);
-        log::warn!("materialized view {name} is invalid; rebuilding it in full");
-        match sql.run(&full_refresh_sql(name)) {
-            Ok(()) => {
-                log::info!("materialized view {name} rebuilt");
-                true
+        self.next_check = now + CHECK_EVERY;
+        let invalid = sql.query(INVALID_VIEWS_SQL)?;
+        for (index, (refresh, _)) in self.due.iter().enumerate() {
+            let name = refresh.view.name();
+            if !invalid.iter().any(|row| row[0].as_str() == Some(name))
+                || self.repaired[index].is_some_and(|at| now.saturating_sub(at) < REPAIR_EVERY)
+            {
+                continue;
             }
-            Err(e) => {
-                log::warn!("materialized view {name} could not be rebuilt: {e}");
-                false
-            }
+            self.repaired[index] = Some(now);
+            log::warn!("materialized view {name} is invalid; rebuilding it in full");
+            sql.run(&full_refresh_sql(name))?;
         }
+        Ok(())
     }
 
     /// Refresh the views that are due. A failed one is tried again at its next time (a refresh covers everything
     /// since the last one, so nothing is lost); the first error is returned after all were tried. `Ok(n)` is the
     /// number of views refreshed: 0 means none was due, which says nothing about whether QuestDB is reachable.
     pub fn run_due(&mut self, sql: &dyn Sql, now: i64) -> Result<usize, SqlError> {
-        let mut result = Ok(());
+        let mut result = self.repair(sql, now);
         let mut refreshed = 0;
-        for index in 0..self.due.len() {
-            let (refresh, due) = &mut self.due[index];
+        for (refresh, due) in &mut self.due {
             if now < *due {
                 continue;
             }
             *due = refresh.next_after(now);
-            let mut done = sql.run(&format!(
+            let done = sql.run(&format!(
                 "REFRESH MATERIALIZED VIEW {} INCREMENTAL",
                 refresh.view.name()
             ));
-            if done.is_err() && self.repair(sql, index, now) {
-                done = Ok(());
-            }
             if done.is_ok() {
                 refreshed += 1;
             }
@@ -171,7 +164,8 @@ mod tests {
     struct Fake {
         seen: RefCell<Vec<String>>,
         fail: bool,
-        /// The view whose incremental refresh fails and whose status says `invalid`, until a full refresh ran.
+        /// The view that is invalid until a full refresh ran. Like QuestDB 10.3.0, an incremental refresh of it
+        /// answers OK and does nothing.
         invalid: RefCell<Option<&'static str>>,
     }
 
@@ -181,22 +175,13 @@ mod tests {
             if self.fail {
                 return Err(SqlError::Transport("down".into()));
             }
-            let bad = *self.invalid.borrow();
-            if let Some(view) = bad {
-                if sql.starts_with("SELECT view_status") {
-                    let status = if sql.contains(view) {
-                        "invalid"
-                    } else {
-                        "valid"
-                    };
-                    return Ok(Answer::Rows(crate::sql::Rows(vec![vec![status.into()]])));
-                }
-                if sql.ends_with(&format!("{view} INCREMENTAL")) {
-                    return Err(SqlError::Server("view is invalid".into()));
-                }
-                if sql.ends_with(&format!("{view} FULL")) {
-                    *self.invalid.borrow_mut() = None;
-                }
+            if sql == INVALID_VIEWS_SQL {
+                let invalid = *self.invalid.borrow();
+                let rows = invalid.iter().map(|v| vec![(*v).into()]).collect();
+                return Ok(Answer::Rows(crate::sql::Rows(rows)));
+            }
+            if sql.ends_with(" FULL") {
+                *self.invalid.borrow_mut() = None;
             }
             Ok(Answer::Ok)
         }
@@ -263,32 +248,38 @@ mod tests {
         let sql = fake(false);
         *sql.invalid.borrow_mut() = Some("orderbooks_1s");
         let mut s = Schedule::new(100 * NS);
-        // all three due: the invalid one fails incrementally, is repaired, the others refresh as usual
+        let full = "REFRESH MATERIALIZED VIEW orderbooks_1s FULL".to_string();
         assert_eq!(s.run_due(&sql, 100 * NS).unwrap(), 3);
-        let seen = sql.seen.borrow().clone();
-        assert!(seen.contains(&"REFRESH MATERIALIZED VIEW orderbooks_1s FULL".to_string()));
+        let seen = sql.seen.take();
+        assert!(seen.contains(&full));
         assert!(
             seen.iter()
                 .all(|q| !q.starts_with("DROP") && !q.starts_with("ALTER")),
             "{seen:?}"
         );
-        // invalid again right away: not repaired again within five minutes, the error is reported
-        sql.seen.borrow_mut().clear();
+        // invalid again right away: seen at the next check, but not rebuilt again within five minutes
         *sql.invalid.borrow_mut() = Some("orderbooks_1s");
-        assert!(s.run_due(&sql, 101 * NS).is_err());
-        assert!(
-            !sql.seen.borrow().iter().any(|q| q.ends_with("FULL")),
-            "{:?}",
-            sql.seen.borrow()
-        );
+        assert!(s.run_due(&sql, 111 * NS).is_ok());
+        let seen = sql.seen.take();
+        assert!(seen.iter().any(|q| q == INVALID_VIEWS_SQL));
+        assert!(!seen.contains(&full));
         // after five minutes it is
-        sql.seen.borrow_mut().clear();
         assert!(s.run_due(&sql, 405 * NS).is_ok());
-        assert!(
-            sql.seen
-                .borrow()
-                .iter()
-                .any(|q| q.ends_with("orderbooks_1s FULL"))
+        assert!(sql.seen.take().contains(&full));
+    }
+
+    #[test]
+    fn the_status_of_the_views_is_not_asked_for_on_every_call() {
+        let sql = fake(false);
+        let mut s = Schedule::new(100 * NS);
+        for tenth in 0..200 {
+            s.run_due(&sql, 100 * NS + tenth * NS / 10).unwrap();
+        }
+        let asked = sql.seen.take();
+        assert_eq!(
+            asked.iter().filter(|q| *q == INVALID_VIEWS_SQL).count(),
+            2,
+            "every ten seconds"
         );
     }
 }
