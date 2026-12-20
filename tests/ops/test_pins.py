@@ -1,41 +1,36 @@
 """
-Guards against dependency-pin drift between constraints.txt, pyproject.toml and the Dockerfiles.
-No server needed.
+Guards against dependency-pin drift: the Python packages that the Makefile, CI, the e2e scripts and scripts/ install
+by `name==version` must carry one version each, and the Deephaven image must use its constraints file and a pinned
+base. No server needed.
 """
 
 import re
-import tomllib
+from collections import defaultdict
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+PINNED = ("questdb", "pyarrow", "PyYAML", "pydeephaven", "numpy", "pytest")
 
 
-def _pins(path: Path) -> dict:
-    """name -> version for the `name==version` lines of a constraints file."""
-    out = {}
-    for line in path.read_text().splitlines():
-        m = re.match(r"^([A-Za-z0-9_.\-]+)==([^\s#]+)", line.strip())
-        if m:
-            out[m.group(1).lower().replace("_", "-")] = m.group(2)
-    return out
+def _files():
+    yield ROOT / "Makefile"
+    yield from (ROOT / ".github/workflows").glob("*.yml")
+    yield from (ROOT / "docker/e2e").glob("*.sh")
+    yield from (ROOT / "scripts").glob("*")
 
 
-def _extra(name: str) -> dict:
-    data = tomllib.loads((ROOT / "pyproject.toml").read_text())
-    out = {}
-    for dep in data["project"]["optional-dependencies"][name]:
-        m = re.match(r"^([A-Za-z0-9_.\-]+)(?:\[[^\]]*\])?==(.+)$", dep)
-        if m:
-            out[m.group(1).lower().replace("_", "-")] = m.group(2)
-    return out
-
-
-def test_deephaven_extra_matches_constraints():
-    pins = _pins(ROOT / "docker/deephaven/constraints.txt")
-    for name, version in _extra("deephaven").items():
-        assert pins.get(name) == version, (
-            f"{name}: pyproject {version} vs constraints {pins.get(name)}"
-        )
+def test_one_version_per_pinned_package():
+    seen = defaultdict(lambda: defaultdict(set))
+    for path in _files():
+        if not path.is_file():
+            continue
+        for name, version in re.findall(
+            rf"\b({'|'.join(PINNED)})==(\d[\w.]*)", path.read_text(errors="replace")
+        ):
+            seen[name.lower()][version].add(path.name)
+    assert seen, "no pins found: the scan paths are wrong"
+    for name, versions in seen.items():
+        assert len(versions) == 1, f"{name} is pinned to several versions: {dict(versions)}"
 
 
 def test_deephaven_image_uses_constraints_and_a_pinned_base():

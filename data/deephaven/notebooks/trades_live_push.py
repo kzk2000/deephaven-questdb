@@ -16,6 +16,3 @@ trades = (
     .sort_descending(order_by=["timestamp"])
     .update_view(["latency_seconds = diffNanos(timestamp, now()) / 1e9"])
 )
-
-if False:
-    print(stats())

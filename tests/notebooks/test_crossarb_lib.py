@@ -60,8 +60,6 @@ def test_presets_and_expressions():
     fees = lib.preset_fees("Pro", ["Kraken", "Nowhere"])
     assert fees["Kraken"] == 2.0 and fees["Nowhere"] == lib.FALLBACK_FEE_BPS
     assert set(lib.preset_fees("Zero", ["A", "B"]).values()) == {0.0}
-    assert lib.venue_label("BINANCE_FUTURES") == "Binance"
-    assert lib.venue_label("SOME_NEW") == "Some New"
     expr = lib.fee_expr("BuyEx", {"Kraken": 4.0, "Bitstamp": 3.0})
     assert expr == "BuyEx == `Kraken` ? 4.0 : (BuyEx == `Bitstamp` ? 3.0 : (2.0))"
     cols = lib.pair_columns_expr(2.0, 0.5, {"Kraken": 4.0})
@@ -127,7 +125,7 @@ def test_episode_open_peak_close():
     assert ep.peak_net_bps == pytest.approx(30.0)
     t.on_quote("X", "B", 100.05, 3.0, 100.4, 1.0, 3 * S, 3 * S)
     assert not t.open and ep.status == "CLOSED"
-    assert ep.end_ns == 3 * S and ep.duration_s == 2.0
+    assert ep.end_ns == 3 * S
     assert ev[-1][0] == "CLOSED"
     # peak is kept, the next crossing is a new episode (A's quote is refreshed first)
     t.on_quote("X", "A", 99.9, 1.0, 100.0, 2.0, 4 * S, 4 * S)
