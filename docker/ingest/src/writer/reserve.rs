@@ -113,9 +113,19 @@ impl<S: Space> Reserve<S> {
     }
 }
 
-/// The client reports a full disk only in its message text.
+/// The client reports a full disk only in its message text: the `Debug` form of the operating system error, as seen
+/// from a real full disk, is
+/// `Segment(Io(Os { code: 28, kind: StorageFull, message: "No space left on device" }))`; its `Display` form ends
+/// in `No space left on device (os error 28)`.
 pub fn is_full(e: &WireError) -> bool {
-    matches!(e, WireError::Other(m) if m.contains("StorageFull") || m.contains("No space left"))
+    matches!(
+        e,
+        WireError::Other(m)
+            if m.contains("StorageFull")
+                || m.contains("No space left")
+                || m.contains("os error 28")
+                || m.contains("code: 28,")
+    )
 }
 
 #[cfg(test)]
@@ -181,7 +191,20 @@ mod tests {
     }
 
     fn full() -> WireError {
-        WireError::Other("Segment(Io(Os { code: 28, kind: StorageFull }))".into())
+        WireError::Other(
+            r#"Segment(Io(Os { code: 28, kind: StorageFull, message: "No space left on device" }))"#
+                .into(),
+        )
+    }
+
+    #[test]
+    fn the_texts_of_a_full_disk_are_recognised_and_others_are_not() {
+        assert!(is_full(&full()));
+        assert!(is_full(&WireError::Other(
+            "could not write: No space left on device (os error 28)".into()
+        )));
+        assert!(!is_full(&WireError::Other("connection refused".into())));
+        assert!(!is_full(&WireError::Terminal("StorageFull".into())));
     }
 
     #[test]
