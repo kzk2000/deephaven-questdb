@@ -389,9 +389,7 @@ def scenario_schema_golden(a):
             f.write("{\n")
             f.write(
                 ",\n".join(
-                    f" {json.dumps(k)}: [\n"
-                    + ",\n".join("  " + json.dumps(r) for r in v)
-                    + "\n ]"
+                    f" {json.dumps(k)}: [\n" + ",\n".join("  " + json.dumps(r) for r in v) + "\n ]"
                     for k, v in got.items()
                 )
             )
