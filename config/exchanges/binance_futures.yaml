@@ -7,15 +7,15 @@ docs: https://developers.binance.com/docs/derivatives/usds-margined-futures/webs
 channels: [trades, books, liquidity]
 connection:
   endpoints:
-    # Two routes (checked live 2026-12-19): the wrong route accepts a subscription and stays silent.
-    public: wss://fstream.binance.com/public/stream   # bookTicker, depth
+    # Two routes (recorded 2026-12-19): the wrong route accepts a subscription and stays silent.
+    public: wss://fstream.binance.com/public/stream   # depth
     market: wss://fstream.binance.com/market/stream   # aggTrade
-  # Docs (.../websocket-market-streams/Connect): 1024 streams per connection. 2 streams per symbol
-  # on the public route (bookTicker + depth20) -> at most 512 symbols; 200 is our choice.
+  # Docs (.../websocket-market-streams/Connect): 1024 streams per connection. The ingest subscribes
+  # 1 stream per symbol on each route (aggTrade on market, depth20 on public) -> at most 1024 symbols; 200 is our choice.
   max_symbols_per_connection: 200
   messages_per_second: 10         # docs: 10 incoming messages per second, then disconnect
   # Docs: the server pings every 3 minutes and expects a pong; a connection lives 24 h.
-  silence_timeout_s: 30           # our choice (bookTicker ticks many times a second)
+  silence_timeout_s: 30           # our choice (a depth20@100ms stream pushes about 10 snapshots a second per symbol)
 symbols:
   - {match: "{base}-{quote}-PERP", native: "{base}{quote}", quote: USDT, contract: linear, unit: BASE}
 books:
