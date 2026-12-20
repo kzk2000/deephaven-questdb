@@ -6,7 +6,7 @@ Start with the [project README](../README.md) (install, first run, notebooks), t
 | Topic | Guide |
 |---|---|
 | Services, tables, timestamps, base / tenant modes, persistence | [Architecture](architecture.md) |
-| Compose settings, Makefile, backup / restore, CI, health check, upgrade runbook, switch to the Rust ingest | [Operations](operations.md) |
+| Compose settings, Makefile, backup / restore, CI, health check, upgrade runbook | [Operations](operations.md) |
 | Notebooks, Python libraries, dashboards, which read path to use | [Notebooks](notebooks.md) |
 | Order-book arrays, retention, period views | [Orderbooks](orderbooks.md) |
 | Perps, liquidity metrics, top of book, venue quirks | [Perps](perps.md) |

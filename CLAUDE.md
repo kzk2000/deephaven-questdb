@@ -18,16 +18,16 @@ Optional: portal + Traefik + oauth2-proxy (docker-compose.tenants.yml), cold tie
   Postgres wire :8812 (admin/quest) stays published on all addresses on purpose, for external SQL tools; no client
   in this repo uses it.
 
-## Schema (created by the ingest, `docker/ingest/src/schema/`)
+## Schema
 
-All `timestamp` columns are TIMESTAMP_NS. All tables are WAL, PARTITION BY HOUR except `orderbooks` (5 MINUTES) and
+Created by the ingest (`docker/ingest/src/schema/`). `timestamp` is TIMESTAMP_NS, except in `ingest_stats` (microseconds).
+All tables are WAL, PARTITION BY HOUR except `orderbooks` (5 MINUTES) and
 `ingest_stats` (DAY). Partition size is fixed at CREATE (`QUESTDB_PARTITIONS="bbo=15 MINUTES,..."`; the ingest only
-warns on a mismatch) and a TTL must be a whole number of partitions. The reference it is compared with:
-`tests/reference/init_questdb_tables.py`.
+warns on a mismatch) and a TTL must be a whole number of partitions.
 
 | Object | Designated `timestamp` | TTL | DEDUP keys |
 |---|---|---|---|
-| `trades` | shared writer's stamp | 3 DAYS | `timestamp, exchange, symbol, trade_id` |
+| `trades` | writer stamp | 3 DAYS | `timestamp, exchange, symbol, trade_id` |
 | `orderbooks` (`bids`/`asks` `DOUBLE[][]`) | writer stamp | 1 HOUR (keeps ~1 h 05) | `timestamp, exchange, symbol, receipt_timestamp` |
 | `bbo` (top of book: Coinbase, Kraken, Hyperliquid) | writer stamp | 1 DAY | same as orderbooks |
 | `perps_liquidity` | writer stamp | 3 DAYS | same as orderbooks |
@@ -39,7 +39,7 @@ warns on a mismatch) and a TTL must be a whole number of partitions. The referen
 
 ## Key files
 
-- `Makefile` (no `start`: `make build && make up`, or `make rebuild`), `scripts/health_check.py` (`make health`),
+- `Makefile` (`make help`), `scripts/health_check.py` (`make health`),
   backup / restore, CI, upgrade runbook: [docs/operations.md](docs/operations.md).
 - `config/`: `feeds.yaml` (what is ingested) and `exchanges/<name>.yaml` (how each exchange works), mounted read-only
   at `/config`; read by the ingest and by `notebooks/lib/feeds_config.py` (notebooks, `scripts/health_check.py`).
@@ -54,7 +54,7 @@ warns on a mismatch) and a TTL must be a whole number of partitions. The referen
   dashboards): [docs/notebooks.md](docs/notebooks.md).
 - `docker/portal/` (multi-tenant mode: SSO, a Deephaven container per user, apps, Claude/MCP):
   [README](docker/portal/README.md). It cannot run together with the base stack (same subnet and host ports).
-- Tests: `make test-ingest` (Rust), `make pytest` (`tests/notebooks`, `tests/ops`, `tests/reference`), portal
+- Tests: `make test-ingest` (Rust), `make pytest` (`tests/notebooks`, `tests/ops`), portal
   `python -m unittest discover -s docker/portal/test` (no Docker), Java `docker/deephaven/plugin/tds/test.sh`,
   disposable end-to-end stack `docker/e2e/`.
 - Measured numbers: [docs/performance.md](docs/performance.md); architecture: [docs/architecture.md](docs/architecture.md);
@@ -64,10 +64,9 @@ warns on a mismatch) and a TTL must be a whole number of partitions. The referen
 
 ## How to run
 
-- First run: `make rebuild`, wait ~30 s, `make test`. Deephaven http://localhost:10000, QuestDB http://localhost:9000.
+- First run: `make build && make up`, `make ps` until all are healthy, `make test`. Deephaven http://localhost:10000, QuestDB http://localhost:9000.
 - Routine update: `make build && make up` (`make rebuild` and `make clean` delete the ingest spool volume).
-- Wrong timestamp type on tables: `make build_with_drop`. Format: `make format`. Tests: `make pytest` (unit), `make test-ingest` (Rust);
-  `docker/ingest/tests/integration.py` and `docker/e2e/` need a disposable QuestDB and refuse the live ports.
+- Wrong timestamp type on tables: `make build_with_drop` (deletes the market data). Format: `make format`.
   `make check-config` validates `config/` before an ingest restart.
 - Upgrading QuestDB or Deephaven: follow the runbook in [docs/operations.md](docs/operations.md). Verify on a
   disposable container, never the live stack (the writing test scripts refuse the default ports unless
@@ -81,16 +80,14 @@ warns on a mismatch) and a TTL must be a whole number of partitions. The referen
 - **Tests are isolated**: the ingest integration script and the e2e scripts run against a disposable QuestDB (they
   truncate and kill it) and refuse the live ports; never point a test at live `trades` / `orderbooks`.
 - **Never ALTER without need**: every ALTER (even a no-op `SET TTL`) ends all push subscriptions on that table.
-- **TIMESTAMP_NS**: tables must be nanosecond; if ingest writes beat the DDL QuestDB auto-creates microsecond
-  tables (the ingest creates them before it accepts a row and does not start on another type). Deephaven rejects MICROSECOND, so static loads go
-  through `qdb.to_table()`.
+- **TIMESTAMP_NS**: a row that reaches QuestDB before the DDL makes it auto-create a microsecond table; the ingest
+  therefore creates the tables before it accepts a row and does not start on another type. Deephaven rejects
+  MICROSECOND, so static loads go through `qdb.to_table()`.
 - `amount` of the venues is stored as `size`, in base coin.
 - **Which timestamp for what** (same on trades, orderbooks, bbo, perps_liquidity; the ingest's one writer stamps
   `max(now_ns, previous + 1)`): `timestamp` = writer stamp, strictly increasing, commit order (freshness, ordering,
   Deephaven TDS settle 0); `receipt_timestamp` = when the ingest received it (as-of joins, latency, replay-independent
-  "latest"); `exchange_timestamp` = venue time. There is no server-stamp option and no `per_worker` mode. The stamp
-  moved on trades / `perps_liquidity` at the deploy of the shared writer (2026-12), so do not compare `timestamp`
-  across it.
+  "latest"); `exchange_timestamp` = venue time.
 - **DEDUP keys** above; `trades` needs `trade_id` in the key and never NULL (the writer substitutes `rx-...`); replays
   with a fresh stamp are dropped by the writer's replay guard (seeded from the stored trades at start).
 - **Hyperliquid** is stored as `*-USDC-PERP` (the venue says `-USD-PERP`, which elsewhere means inverse;
@@ -99,8 +96,8 @@ warns on a mismatch) and a TTL must be a whole number of partitions. The referen
   symbol lists are static in `config/feeds.yaml`; Binance has only 20 levels, so deeper depth
   buckets are lower bounds.
 - **Views are `REFRESH MANUAL`; the ingest triggers them** (`schema/refresh.rs`; no ingest = no refresh). The two
-  period views write closed buckets only: a reader needing the open bucket takes it
-  from the base table; late rows are still merged into closed buckets. Poll views with `qdb_feed.feed_query` (never
+  period views write closed buckets only: a reader needing the open bucket takes it from the base
+  table; late rows are still merged into closed buckets. Poll views with `qdb_feed.feed_query` (never
   push or TDS them).
 - **Live tables**: `qdb_live.tds_table` (whole table, Java TDS), `push_table` (recent rows), `qdb_feed` (views);
   `history_seconds` below the table's TTL; the TDS needs the current `qdb.pubsub` plugin. TDS watermark =

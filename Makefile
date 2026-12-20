@@ -49,19 +49,16 @@ help:
 build:
 	docker compose build
 
-# Drop trades, orderbooks and the views over them, then build the images. The ingest is stopped first:
-# a running one would write into the dropped names and QuestDB would auto-create them with
-# MICROSECOND timestamps. `make up` starts it again; it creates the tables and views (TIMESTAMP_NS)
-# before it accepts rows. Other tables (bbo, perps_liquidity, ingest_stats) stay.
+# Drop the market-data tables and the views over them, then build the images. The ingest is stopped first:
+# a running one would write into the dropped names and QuestDB would auto-create them with MICROSECOND
+# timestamps. `make up` starts it again; it creates the tables and views (TIMESTAMP_NS) before it accepts
+# rows. ingest_stats stays.
 build_with_drop:
 	@echo "Stopping the ingest, dropping QuestDB tables..."
 	@docker compose stop ingest
-	@# views over trades / orderbooks first
-	@for v in orderbooks_1s perps_trades_10s; do \
-		curl -s "http://localhost:9000/exec?query=DROP%20MATERIALIZED%20VIEW%20IF%20EXISTS%20$$v" >/dev/null 2>&1 || true; \
-	done
-	@curl -s "http://localhost:9000/exec?query=DROP%20TABLE%20IF%20EXISTS%20orderbooks" >/dev/null 2>&1 || true
-	@curl -s "http://localhost:9000/exec?query=DROP%20TABLE%20IF%20EXISTS%20trades" >/dev/null 2>&1 || true
+	@drop() { curl -fsS -G http://localhost:9000/exec --data-urlencode "query=DROP $$1 IF EXISTS $$2" >/dev/null; }; \
+	for v in orderbooks_1s perps_trades_10s perps_liquidity_1m; do drop "MATERIALIZED VIEW" $$v || exit 1; done; \
+	for t in trades orderbooks bbo perps_liquidity; do drop TABLE $$t || exit 1; done
 	@echo "✓ Tables dropped"
 	@echo ""
 	@echo "Building images..."
@@ -79,7 +76,7 @@ up:
 	docker compose up -d
 	@echo ""
 	@echo "✓ Services starting..."
-	@echo "  Wait 30 seconds for full startup"
+	@echo "  make ps shows when they are healthy"
 	@echo ""
 	@echo "Access points:"
 	@echo "  Deephaven: http://localhost:10000"
@@ -104,7 +101,7 @@ rebuild:
 	docker compose up -d
 	@echo ""
 	@echo "✓ Services starting..."
-	@echo "  Wait 30 seconds for full startup"
+	@echo "  make ps shows when they are healthy"
 	@echo ""
 	@echo "Verify with: make test"
 
@@ -213,7 +210,7 @@ test:
 	@docker compose ps
 	@echo ""
 	@echo "Testing connectivity..."
-	@curl -s "http://localhost:9000/exec?query=SELECT%20count%28%2A%29%20FROM%20trades" 2>/dev/null | grep -q "count" && echo "✓ QuestDB responding" || echo "✗ QuestDB not ready"
+	@curl -fsS "http://localhost:9000/exec?query=SELECT%201" >/dev/null 2>&1 && echo "✓ QuestDB responding" || echo "✗ QuestDB not ready"
 	@curl -s http://localhost:10000 >/dev/null && echo "✓ Deephaven responding" || echo "✗ Deephaven not ready"
 	@echo ""
 	@echo "Testing tables..."
