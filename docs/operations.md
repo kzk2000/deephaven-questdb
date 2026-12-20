@@ -35,6 +35,8 @@ The measurements behind the settings are in [performance.md](performance.md).
 `make help` lists the targets. There is no `start` target: `make build && make up`, or `make rebuild` for a first
 setup.
 
+- `up` stops the ingest first when QuestDB is about to be replaced (a new image or setting): stopped together, the
+  ingest would wait 20 s for a QuestDB that is already gone (gap in the trades 27 s instead of 8 s on the test stack).
 - `down` / `restart` go through `scripts/stack_down.py`: it finds every Compose project created from this checkout
   by its Docker labels (custom project names, overlays and env files included), stops the portal's personal and app
   containers and runs each original `down`. Volumes are kept and other checkouts are not touched. Preview with
