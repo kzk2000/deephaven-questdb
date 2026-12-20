@@ -86,9 +86,11 @@ impl Schedule {
     }
 
     /// Refresh the views that are due. A failed one is tried again at its next time (a refresh covers everything
-    /// since the last one, so nothing is lost); the first error is returned after all were tried.
-    pub fn run_due(&mut self, sql: &dyn Sql, now: i64) -> Result<(), SqlError> {
+    /// since the last one, so nothing is lost); the first error is returned after all were tried. `Ok(n)` is the
+    /// number of views refreshed: 0 means none was due, which says nothing about whether QuestDB is reachable.
+    pub fn run_due(&mut self, sql: &dyn Sql, now: i64) -> Result<usize, SqlError> {
         let mut result = Ok(());
+        let mut refreshed = 0;
         for (refresh, due) in &mut self.due {
             if now < *due {
                 continue;
@@ -98,11 +100,14 @@ impl Schedule {
                 "REFRESH MATERIALIZED VIEW {} INCREMENTAL",
                 refresh.view.name()
             ));
+            if done.is_ok() {
+                refreshed += 1;
+            }
             if result.is_ok() {
                 result = done;
             }
         }
-        result
+        result.map(|()| refreshed)
     }
 }
 
@@ -156,18 +161,18 @@ mod tests {
     fn every_view_is_refreshed_at_start_and_then_at_its_own_pace() {
         let sql = fake(false);
         let mut s = Schedule::new(100 * NS);
-        s.run_due(&sql, 100 * NS).unwrap();
+        assert_eq!(s.run_due(&sql, 100 * NS).unwrap(), 3);
         assert_eq!(
             refreshed(&sql),
             ["orderbooks_1s", "perps_trades_10s", "perps_liquidity_1m"]
         );
-        s.run_due(&sql, 100 * NS + 1).unwrap();
+        assert_eq!(s.run_due(&sql, 100 * NS + 1).unwrap(), 0);
         assert!(refreshed(&sql).is_empty());
-        s.run_due(&sql, 101 * NS).unwrap();
+        assert_eq!(s.run_due(&sql, 101 * NS).unwrap(), 1);
         assert_eq!(refreshed(&sql), ["orderbooks_1s"]);
-        s.run_due(&sql, 102 * NS).unwrap();
+        assert_eq!(s.run_due(&sql, 102 * NS).unwrap(), 1);
         assert_eq!(refreshed(&sql), ["perps_trades_10s"]);
-        s.run_due(&sql, 105 * NS).unwrap();
+        assert_eq!(s.run_due(&sql, 105 * NS).unwrap(), 1);
         assert_eq!(refreshed(&sql), ["perps_liquidity_1m"]);
     }
 
@@ -177,7 +182,7 @@ mod tests {
         let mut s = Schedule::new(100 * NS);
         assert!(s.run_due(&sql, 100 * NS).is_err());
         assert_eq!(refreshed(&sql).len(), 3);
-        s.run_due(&sql, 100 * NS + 1).unwrap();
+        assert_eq!(s.run_due(&sql, 100 * NS + 1).unwrap(), 0);
         assert!(refreshed(&sql).is_empty()); // not retried in a tight loop
     }
 }

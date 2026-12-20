@@ -1,6 +1,6 @@
 //! Bring QuestDB to the schema: create what is missing, alter only what differs.
 
-use super::ddl::{self, BOOKS_DEDUP_KEYS, TIMES_COLUMNS, TRADES_DEDUP_KEYS, TRADES_EXTRA_COLUMNS};
+use super::ddl::{self, BOOKS_DEDUP_KEYS, TIMES_COLUMNS, TRADES_DEDUP_KEYS};
 use super::refresh::{VIEW_REFRESHES, ViewRefresh};
 use super::settings::{Settings, Table, parse_ttl};
 use crate::sql::{Sql, SqlError};
@@ -14,9 +14,18 @@ pub enum SchemaError {
     Config(String),
     /// QuestDB did not answer or refused a statement.
     Sql { statement: String, source: SqlError },
-    /// The database holds something the writer cannot work with (a missing table, a `timestamp` that is not
-    /// TIMESTAMP_NS): fix or drop the table.
+    /// The database holds something the writer cannot work with: a `timestamp` that is not TIMESTAMP_NS. No retry
+    /// repairs it; drop the table. The process ends with `EXIT_SCHEMA`.
     Wrong(String),
+    /// A table that init has just created is not (yet) visible. Treated like a transient error: retried.
+    Missing(String),
+}
+
+impl SchemaError {
+    /// True when a retry cannot help: the caller must stop.
+    pub fn is_fatal(&self) -> bool {
+        matches!(self, Self::Config(_) | Self::Wrong(_))
+    }
 }
 
 impl fmt::Display for SchemaError {
@@ -31,7 +40,7 @@ impl fmt::Display for SchemaError {
                     head.chars().take(120).collect::<String>()
                 )
             }
-            Self::Wrong(m) => write!(f, "{m}"),
+            Self::Wrong(m) | Self::Missing(m) => write!(f, "{m}"),
         }
     }
 }
@@ -204,7 +213,7 @@ impl Ctx<'_> {
     fn check_timestamp(&self, table: &str, expected: &str) -> Result<(), SchemaError> {
         let cols = self.columns(table)?;
         let Some((_, typ, _)) = cols.iter().find(|(c, _, _)| c == "timestamp") else {
-            return Err(SchemaError::Wrong(format!(
+            return Err(SchemaError::Missing(format!(
                 "table {table} is missing or has no timestamp column"
             )));
         };
@@ -269,7 +278,6 @@ impl Ctx<'_> {
         // trades
         self.run(&ddl::trades(s))?;
         self.wait_applied("trades");
-        self.ensure_columns("trades", &TRADES_EXTRA_COLUMNS)?;
         self.check_timestamp("trades", "TIMESTAMP_NS")?;
         self.ensure_ttl("trades", false, &s.retention)?;
         self.ensure_dedup("trades", &TRADES_DEDUP_KEYS)?;
@@ -287,9 +295,6 @@ impl Ctx<'_> {
         // orderbooks_1s
         self.run(&ddl::orderbooks_1s(s))?;
         self.ensure_ttl("orderbooks_1s", true, &s.retention)?;
-        for view in ddl::RETIRED_VIEWS {
-            self.run(&format!("DROP MATERIALIZED VIEW IF EXISTS {view}"))?;
-        }
         // perps liquidity and its views
         self.run(&ddl::perps_liquidity(s))?;
         self.ensure_ttl("perps_liquidity", false, &s.retention)?;
@@ -326,24 +331,20 @@ pub fn init(sql: &dyn Sql, settings: &Settings) -> Result<InitReport, SchemaErro
     Ok(ctx.report)
 }
 
-/// [`init`] until it succeeds or `give_up_after` has passed; `on_error(error, next_try_in)` reports each failure.
-/// A start waits for QuestDB and for an operator fixing a wrong table; it never goes on with a bad schema.
+/// [`init`] until it succeeds; `on_error(error, next_try_in)` reports each failure that is retried. A start waits
+/// for QuestDB; a setting or a timestamp type that is wrong ([`SchemaError::is_fatal`]) is returned at once, since no
+/// retry repairs it. It never goes on with a bad schema.
 pub fn init_retrying(
     sql: &dyn Sql,
     settings: &Settings,
-    give_up_after: Option<Duration>,
     mut on_error: impl FnMut(&SchemaError, Duration),
 ) -> Result<InitReport, SchemaError> {
-    let start = Instant::now();
     let mut delay = Duration::from_secs(1);
     loop {
         match init(sql, settings) {
             Ok(report) => return Ok(report),
-            Err(e @ SchemaError::Config(_)) => return Err(e),
+            Err(e) if e.is_fatal() => return Err(e),
             Err(e) => {
-                if give_up_after.is_some_and(|d| start.elapsed() >= d) {
-                    return Err(e);
-                }
                 on_error(&e, delay);
                 std::thread::sleep(delay);
                 delay = (delay * 2).min(Duration::from_secs(15));
@@ -480,8 +481,35 @@ mod tests {
         let missing = Fake::new(vec![]);
         assert!(matches!(
             ctx(&missing, &settings).check_timestamp("bbo", "TIMESTAMP_NS"),
-            Err(SchemaError::Wrong(_))
+            Err(SchemaError::Missing(_))
         ));
+    }
+
+    #[test]
+    fn only_a_wrong_setting_or_timestamp_type_is_fatal() {
+        assert!(SchemaError::Config("x".into()).is_fatal());
+        assert!(SchemaError::Wrong("x".into()).is_fatal());
+        assert!(!SchemaError::Missing("x".into()).is_fatal());
+        let sql = SchemaError::Sql {
+            statement: "SELECT 1".into(),
+            source: SqlError::Transport("down".into()),
+        };
+        assert!(!sql.is_fatal());
+    }
+
+    #[test]
+    fn a_wrong_timestamp_type_ends_init_retrying_at_once() {
+        let settings = Settings::default();
+        let micro = Fake::new(vec![(
+            "table_columns",
+            rows(serde_json::json!([["timestamp", "TIMESTAMP", false]])),
+        )]);
+        let mut reported = 0;
+        let began = Instant::now();
+        let err = init_retrying(&micro, &settings, |_, _| reported += 1).unwrap_err();
+        assert!(matches!(err, SchemaError::Wrong(_)), "{err}");
+        assert_eq!(reported, 0, "a fatal error is not retried");
+        assert!(began.elapsed() < Duration::from_millis(900));
     }
 
     #[test]

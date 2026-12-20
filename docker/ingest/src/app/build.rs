@@ -126,7 +126,9 @@ pub fn build(
                 Ok(i) => i,
                 Err(_) => {
                     let why = match &table {
-                        Err(e) => format!("instrument list unavailable: {e}"),
+                        Err(e) => format!(
+                            "the instrument list could not be fetched ({e}); restart the ingest to fetch it again"
+                        ),
                         Ok(_) => format!("{} is not in the venue's instrument list", sym.native),
                     };
                     disabled.push(Disabled {
@@ -203,7 +205,6 @@ pub fn build(
                         silence_timeout: Duration::from_secs_f64(facts.silence_timeout_s),
                     },
                     book_facts: ex.book_facts.clone(),
-                    options: Default::default(),
                     instruments: Arc::clone(&instruments),
                 };
                 // the adapter checks its settings here, so a wrong one stops the start instead of one exchange

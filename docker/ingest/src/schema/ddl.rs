@@ -1,4 +1,4 @@
-//! The DDL text, as `init_questdb_tables.py` has it (symbol capacities included).
+//! The DDL text (symbol capacities included).
 
 use super::settings::{Settings, Table};
 
@@ -7,15 +7,6 @@ pub const TRADES_DEDUP_KEYS: [&str; 4] = ["timestamp", "exchange", "symbol", "tr
 /// `orderbooks`, `bbo`, `perps_liquidity`: a replayed frame repeats its stamp and collapses.
 pub const BOOKS_DEDUP_KEYS: [&str; 4] = ["timestamp", "exchange", "symbol", "receipt_timestamp"];
 
-pub const TRADES_EXTRA_COLUMNS: [(&str, &str); 7] = [
-    ("size_native", "DOUBLE"),
-    ("size_unit", "SYMBOL CAPACITY 16 CACHE"),
-    ("contract_size", "DOUBLE"),
-    ("contract_type", "SYMBOL CAPACITY 16 CACHE"),
-    ("notional_usd", "DOUBLE"),
-    ("exchange_timestamp", "TIMESTAMP_NS"),
-    ("receipt_timestamp", "TIMESTAMP_NS"),
-];
 pub const TIMES_COLUMNS: [(&str, &str); 2] = [
     ("exchange_timestamp", "TIMESTAMP_NS"),
     ("receipt_timestamp", "TIMESTAMP_NS"),
@@ -242,9 +233,6 @@ pub fn ingest_stats(s: &Settings) -> String {
 pub const INGEST_HEALTH_VIEW: &str = "CREATE VIEW IF NOT EXISTS ingest_health AS (
         SELECT * FROM ingest_stats LATEST ON timestamp PARTITION BY worker, channel
     )";
-
-/// Views that are no longer created; dropped when a database still has them.
-pub const RETIRED_VIEWS: [&str; 1] = ["spot_trades_10s"];
 
 #[cfg(test)]
 mod tests {

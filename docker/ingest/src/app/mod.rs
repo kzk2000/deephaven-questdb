@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Exit codes of `run`: 0 clean stop, 2 configuration, 3 schema, 4 writer could not start.
+/// Exit codes of `run`: 0 clean stop, 2 configuration, 3 schema.
 pub const EXIT_CONFIG: i32 = 2;
 pub const EXIT_SCHEMA: i32 = 3;
 
@@ -190,7 +190,7 @@ pub fn run(env: &Env, registry: &Registry) -> i32 {
         "waiting for QuestDB at {} and creating the schema",
         env.addr()
     );
-    if let Err(e) = schema::init_retrying(&sql, &env.settings, None, |e, next| {
+    if let Err(e) = schema::init_retrying(&sql, &env.settings, |e, next| {
         log::warn!("schema: {e}; next try in {next:?}");
     }) {
         log::error!("schema: {e}");
@@ -336,6 +336,26 @@ fn pause(halt: &AtomicBool, time: Duration) -> bool {
 }
 
 /// Keeps the materialized views up to date ([`schema::Schedule`]).
+/// Tracks an outage of the view refresh: the error to log once when it starts, `None` while it goes on. Only a
+/// refresh that really ran (`Ok(n)` with `n > 0`) ends the outage; a tick with no view due says nothing.
+fn refresh_outage<'a>(
+    failing: &mut bool,
+    result: &'a Result<usize, crate::sql::SqlError>,
+) -> Option<&'a crate::sql::SqlError> {
+    match result {
+        Err(e) => {
+            let first = !*failing;
+            *failing = true;
+            first.then_some(e)
+        }
+        Ok(0) => None,
+        Ok(_) => {
+            *failing = false;
+            None
+        }
+    }
+}
+
 fn spawn_view_refresh(
     env: &Env,
     clock: SharedClock,
@@ -349,12 +369,9 @@ fn spawn_view_refresh(
             let mut failing = false;
             while pause(&halt, Duration::from_millis(100)) {
                 let result = schedule.run_due(&sql, clock.now_ns());
-                if let Err(e) = &result
-                    && !failing
-                {
+                if let Some(e) = refresh_outage(&mut failing, &result) {
                     log::warn!("materialized views not refreshed, retrying: {e}");
                 }
-                failing = result.is_err();
             }
         })
         .map_err(|e| log::error!("cannot start the view refresh thread: {e}"))
@@ -525,4 +542,32 @@ fn check_online(built: &Built) -> i32 {
         }
     }
     i32::from(bad > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refresh_outage;
+    use crate::sql::SqlError;
+
+    #[test]
+    fn the_refresh_warning_appears_once_per_outage() {
+        let down: Result<usize, SqlError> = Err(SqlError::Transport("down".into()));
+        let idle: Result<usize, SqlError> = Ok(0);
+        let done: Result<usize, SqlError> = Ok(2);
+        let mut failing = false;
+        assert!(
+            refresh_outage(&mut failing, &down).is_some(),
+            "first failure is logged"
+        );
+        // ticks with no view due in between do not end the outage
+        assert!(refresh_outage(&mut failing, &idle).is_none());
+        assert!(
+            refresh_outage(&mut failing, &down).is_none(),
+            "same outage: not logged again"
+        );
+        assert!(refresh_outage(&mut failing, &idle).is_none());
+        // a refresh that ran ends it; the next failure is a new outage
+        assert!(refresh_outage(&mut failing, &done).is_none());
+        assert!(refresh_outage(&mut failing, &down).is_some());
+    }
 }

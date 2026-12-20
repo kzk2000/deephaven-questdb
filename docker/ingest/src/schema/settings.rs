@@ -1,4 +1,4 @@
-//! Retention, partition sizes and symbol capacity: the environment variables of the Python init.
+//! Retention, partition sizes and symbol capacity: the environment variables `QUESTDB_RETENTION`, `QUESTDB_BBO_TTL`, `QUESTDB_SYMBOL_CAPACITY` and `QUESTDB_PARTITIONS`.
 
 use super::SchemaError;
 use std::collections::BTreeMap;
@@ -192,10 +192,6 @@ impl Settings {
         Ok(settings)
     }
 
-    pub fn from_env() -> Result<Self, SchemaError> {
-        Self::from_lookup(|k| std::env::var(k).ok())
-    }
-
     pub fn partition(&self, table: Table) -> &str {
         self.partitions.get(&table).map_or("HOUR", String::as_str)
     }
@@ -246,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_match_the_python_init() {
+    fn defaults_are_the_documented_ones() {
         let s = Settings::default();
         assert_eq!(s.retention, "3 DAYS");
         assert_eq!(s.partition(Table::Orderbooks), "5 MINUTES");
