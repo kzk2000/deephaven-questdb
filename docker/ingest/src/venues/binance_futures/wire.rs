@@ -1,11 +1,10 @@
 //! Binance USD-M frames as typed structs borrowing from the frame text. Book levels are `["price","qty"]` string
 //! pairs and go straight into the caller's scratch vectors.
 
-use crate::decimal::Decimal;
 use crate::events::Level;
-use crate::rows::Nanos;
+use crate::venues::common::Levels;
 use serde::Deserialize;
-use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::value::RawValue;
 use std::borrow::Cow;
 use std::fmt;
@@ -46,39 +45,6 @@ pub struct AggTrade<'a> {
     pub time: Option<i64>,
     /// The buyer is the maker.
     pub m: bool,
-}
-
-/// Milliseconds since the epoch to nanoseconds.
-pub fn millis(ms: i64) -> Option<Nanos> {
-    ms.checked_mul(1_000_000)
-}
-
-struct Levels<'s> {
-    out: &'s mut Vec<Level>,
-    bad: &'s mut bool,
-}
-
-impl<'de> DeserializeSeed<'de> for Levels<'_> {
-    type Value = ();
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-        d.deserialize_seq(self)
-    }
-}
-
-impl<'de> Visitor<'de> for Levels<'_> {
-    type Value = ();
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("an array of [price, qty]")
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while let Some([price, size]) = seq.next_element::<[&'de str; 2]>()? {
-            match (Decimal::parse(price), Decimal::parse(size)) {
-                (Ok(price), Ok(size)) => self.out.push(Level::new(price, size)),
-                _ => *self.bad = true,
-            }
-        }
-        Ok(())
-    }
 }
 
 /// What a `depthUpdate` payload says besides its levels.

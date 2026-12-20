@@ -365,7 +365,7 @@ fn aggregated_books_are_told_apart_by_their_prices_in_either_order() {
 }
 
 #[test]
-fn subscribe_ping_resubscribe_and_options() {
+fn subscribe_ping_resubscribe() {
     let mut c = connection();
     let mut replay = Replay::open(&HYPERLIQUID, &c).unwrap();
     let sub = |kind: &str, coin: &str, n: Option<u8>| match n {
@@ -421,15 +421,6 @@ fn subscribe_ping_resubscribe_and_options() {
             .err()
             .unwrap()
             .contains("not accepted")
-    );
-    let mut c = connection();
-    c.options.insert("x".into(), 1.into());
-    assert!(
-        HYPERLIQUID
-            .connect(&c)
-            .err()
-            .unwrap()
-            .contains("unknown option")
     );
     assert_eq!(HYPERLIQUID.streams(), Streams::of(&Stream::ALL));
 }

@@ -14,7 +14,7 @@
 //! 1. `Adapter::exchange` is the stored upper-case name, `streams` what the venue offers, `endpoint` maps
 //!    (stream, instrument) to an endpoint key of `config/exchanges/<name>.yaml` (`connection.endpoints`).
 //! 2. `Adapter::connect` receives a [`Connection`] (url, members with stored and native names and the streams
-//!    enabled for each, limits, `options`) and returns a `Box<dyn Venue>`; an unknown option is an `Err`.
+//!    enabled for each, limits) and returns a `Box<dyn Venue>`; an invalid member is an `Err`.
 //! 3. `Venue::opened` sends the subscribe messages with `ctx.send` (the transport paces them to
 //!    `limits.messages_per_second`); `Venue::text` parses one frame and calls `ctx.trade/quote/snapshot/delta`.
 //!    The receipt time is given: put it in every [`Stamp`], never read a clock.
@@ -33,6 +33,7 @@ pub mod binance_futures;
 pub mod bitstamp;
 pub mod bybit;
 pub mod coinbase;
+mod common;
 pub mod deribit;
 pub mod hyperliquid;
 pub mod iso;
@@ -48,7 +49,6 @@ use crate::derive::pipeline::PipelineConfig;
 use crate::events::{BookDelta, BookSnapshot, Marks, QuoteEvent, Stamp, TradeEvent};
 use crate::instrument::{Instrument, InstrumentId, Instruments};
 use crate::rows::Nanos;
-use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -153,8 +153,6 @@ pub struct Connection {
     pub limits: Limits,
     /// `books:` of the exchange file (levels, aggregated sig figs, depths): facts the adapter must not hard-code.
     pub book_facts: BookFacts,
-    /// `options:` of the venue block in feeds.yaml, parsed by the adapter.
-    pub options: Map<String, Value>,
     pub instruments: Arc<Instruments>,
 }
 
@@ -186,7 +184,7 @@ pub trait Adapter: Send + Sync {
         Err("this exchange has no instrument list".into())
     }
 
-    /// The session of one connection. `Err` = invalid `options` or members, reported before any connect.
+    /// The session of one connection. `Err` = invalid members, reported before any connect.
     fn connect(&self, connection: &Connection) -> Result<Box<dyn Venue>, String>;
 }
 

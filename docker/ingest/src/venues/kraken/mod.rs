@@ -1,6 +1,6 @@
 //! Kraken spot, WebSocket v2 (`wss://ws.kraken.com/v2`), channels `trade`, `ticker` and `book`.
 //!
-//! Docs, read on 2026-12-19:
+//! Docs:
 //! * book: <https://docs.kraken.com/api/docs/websocket-v2/book> (depth 10, 25, 100, 500 or 1000; one ack per
 //!   symbol; `snapshot` then `update` messages with `checksum` and `timestamp`; `qty` 0 removes a level)
 //! * checksum: <https://docs.kraken.com/exchange/guides/websockets/book-checksum-v2.md> (see [`kraken_checksum`];
@@ -11,17 +11,14 @@
 //! * status: <https://docs.kraken.com/api/docs/websocket-v2/status>
 //!
 //! **Taker side.** `trade.side` is "the side of the taker order" (docs), stored as is. `trade_id` is an integer
-//! sequence number, unique per book; it is stored as its decimal text (the rows stored by the Python feed read
-//! the same, e.g. `122543803`). `qty` is in base coin.
+//! sequence number, unique per book; it is stored as its decimal text (e.g. `122543803`). `qty` is in base coin.
 //!
 //! **bbo** comes from `ticker` subscribed with `event_trigger: "bbo"` (default is `trades`: an update per
 //! trade). Measured on 2026-12-19 for BTC/USD over 60 s against a depth-10 book kept from the `book` channel:
 //! 504 changes of (best bid, bid qty, best ask, ask qty) and 504 ticker updates, while the best *prices* alone
 //! changed only 81 times (422 of 503 consecutive ticker updates repeat both prices). So `bbo` fires on every
 //! change of the best level, size changes included, and that is the trigger used: every best bid/offer change
-//! arrives. The stored Python rows were written with the default trigger: one bbo row per trade message
-//! (bbo rows carry the trade's timestamp as `exchange_timestamp`; 10 minutes of BTC-USD: 335 bbo rows against
-//! 705 trades, trades of one message share one ticker), so they miss every change that is not a trade.
+//! arrives. The default trigger would give one update per trade, and miss every change that is not a trade.
 //!
 //! **Subscribe**: one message per channel (`trade` with `snapshot` off, `ticker`, `book` per depth) over all
 //! symbols of the connection. A refusal (`success: false`) disables the named symbol only. **Keepalive**: the
@@ -36,6 +33,7 @@ mod wire;
 
 pub use checksum::kraken_checksum;
 
+use super::common;
 use super::iso::parse_ns;
 use super::{Adapter, Connection, Ctx, Member, Natives, Stream, Streams, Venue};
 use crate::book::rules::{ChecksumRule, Integrity};
@@ -59,14 +57,7 @@ const MIN_DEPTH: u32 = 10;
 
 /// Smallest accepted depth that covers `wanted` (and the 10 levels of the checksum); the largest if none does.
 pub fn subscribed_depth(accepted: &[u32], wanted: usize) -> u32 {
-    let wanted = u32::try_from(wanted).unwrap_or(u32::MAX).max(MIN_DEPTH);
-    accepted
-        .iter()
-        .copied()
-        .filter(|&d| d >= wanted)
-        .min()
-        .or_else(|| accepted.iter().copied().max())
-        .unwrap_or(wanted)
+    common::subscribed_depth(accepted, wanted.max(MIN_DEPTH as usize))
 }
 
 impl Adapter for Kraken {
@@ -96,9 +87,6 @@ impl Adapter for Kraken {
     }
 
     fn connect(&self, c: &Connection) -> Result<Box<dyn Venue>, String> {
-        if let Some(key) = c.options.keys().next() {
-            return Err(format!("KRAKEN: unknown option {key:?}"));
-        }
         let accepted = &c.book_facts.depths; // books.depths of the exchange file
         for m in c.members.iter().filter(|m| m.streams.has(Stream::Books)) {
             let depth = m.pipeline.book.max_depth.unwrap_or(0) as u32;

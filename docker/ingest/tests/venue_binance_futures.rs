@@ -337,7 +337,7 @@ fn first_trade_and_book_are_as_recorded() {
 }
 
 #[test]
-fn subscribe_resubscribe_routes_and_options() {
+fn subscribe_resubscribe_routes() {
     let json = |t: &str| serde_json::from_str::<Value>(t).unwrap();
     let mut m = Replay::open(&BINANCE_FUTURES, &market()).unwrap();
     let sent: Vec<Value> = m.rec.sent().into_iter().map(json).collect();
@@ -388,19 +388,10 @@ fn subscribe_resubscribe_routes_and_options() {
     }
     let r = Replay::open(&BINANCE_FUTURES, &small).unwrap();
     assert!(r.rec.sent()[0].contains("btcusdt@depth10@100ms"));
-    // no bbo, no options, a depth the file does not list
+    // no bbo, a depth the file does not list
     let mut c = public();
     c.members[0].streams = Streams::of(&[Stream::Bbo]);
     assert!(BINANCE_FUTURES.connect(&c).err().unwrap().contains("bbo"));
-    let mut c = public();
-    c.options.insert("x".into(), 1.into());
-    assert!(
-        BINANCE_FUTURES
-            .connect(&c)
-            .err()
-            .unwrap()
-            .contains("unknown option")
-    );
     let mut c = public();
     c.book_facts.depths = vec![5, 10];
     assert!(

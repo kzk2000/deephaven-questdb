@@ -33,9 +33,6 @@ impl Adapter for Coinbase {
     }
 
     fn connect(&self, connection: &Connection) -> Result<Box<dyn Venue>, String> {
-        if let Some(key) = connection.options.keys().next() {
-            return Err(format!("COINBASE: unknown option `{key}` (it has none)"));
-        }
         Ok(Box::new(Session::new(connection)))
     }
 }

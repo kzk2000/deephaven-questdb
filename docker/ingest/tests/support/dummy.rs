@@ -30,9 +30,6 @@ impl Adapter for Dummy {
         Box::new(PrevEqualsLast::default())
     }
     fn connect(&self, c: &Connection) -> Result<Box<dyn Venue>, String> {
-        if let Some(key) = c.options.keys().next() {
-            return Err(format!("unknown option {key}"));
-        }
         Ok(Box::new(Session {
             natives: Natives::new(&c.members),
             bids: vec![],

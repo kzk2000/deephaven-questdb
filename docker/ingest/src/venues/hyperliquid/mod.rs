@@ -1,9 +1,9 @@
 //! Hyperliquid perpetuals, public WebSocket (`wss://api.hyperliquid.xyz/ws`): channels `trades`, `bbo` and
 //! `l2Book`.
 //!
-//! **Sources.** <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions>
-//! (read 2026-12-19), the recording `fixtures/hyperliquid` of the same day (BTC, 180 s) and live probes of the same
-//! day. What the documentation does NOT say, and where the facts come from, is marked.
+//! **Sources.** <https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions>,
+//! the recording `tests/fixtures/hyperliquid/venue.jsonl` of 2026-12-19 (BTC, 180 s) and live probes of the same
+//! day (not kept in the fixtures). What the documentation does NOT say, and where the facts come from, is marked.
 //!
 //! * Subscribe `{"method":"subscribe","subscription":{"type":"trades","coin":"BTC"}}` (also `bbo`, `l2Book`);
 //!   `l2Book` takes optional `nSigFigs` and `mantissa` (docs). Answer: `{"channel":"subscriptionResponse","data":
@@ -13,13 +13,12 @@
 //! * **A subscribe answers with recent trades** (recording: the first `trades` frame, 30 trades, `time` 17 s before
 //!   the subscribe): they are stored like any other, and not twice, because the row id is stable: `trade_id` is `tid`
 //!   (the docs: "tid is 50-bit hash of (buyer_oid, seller_oid)"; they advise `(block_time, coin, tid)` for a globally
-//!   unique id: no `tid` repeats within the 426 trades of the recording, and the Python rows stored the same
-//!   `tid`s, see `tests/venue_hyperliquid.rs`). The writer's replay guard drops a trade whose id it knows. `hash` is
+//!   unique id: no `tid` repeats within the 426 trades of the recording, see `tests/venue_hyperliquid.rs`). The writer's replay guard drops a trade whose id it knows. `hash` is
 //!   the block's, shared by trades of one block: not an id.
 //! * **Taker side.** The docs type `side` as a string without saying what `A` / `B` mean. From the recording: of 394
 //!   trades with a quote just before them, every `B` but one traded at or above the best ask and every `A` but three
-//!   at or below the best bid (the exceptions fall in the same millisecond as a quote change), and the Python rows
-//!   stored for the same ids say `buy` for `B`. So `B` = the taker bought, `A` = the taker sold.
+//!   at or below the best bid (the exceptions fall in the same millisecond as a quote change). So `B` = the taker
+//!   bought, `A` = the taker sold; this is inferred from the recording, not stated by the docs.
 //! * `bbo`: `{"coin","time","bbo":[bid|null,ask|null]}` of `{px,sz,n}`, "only if the bbo changes on a block" (docs);
 //!   about 4 per second per coin (recording). One side `null` gives no quote (only the book of a one-sided market).
 //!   Whether it is conflated to 100 ms is the pipeline's job (`bbo.conflate_ms` of feeds.yaml), not the adapter's.
@@ -59,6 +58,7 @@
 
 mod wire;
 
+use super::common::millis;
 use super::{Adapter, Connection, Ctx, Natives, Stream, Streams, Venue};
 use crate::config::BookFacts;
 use crate::decimal::Decimal;
@@ -107,9 +107,6 @@ impl Adapter for Hyperliquid {
     }
 
     fn connect(&self, c: &Connection) -> Result<Box<dyn Venue>, String> {
-        if let Some(key) = c.options.keys().next() {
-            return Err(format!("HYPERLIQUID: unknown option {key:?}"));
-        }
         // subscribed in the configured order, classified from the smallest up
         let mut sigs: Vec<u8> = Vec::new();
         for &n in &c.book_facts.aggregated_sig_figs {
@@ -225,10 +222,6 @@ impl Venue for Session {
         ctx.send(subscribe("unsubscribe", "l2Book", &m.native, None));
         ctx.send(subscribe("subscribe", "l2Book", &m.native, None));
     }
-}
-
-fn millis(time: i64) -> Option<Nanos> {
-    time.checked_mul(1_000_000)
 }
 
 /// Most significant digits of a price (trailing zeros of the mantissa do not count).

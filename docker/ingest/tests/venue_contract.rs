@@ -9,8 +9,7 @@ mod support;
 
 use ingest::rows::Side;
 use ingest::venues::testkit::{Recorded, Replay, spot_connection};
-use ingest::venues::{Adapter, Registry, Stream, Streams};
-use serde_json::Value;
+use ingest::venues::{Registry, Stream, Streams};
 use support::dummy::DUMMY;
 
 fn session() -> Replay {
@@ -37,17 +36,6 @@ fn opening_subscribes_every_member() {
         s.rec.sent(),
         [r#"{"op":"sub","p":"BTC"}"#, r#"{"op":"sub","p":"ETH"}"#]
     );
-}
-
-#[test]
-fn unknown_option_is_refused_before_any_connect() {
-    let mut c = spot_connection(
-        "DUMMY",
-        &[("BTC-USD", "BTC")],
-        Streams::of(&[Stream::Trades]),
-    );
-    c.options.insert("typo".into(), Value::Bool(true));
-    assert!(DUMMY.connect(&c).err().is_some_and(|e| e.contains("typo")));
 }
 
 #[test]

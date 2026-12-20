@@ -1,7 +1,7 @@
 //! Deribit perpetuals, JSON-RPC 2.0 over WebSocket (`wss://www.deribit.com/ws/api/v2`): channels
 //! `trades.<instrument>.100ms` and `book.<instrument>.100ms`, public (no login).
 //!
-//! Docs, read on 2026-12-19:
+//! Docs:
 //! * book: <https://docs.deribit.com/subscriptions/orderbook/bookinstrument_nameinterval.md>: `raw` needs
 //!   authorization, `100ms` aggregates; "the first message is a full snapshot covering all price levels, with no
 //!   depth limit", later messages hold changes; fields `change_id`, `prev_change_id` ("not included in the
@@ -83,9 +83,6 @@ impl Adapter for Deribit {
     }
 
     fn connect(&self, c: &Connection) -> Result<Box<dyn Venue>, String> {
-        if let Some(key) = c.options.keys().next() {
-            return Err(format!("DERIBIT: unknown option {key:?}"));
-        }
         if let Some(m) = c.members.iter().find(|m| m.streams.has(Stream::Bbo)) {
             return Err(format!(
                 "DERIBIT: {} asks for bbo, which this adapter does not offer",
