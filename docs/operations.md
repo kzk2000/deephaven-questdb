@@ -111,7 +111,7 @@ Pins: base images as `tag@sha256` in every Dockerfile, the Maven `questdb-client
 (`QDB_CLIENT_SHA256` in `docker/deephaven/Dockerfile`, bump it with the version), third-party actions by commit,
 tool versions in the jobs, the Rust toolchain image as `tag@sha256` (Makefile `RUST_IMAGE`, `ci.yml` twice and
 `docker/ingest/Dockerfile` move together with `rust-version` in `Cargo.toml`), `cargo-deny` by version.
-`.github/dependabot.yml` proposes weekly grouped bumps (Python, npm, cargo, docker, actions); pydeephaven, `questdb-rs` and
+`.github/dependabot.yml` proposes weekly grouped bumps (Python, npm, cargo, docker, actions), never minor releases unless they fix a vulnerability; pydeephaven, `questdb-rs` and
 the Rust image are bumped by hand because code moves with them. `hub_multiwal.py` and `snapshot_limit.py` (plugin tests) stay manual:
 they are timing and memory sensitive.
 
