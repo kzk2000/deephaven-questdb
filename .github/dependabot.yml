@@ -9,12 +9,20 @@ updates:
   - package-ecosystem: github-actions
     directory: /
     schedule: {interval: weekly}
+    ignore:
+      # no PRs for minor releases (security updates still open one)
+      - dependency-name: "*"
+        update-types: ["version-update:semver-minor"]
     groups:
       actions: {patterns: ["*"]}
 
   - package-ecosystem: pip
     directory: /docker/deephaven
     schedule: {interval: weekly}
+    ignore:
+      # no PRs for minor releases (security updates still open one)
+      - dependency-name: "*"
+        update-types: ["version-update:semver-minor"]
     groups:
       deephaven-python: {patterns: ["*"]}
 
@@ -22,6 +30,9 @@ updates:
     directory: /docker/ingest
     schedule: {interval: weekly}
     ignore:
+      # no PRs for minor releases (security updates still open one)
+      - dependency-name: "*"
+        update-types: ["version-update:semver-minor"]
       # questdb-rs speaks the QWP wire protocol of the QuestDB server: a new minor goes with the server
       # upgrade (docs/operations.md "Upgrading QuestDB or Deephaven")
       - dependency-name: questdb-rs
@@ -33,6 +44,9 @@ updates:
     directory: /docker/portal/frontend
     schedule: {interval: weekly}
     ignore:
+      # no PRs for minor releases (security updates still open one)
+      - dependency-name: "*"
+        update-types: ["version-update:semver-minor"]
       # majors (TypeScript, Vite, React plugin, lucide) need code changes: bump by hand
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
@@ -48,6 +62,9 @@ updates:
       - /docker/questdb
     schedule: {interval: weekly}
     ignore:
+      # no PRs for minor releases (security updates still open one)
+      - dependency-name: "*"
+        update-types: ["version-update:semver-minor"]
       # the Java version follows the Deephaven / QuestDB images (runbook step 1)
       - dependency-name: eclipse-temurin
         update-types: ["version-update:semver-major"]
