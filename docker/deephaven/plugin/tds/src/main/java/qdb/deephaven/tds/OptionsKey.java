@@ -18,6 +18,7 @@ final class OptionsKey {
                 + ",rw" + num(o, "read_wait_ms", -1) + ",pm" + num(o, "progress_ms", 100)
                 + ",sn" + bool(o, "safety_net", true) + ",sc" + num(o, "settle_cap_ms", 2000)
                 + ",sl" + num(o, "safety_late_rows", 100) + ",sw" + bool(o, "stream_watermark", true)
+                + ",cf" + bool(o, "column_fetch", false)
                 + ",pr" + num(o, "pre_max_rows", PreBuffer.DEFAULT_MAX_ROWS);
     }
 

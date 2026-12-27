@@ -164,4 +164,25 @@ Host load 9-16 during the runs.
 | 15 min soak (22:15-22:30 local; the host watchdog paused the stack twice for 80-90 s inside it) | late_rows 0, settle 0, 0 raises, unattributed / missing / extra / read_wait_timeouts 0 on all three; JVM threads 62 flat, QuestDB connections 8 flat, heap after `GC.run` 774 MB with 382k trades + 344k orderbooks + 44k bbo TDS rows (grows with the tables, hot budget 200k rows each); 0 ERROR lines; every WARN is a stall-watchdog reconnect or a `subscription ended` of the pauses; p50 latency and gaps as above, tails dominated by the pauses (push tables identical) |
 | exactness, closed 15 min window after the soak | trades 189,756 rows, notional / price sums equal to QuestDB (1e-6 relative), 189,756 distinct trade ids, 0 duplicate keys; orderbooks 141,953 rows, sums of `bids[0][0]` / `asks[0][0]` equal; bbo (4 symbols) 20,688 rows, bid / ask sums equal |
 
+## Java TDS: cold pages by column (2026-12-27)
+
+`tds_table(..., column_fetch=True)` (prototype) against the default, `docker/deephaven/plugin/test/tds/column_fetch.py
+bench`: synthetic tables with the real columns, QuestDB 10.3.0 (released build) and Deephaven 43.1 at 2 CPUs each on
+one 4-core machine, warm OS page cache, a new TDS table per run, median of 5 runs in ms.
+
+| Table | Read | Default | column_fetch | Queries |
+|---|---|---|---|---|
+| `trades`, 1M rows, 14 columns | `sum(size)` | 352 | 61 | 16 / 16 |
+| | `sum(price * size)` by symbol | 457 | 214 | 16 / 18 |
+| | every column (`select()`) | 1,545 | 712 | 80 / 89 |
+| `perps_liquidity`, 250k rows, 44 columns | `avg(mid)` | 144 | 15 | 4 / 4 |
+| | every column (`select()`) | 186 | 410 | 4 / 93 |
+| `orderbooks`, 250k rows, 20 levels | count by exchange | 233 | 26 | 4 / 4 |
+| | `bids[0][0]` | 344 | 209 | 4 / 4 |
+| | `bids[0][0] + asks[0][0]` | 349 | 334 | 4 / 5 |
+
+`select()` reads column by column: on `trades` (16 pages) the default's 8-page cache is evicted between columns and
+whole rows are fetched again (70M cells for 14M); on `perps_liquidity` (4 pages) it all fits, and one query per
+column costs more than one wide query.
+
 Measurements of the retired Python TableDataService: `git show fbe544c:CLAUDE.md` ([history](history/README.md)).

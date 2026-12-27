@@ -64,6 +64,9 @@ final class Layout {
         this.order = (a, i, b, j) -> {
             ChunkBatch x = (ChunkBatch) a, y = (ChunkBatch) b;
             for (int c : ord) {
+                if (x.chunks[c] == null || y.chunks[c] == null) { // every column before c is equal
+                    throw new MissingColumnsException(true);
+                }
                 int r = Cells.compare(x.chunks[c], x.base + i, y.chunks[c], y.base + j);
                 if (r != 0) {
                     return r;
@@ -88,17 +91,22 @@ final class Layout {
     }
 
     /** chunks of {@code n} rows for the {@link #hashCols} only (others null), indexed by layout column */
-    @SuppressWarnings("unchecked")
     WritableChunk<Values>[] newKeyChunks(int n) {
+        return newChunks(n, hashCols);
+    }
+
+    /** chunks of {@code n} rows for {@code some} columns only (others null), indexed by layout column */
+    @SuppressWarnings("unchecked")
+    WritableChunk<Values>[] newChunks(int n, int[] some) {
         List<ColumnDefinition<?>> defs = new ArrayList<>();
-        for (int c : hashCols) {
+        for (int c : some) {
             defs.add(definition.getColumns().get(c));
         }
         WritableChunk<Values>[] sub = io.deephaven.stream.StreamChunkUtils.makeChunksForDefinition(TableDefinition.of(defs), n);
         WritableChunk<Values>[] out = new WritableChunk[names.length];
-        for (int k = 0; k < hashCols.length; k++) {
+        for (int k = 0; k < some.length; k++) {
             sub[k].setSize(n);
-            out[hashCols[k]] = sub[k];
+            out[some[k]] = sub[k];
         }
         return out;
     }

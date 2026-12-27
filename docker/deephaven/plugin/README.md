@@ -209,6 +209,14 @@ always in RAM.
 - `symbols=` filters the stream, the history counts (`HISTOGRAM ... WHERE`), the key load and the pages.
 - A dropped or recreated table ends the stream ("table dropped or recreated"): `QuestDbTds` fails the table
   ("re-create the live table") instead of serving old positions.
+- **`column_fetch=True` (prototype, off by default)**: a cold page reads only the columns asked for plus the
+  timestamp, instead of every column, and is cached per column (`ColumnPages`). Columns read together on one page are
+  fetched together on the next. Rows with equal timestamps, and late rows in a page, need the other columns: such a
+  page is read whole. Faster when few columns are used and on tables of more than 8 pages; slower when every column of
+  a short, wide table is read ([measured](../../../docs/performance.md#java-tds-cold-pages-by-column-2026-12-27)).
+  Columns of a page then come from separate queries, so rows changed in place (upserts) or dropped by the TTL between
+  them can show old and new values in one row, and `missing_rows` / `extra_rows` count once per column read.
+  Test and benchmark: `test/tds/column_fetch.py`.
 - **PROGRESS** markers end cold-read waits (`progress=True` is the default; `read_wait_timeouts` in stats counts
   waits that still timed out). The TDS needs a `qdb.pubsub` that has `PROGRESS` and `HISTOGRAM ... WHERE`; there
   is no older-plugin fallback.
@@ -223,7 +231,7 @@ side mirrors `PythonTableDataService` (`PartitionAwareSourceTable` + `AbstractTa
 `AbstractTableLocation` / `AbstractColumnLocation` + `AppendOnlyFixedSizePageRegion*`). Tests: `tds/test.sh`
 (CI job `tds`; runs itself in `eclipse-temurin:25-jdk` when there is no JDK 25) and the live harness
 `test/tds/` (`feed.py`, `app.d/tds.groovy` = TDS and `QuestDb.blink` side by side with listeners, `check.py` /
-`check_books.py` exactness, `browser_hop.js`).
+`check_books.py` exactness, `column_fetch.py`, `browser_hop.js`).
 
 ## Which Deephaven read path
 

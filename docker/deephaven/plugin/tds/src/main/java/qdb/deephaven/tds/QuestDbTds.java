@@ -32,6 +32,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.IntStream;
 
 /**
  * A QuestDB table as a Deephaven TableDataService table, in Java.
@@ -52,7 +53,8 @@ import java.util.concurrent.atomic.AtomicLong;
  * page queries), symbol_column ("symbol"), progress (true: {@code SUBSCRIBE ... PROGRESS}; an older plugin is a startup error), progress_ms (100), key_store (true; used only for tables with DEDUP keys),
  * key_horizon_seconds (21600), max_late_rows (1000000), safety_net (true), settle_cap_ms (2000),
  * safety_late_rows (100 per 10 s), stream_watermark (true: W never passes the newest pushed timestamp + 1, see
- * {@link LiveIndex.Config#streamWatermark}; false = W from the clock alone, only for comparisons).
+ * {@link LiveIndex.Config#streamWatermark}; false = W from the clock alone, only for comparisons),
+ * column_fetch (false; true: a cold page reads only the columns asked for, see {@link ColumnPages}).
  *
  * <p>Start order (the invariant {@link HistoryIndex.Counter} documents): SUBSCRIBE first (its seqTxn T0), then
  * the history key load (state S1 &gt;= T0), then HISTOGRAM (f0 &gt;= S1). Every row committed after T0 is pushed,
@@ -105,12 +107,18 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
     private Table table;
     private PushStream stream;
     private ScheduledExecutorService timer;
-    private final PageCache pages = new PageCache(8);
+    private static final int CACHED_PAGES = 8; // of whole rows
+    private final boolean columnFetch;
+    private final PageCache pages = new PageCache(CACHED_PAGES);
+    private ColumnPages columnPages; // column_fetch only
 
     // stats
     public final AtomicLong rowsPushed = new AtomicLong(), batchesPushed = new AtomicLong(),
             coldReads = new AtomicLong(), hotReads = new AtomicLong(), readWaitTimeouts = new AtomicLong(),
             skippedOnResume = new AtomicLong(), markers = new AtomicLong();
+    /** cold page queries: how many, rows x columns, nanoseconds in total and in our copy into chunks */
+    public final AtomicLong fetches = new AtomicLong(), fetchedCells = new AtomicLong(), fetchNanos = new AtomicLong(),
+            fillNanos = new AtomicLong();
 
     private QuestDbTds(String host, int httpPort, int pubsubPort, String table, Map<String, Object> o, String key)
             throws IOException, InterruptedException {
@@ -134,6 +142,7 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         this.settleCapNs = num(o, "settle_cap_ms", 2000) * 1_000_000L;
         this.safetyLateRows = num(o, "safety_late_rows", 100);
         this.streamWatermark = bool(o, "stream_watermark", true);
+        this.columnFetch = bool(o, "column_fetch", false);
         this.pre = new PreBuffer(num(o, "pre_max_rows", PreBuffer.DEFAULT_MAX_ROWS));
         this.updateGraph = ExecutionContext.getContext().getUpdateGraph();
         this.clients = new QdbClients(host, httpPort, pubsubPort, (int) num(o, "pool", 3));
@@ -382,6 +391,9 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
                         .append(o / 1_000_000).append(" -> ").append(nw / 1_000_000).append(" ms").endl();
             }
         };
+        if (columnFetch) {
+            columnPages = new ColumnPages(cols.size(), CACHED_PAGES * cols.size(), QuestDbTds::onlyColumn);
+        }
         provider = new TdsLocations.Provider(this);
         table = new PartitionAwareSourceTable(layout.definition, "questdb-tds-" + tableName,
                 RegionedTableComponentFactoryImpl.INSTANCE, provider, updateGraph);
@@ -747,7 +759,8 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
             dst.setSize(0);
             return;
         }
-        Page page = pages.get(first, n, () -> loadPage(first, n));
+        Page page = columnFetch ? columnPages.get(first, n, col, want -> loadPage(first, n, want.stream().toArray()))
+                : pages.get(first, n, () -> loadPage(first, n, allColumns()));
         int pos = 0;
         for (Piece p : page.pieces()) {
             ChunkBatch b = (ChunkBatch) p.batch();
@@ -768,12 +781,25 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         dst.setSize(pos);
     }
 
-    private Page loadPage(long first, int n) throws IOException, InterruptedException {
+    private int[] allColumns() {
+        return IntStream.range(0, cols.size()).toArray();
+    }
+
+    /** the page with one column of its history rows (rows served from RAM stay as they are) */
+    private static Page onlyColumn(Page p, int col) {
+        List<Piece> out = new ArrayList<>(p.pieces().size());
+        for (Piece x : p.pieces()) {
+            out.add(x.fromHistory() ? new Piece(((ChunkBatch) x.batch()).only(col), x.idx(), x.off(), x.n(), true) : x);
+        }
+        return new Page(out, p.rows(), p.extra(), p.missing(), p.unattributed());
+    }
+
+    private Page loadPage(long first, int n, int[] want) throws IOException, InterruptedException {
         if (recreated != null) {
             throw recreated;
         }
         final long[] target = {Long.MIN_VALUE};
-        Page p = PageReader.read(lock, index, first, n, this::fetch, layout.order, () -> {
+        Page p = PageReader.read(lock, index, first, n, (lo, hi) -> fetch(lo, hi, want), layout.order, () -> {
             long a = appliedTxn();
             target[0] = a;
             return a;
@@ -808,10 +834,13 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         }
     }
 
-    private RowBatch fetch(long lo, long hi) throws IOException {
+    /** rows [lo, hi) with the columns {@code want} and the designated timestamp */
+    private RowBatch fetch(long lo, long hi, int[] want) throws IOException {
+        final int[] sel = IntStream.concat(IntStream.of(want), IntStream.of(layout.tsCol)).distinct().sorted().toArray();
+        final long t0 = System.nanoTime();
         StringBuilder sb = new StringBuilder("SELECT ");
-        for (int i = 0; i < layout.names.length; i++) {
-            sb.append(i == 0 ? "" : ",").append('"').append(layout.names[i].replace("\"", "\"\"")).append('"');
+        for (int i = 0; i < sel.length; i++) {
+            sb.append(i == 0 ? "" : ",").append('"').append(layout.names[sel[i]].replace("\"", "\"\"")).append('"');
         }
         String ts = '"' + schema.tsColumn.replace("\"", "\"\"") + '"';
         sb.append(" FROM ").append(SqlText.literal(tableName)).append(" WHERE ").append(ts)
@@ -819,19 +848,17 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
                 .append(hi).append(" as TIMESTAMP_NS)").append(where == null ? "" : " AND " + where)
                 .append(" ORDER BY ").append(ts);
         List<RowBatch> parts = new ArrayList<>();
-        int[] ident = new int[cols.size()];
-        for (int i = 0; i < ident.length; i++) {
-            ident[i] = i;
-        }
         clients.query(sb.toString(), b -> {
             int n = b.getRowCount();
             if (n == 0) {
                 return;
             }
-            WritableChunk<Values>[] chunks = layout.newChunks(n);
-            for (int c = 0; c < cols.size(); c++) {
-                cols.get(c).fill(b, c, 0, n, chunks[c], 0);
+            long f0 = System.nanoTime();
+            WritableChunk<Values>[] chunks = layout.newChunks(n, sel);
+            for (int i = 0; i < sel.length; i++) {
+                cols.get(sel[i]).fill(b, i, 0, n, chunks[sel[i]], 0);
             }
+            fetchedCells.addAndGet((long) n * sel.length);
             long[] tsa = new long[n];
             byte[] op = new byte[n];
             long[] seq = new long[n];
@@ -842,9 +869,12 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
                 seq[r] = -1;
             }
             parts.add(new ChunkBatch(layout, chunks, tsa, op, seq, 0, n));
+            fillNanos.addAndGet(System.nanoTime() - f0);
         });
+        fetches.incrementAndGet();
+        fetchNanos.addAndGet(System.nanoTime() - t0);
         if (parts.isEmpty()) {
-            WritableChunk<Values>[] chunks = layout.newChunks(0);
+            WritableChunk<Values>[] chunks = layout.newChunks(0, sel);
             return new ChunkBatch(layout, chunks, new long[0], new byte[0], new long[0], 0, 0);
         }
         return parts.size() == 1 ? parts.get(0) : parts.get(0).concat(parts);
@@ -908,6 +938,11 @@ public final class QuestDbTds implements TdsLocations.Source, AutoCloseable {
         m.put("cold_reads", coldReads.get());
         m.put("hot_reads", hotReads.get());
         m.put("read_wait_timeouts", readWaitTimeouts.get());
+        m.put("column_fetch", columnFetch);
+        m.put("cold_queries", fetches.get());
+        m.put("cold_cells", fetchedCells.get());
+        m.put("cold_query_ms", fetchNanos.get() / 1e6);
+        m.put("cold_fill_ms", fillNanos.get() / 1e6);
         m.put("skipped_on_resume", skippedOnResume.get());
         m.put("resubscribes", stream == null ? 0 : stream.resubscribes.get());
         m.put("last_problem", stream == null ? null : stream.lastProblem());

@@ -1126,6 +1126,9 @@ public final class TdsCoreTests {
             b.put(k, "false");
             check(!OptionsKey.of(a).equals(OptionsKey.of(b)), k + " in key");
         }
+        java.util.Map<String, Object> cf = new java.util.HashMap<>();
+        cf.put("column_fetch", "true");
+        check(!OptionsKey.of(a).equals(OptionsKey.of(cf)), "column_fetch in key");
         java.util.Map<String, Object> same = new java.util.HashMap<>();
         same.put("hot_rows", "200000"); // a string or a Long of the default is the same instance
         same.put("stream_watermark", true);
@@ -1219,6 +1222,131 @@ public final class TdsCoreTests {
                 check(ms < TdsSchema.REQUEST_TIMEOUT.toMillis() + 5000, "timed out after " + ms + " ms");
             }
         }
+    }
+
+    // ---- ColumnPages (column_fetch) --------------------------------------------------------
+
+    /** a one-row page; {@code cols} is what the loader was asked for */
+    private static Page columnPage(boolean history) {
+        return new Page(List.of(new Piece(TestBatch.of(List.of(new TestBatch.Row(1, 1, 0, 0, Op.HISTORY))), null, 0, 1,
+                history)), 1, 0, 0);
+    }
+
+    private static java.util.BitSet bits(int... cols) {
+        java.util.BitSet b = new java.util.BitSet();
+        for (int c : cols) b.set(c);
+        return b;
+    }
+
+    /** the columns read on one page are fetched together on the next; a later scan of one column fetches only that */
+    static void column_pages_fetch_what_the_previous_page_used() throws Exception {
+        List<Object> loads = new ArrayList<>();
+        ColumnPages p = new ColumnPages(5, 100, (page, c) -> page);
+        ColumnPages.Loader l = want -> {
+            loads.add(want.clone());
+            return columnPage(true);
+        };
+        for (long first = 0; first < 3; first++) {
+            for (int c : new int[] {1, 3}) p.get(first, 1, c, l);
+        }
+        eq(loads, List.of(bits(1), bits(3), bits(1, 3), bits(1, 3)));
+        loads.clear();
+        for (long first = 0; first < 3; first++) p.get(first, 1, 4, l);
+        eq(loads, List.of(bits(4), bits(4), bits(4)));
+        loads.clear();
+        for (long first = 0; first < 3; first++) p.get(first, 1, 3, l);
+        eq(loads, List.of()); // still cached
+    }
+
+    /** late rows need the key columns: that page is read whole and serves every column, the next one is narrow again */
+    static void column_pages_read_everything_for_late_rows() throws Exception {
+        List<Object> loads = new ArrayList<>();
+        ColumnPages p = new ColumnPages(3, 100, (page, c) -> page);
+        ColumnPages.Loader late = want -> {
+            loads.add(want.clone());
+            if (want.cardinality() < 3) throw new MissingColumnsException(false);
+            return columnPage(true);
+        };
+        for (int c = 0; c < 3; c++) p.get(0, 1, c, late);
+        eq(loads, List.of(bits(0), bits(0, 1, 2)));
+        check(!p.ties(), "late rows are not ties");
+        loads.clear();
+        for (long first = 7; first < 9; first++) { // page 7 follows a page read in all columns, page 8 one read in one
+            p.get(first, 1, 0, want -> {
+                loads.add(want.clone());
+                return columnPage(true);
+            });
+        }
+        eq(loads, List.of(bits(0, 1, 2), bits(0)));
+    }
+
+    /** after a tie the table always reads whole rows: the order of equal timestamps depends on every column */
+    static void column_pages_stay_wide_after_a_tie() throws Exception {
+        List<Object> loads = new ArrayList<>();
+        ColumnPages p = new ColumnPages(3, 100, (page, c) -> page);
+        ColumnPages.Loader l = want -> {
+            loads.add(want.clone());
+            if (want.cardinality() < 3) throw new MissingColumnsException(true);
+            return columnPage(true);
+        };
+        p.get(0, 1, 2, l);
+        p.get(1, 1, 2, l);
+        eq(loads, List.of(bits(2), bits(0, 1, 2), bits(0, 1, 2)));
+        check(p.ties(), "ties");
+    }
+
+    /** a failed load is not kept, pages served from RAM are not cached, the cache is bounded */
+    static void column_pages_failures_hot_pages_and_cap() throws Exception {
+        ColumnPages p = new ColumnPages(2, 4, (page, c) -> page);
+        for (int k = 0; k < 2; k++) {
+            try {
+                p.get(0, 1, 0, want -> {
+                    throw new java.io.IOException("down");
+                });
+                check(false, "should fail");
+            } catch (java.io.IOException e) {
+                eq(e.getMessage(), "down");
+            }
+            eq(p.entries(), 0);
+        }
+        p.get(0, 1, 0, want -> columnPage(false));
+        eq(p.entries(), 0);
+        for (long first = 0; first < 20; first++) p.get(first, 1, 0, want -> columnPage(true));
+        eq(p.entries(), 4);
+    }
+
+    /** many readers: every column of every page is loaded exactly once and everyone gets the page of its position */
+    static void column_pages_single_flight_under_contention() throws Exception {
+        int cols = 6, pageCount = 40;
+        var loaded = new java.util.concurrent.ConcurrentHashMap<List<Object>, Integer>();
+        var bad = new java.util.concurrent.atomic.AtomicReference<String>();
+        ColumnPages p = new ColumnPages(cols, cols * pageCount, (page, c) -> new Page(page.pieces(), page.rows(), c, 0, 0));
+        List<Thread> ts = new ArrayList<>();
+        for (int k = 0; k < 8; k++) {
+            Random rnd = new Random(k);
+            Thread t = new Thread(() -> {
+                try {
+                    for (int i = 0; i < 2000; i++) {
+                        long first = rnd.nextInt(pageCount);
+                        int col = rnd.nextInt(cols);
+                        Page got = p.get(first, 1, col, want -> {
+                            want.stream().forEach(c -> loaded.merge(List.of(first, c), 1, Integer::sum));
+                            Thread.sleep(0, 200_000);
+                            return new Page(columnPage(true).pieces(), first, 0, 0);
+                        });
+                        if (got.rows() != first || got.extra() != col) bad.set(first + "/" + col + " got " + got);
+                    }
+                } catch (Throwable e) {
+                    bad.set(e.toString());
+                }
+            });
+            ts.add(t);
+            t.start();
+        }
+        for (Thread t : ts) t.join();
+        eq(bad.get(), null);
+        eq(loaded.size(), cols * pageCount);
+        check(loaded.values().stream().allMatch(n -> n == 1), "each column of a page loaded once");
     }
 
     public static void main(String[] args) throws Exception {
