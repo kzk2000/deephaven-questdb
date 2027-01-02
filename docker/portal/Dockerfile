@@ -19,7 +19,7 @@ COPY ide-patch/publish.patch /patch/publish.patch
 RUN git apply /patch/publish.patch && npm run build:necessary \
     && npm run build:packages && npm run build:app
 
-FROM python:3.13.18-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+FROM python:3.13.18-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
 ARG PYDEEPHAVEN_VERSION=43.1.0
 RUN pip install --no-cache-dir "pydeephaven==${PYDEEPHAVEN_VERSION}"
 COPY *.py /app/
